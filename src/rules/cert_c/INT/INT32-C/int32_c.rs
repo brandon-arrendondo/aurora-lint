@@ -2255,10 +2255,13 @@ impl Int32C {
 
     /// Whether control reaching `call`, a call of the library's
     /// `function_name` with `argument`, has ruled out the parameter's most
-    /// negative value: the argument is a variable whose value reaches the
-    /// parameter unchanged ([`abs_operand_reaching_unchanged`]), and either
-    /// value-range analysis keeps it above the minimum there or a condition
-    /// known to hold there excludes the minimum
+    /// negative value. Either the argument's values are bounded above the
+    /// minimum there ([`absolute_value::value_bounds`]: value-range analysis
+    /// for a variable, a constant's value, and otherwise each operand's
+    /// type, so `abs(a - b)` over two `uint8_t` operands passes), or the
+    /// argument is a variable whose value reaches the parameter unchanged
+    /// ([`abs_operand_reaching_unchanged`]) and a condition known to hold
+    /// there excludes the minimum
     /// ([`nonzero_facts::known_conditions`],
     /// [`guard_dominance::condition_excludes_value`]): an enclosing test, an
     /// `&&` conjunct before the call, a `?:` branch, or an early exit. A
@@ -2275,23 +2278,59 @@ impl Int32C {
         let Some(rank) = absolute_value::parameter_rank(function_name) else {
             return false;
         };
+        let facts = self.data_model.get();
+        let (guaranteed_minimum, guaranteed_maximum) = facts.guaranteed_range(true, rank);
+        let (minimum, maximum) = facts
+            .range(true, rank)
+            .unwrap_or((guaranteed_minimum - 1, guaranteed_maximum));
+        let macros = self.current_macros.borrow();
+        let values_of = |node: &Node| {
+            expr_type::expr_type(node, source, env)
+                .and_then(|ty| absolute_value::IntegerValues::of(&ty, env.model))
+        };
+        let ranges = self.vra_var_ranges_at(call, source);
+        // A variable's range where it stands. An open end is not a value
+        // the code established but the end of `i64`, so it is read as the
+        // variable's type's limit, and as no limit where the width is open.
+        let known = |node: &Node| {
+            let variable = (node.kind() == "identifier")
+                .then(|| ranges.as_ref()?.get(get_node_text(node, source)).copied())
+                .flatten();
+            variable
+                .map(|range| {
+                    let own = values_of(node).and_then(absolute_value::IntegerValues::bounds);
+                    let lo = if data_model::is_open_bottom(range.min) {
+                        own.map_or(i128::MIN, |(lo, _)| lo)
+                    } else {
+                        i128::from(range.min)
+                    };
+                    let hi = if data_model::is_open_top(range.max) {
+                        own.map_or(i128::MAX, |(_, hi)| hi)
+                    } else {
+                        i128::from(range.max)
+                    };
+                    (lo, hi)
+                })
+                .or_else(|| {
+                    const_eval::try_evaluate_expr(node, source, &*macros)
+                        .map(|value| (i128::from(value), i128::from(value)))
+                })
+        };
+        // An argument whose type may hold values the parameter's does not
+        // converts to it, so its values must also stay under the maximum.
+        let parameter = absolute_value::IntegerValues::signed_of_rank(rank, env.model);
+        let converts_unchanged =
+            values_of(&argument).is_some_and(|v| v == parameter || v.fit_in(parameter));
+        let bounded = absolute_value::value_bounds(&argument, source, &values_of, &known)
+            .is_some_and(|(lo, hi)| lo > minimum && (converts_unchanged || hi <= maximum));
+        if bounded {
+            return true;
+        }
         let Some(operand) = abs_operand_reaching_unchanged(argument, source, function_name, env)
         else {
             return false;
         };
         let name = get_node_text(&operand, source).to_string();
-        let facts = self.data_model.get();
-        let (guaranteed_minimum, _) = facts.guaranteed_range(true, rank);
-        let minimum = facts
-            .range(true, rank)
-            .map_or(guaranteed_minimum - 1, |(lo, _)| lo);
-        let above_minimum = self
-            .vra_var_ranges_at(call, source)
-            .and_then(|ranges| ranges.get(&name).copied())
-            .is_some_and(|range| i128::from(range.min) > minimum);
-        if above_minimum {
-            return true;
-        }
         if self.file_noreturn_names.borrow().is_none() {
             let settings = Arc::clone(&self.settings.borrow());
             let root = ast_utils::ancestors(call).last().unwrap_or(*call);
@@ -2310,7 +2349,6 @@ impl Int32C {
             source,
             noreturn.as_ref().expect("built above"),
         );
-        let macros = self.current_macros.borrow();
         let eval = |n: &Node| const_eval::try_evaluate_expr(n, source, &*macros);
         let compare = absolute_value::compare_with_minimum(rank, facts, source, &eval);
         let var = guard_dominance::binds_as(&operand, source);

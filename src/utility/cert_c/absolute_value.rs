@@ -304,6 +304,111 @@ impl IntegerValues {
             .max
             .is_some_and(|bits| bits < parameter.width.min)
     }
+
+    /// The least and greatest of these values on every implementation the
+    /// data model allows, inclusive: the range of the widest the type may
+    /// be, both signednesses' for plain `char`. `None` when the data model
+    /// leaves that width open.
+    pub fn bounds(self) -> Option<(i128, i128)> {
+        let bits = self.width.max.filter(|bits| (1..=64).contains(bits))?;
+        let half = 1i128 << (bits - 1);
+        Some(match self.signed {
+            Some(true) => (-half, half - 1),
+            Some(false) => (0, (half << 1) - 1),
+            None => (-half, (half << 1) - 1),
+        })
+    }
+}
+
+/// Bounds on the value of the integer expression `node`, inclusive, built
+/// up from its operands. `known` gives what is known of a node by other
+/// means, such as a constant's value or a variable's range where it stands,
+/// and is asked of every node first. A parenthesized expression is its
+/// operand's, and `+`, `-`, `*` and unary `-` combine their operands'
+/// bounds. A cast keeps the bounds it receives when its type holds them,
+/// and anything else is bounded by the values of its own type (`values_of`,
+/// [`IntegerValues::bounds`]), so `a - b` over two `uint8_t` operands
+/// stays in `[-255, 255]` though its type is `int`. So does an operation
+/// whose operands' bounds leave its own type: the value is then the
+/// type's, wrapped or undefined, never more. Where the data model leaves
+/// the type's width open, a signed result keeps its operands' bounds (one
+/// outside them is an overflow, undefined) and a negative one of a type
+/// that may be unsigned has none. `None` when some part of the expression
+/// has neither.
+pub fn value_bounds(
+    node: &Node,
+    source: &str,
+    values_of: &dyn Fn(&Node) -> Option<IntegerValues>,
+    known: &dyn Fn(&Node) -> Option<(i128, i128)>,
+) -> Option<(i128, i128)> {
+    if let Some(bounds) = known(node) {
+        return Some(bounds);
+    }
+    let own = || values_of(node).and_then(IntegerValues::bounds);
+    let within = |(lo, hi): (i128, i128)| match values_of(node) {
+        Some(values) => match values.bounds() {
+            Some((min, max)) if lo < min || hi > max => Some((min, max)),
+            Some(_) => Some((lo, hi)),
+            // A type of open width that may be unsigned wraps a negative
+            // result to values no bound here describes.
+            None if lo < 0 && values.signed != Some(true) => None,
+            None => Some((lo, hi)),
+        },
+        None => Some((lo, hi)),
+    };
+    let operand = |field: &str| {
+        node.child_by_field_name(field)
+            .and_then(|child| value_bounds(&child, source, values_of, known))
+    };
+    let derived = match node.kind() {
+        "parenthesized_expression" => {
+            return node
+                .named_child(0)
+                .and_then(|inner| value_bounds(&inner, source, values_of, known));
+        }
+        "binary_expression" => {
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|op| get_node_text(&op, source));
+            match operator {
+                Some(op @ ("+" | "-" | "*")) => {
+                    operand("left")
+                        .zip(operand("right"))
+                        .and_then(|((a, b), (c, d))| {
+                            let (lo, hi) = match op {
+                                "+" => (a.checked_add(c)?, b.checked_add(d)?),
+                                "-" => (a.checked_sub(d)?, b.checked_sub(c)?),
+                                _ => {
+                                    let products = [
+                                        a.checked_mul(c)?,
+                                        a.checked_mul(d)?,
+                                        b.checked_mul(c)?,
+                                        b.checked_mul(d)?,
+                                    ];
+                                    (*products.iter().min()?, *products.iter().max()?)
+                                }
+                            };
+                            within((lo, hi))
+                        })
+                }
+                _ => None,
+            }
+        }
+        "unary_expression" => {
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|op| get_node_text(&op, source));
+            match operator {
+                Some("-") => operand("argument")
+                    .and_then(|(lo, hi)| within((hi.checked_neg()?, lo.checked_neg()?))),
+                Some("+") => operand("argument").and_then(within),
+                _ => None,
+            }
+        }
+        "cast_expression" => operand("value").and_then(within),
+        _ => None,
+    };
+    derived.or_else(own)
 }
 
 /// How an operand compares with the most negative value of the signed
