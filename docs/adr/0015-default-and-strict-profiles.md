@@ -727,8 +727,8 @@ and arguments for and against each. The sources are cited here for those
 terms and their stated basis only, not for any position on law or politics.
 The main textualist source is Scalia and Garner, *Reading Law: The
 Interpretation of Legal Texts* (Thomson/West, 2012). It is an advocate's
-book: its authors call it "unapologetically normative" (p. 9, as quoted in
-the reviews below). Each point that relies on it is paired with its
+book: its authors call it "unapologetically normative" (p. 9, as quoted
+by Eskridge, n. 53, and Maxeiner, n. 5). Each point that relies on it is paired with its
 critics:
 - Eskridge, "The New Textualism and Normative Canons", *Columbia Law Review*
   113:531 (2013);

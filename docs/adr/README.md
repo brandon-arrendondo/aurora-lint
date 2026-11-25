@@ -20,15 +20,94 @@ outlive any one task.
 
 `NNNN-short-slug.md`, sequential, never renumbered or deleted. Each file:
 
-- **Status** — Accepted (the only status in use so far; a future ADR may
-  supersede an earlier one, but the earlier one stays as the historical
-  record with a note pointing to its replacement, not edited in place).
+- **Status** — where the decision stands, and whether it is implemented.
+  See [Status](#status) below.
 - **Context** — what prompted the question, in enough detail that the
   decision doesn't look arbitrary.
 - **Decision** — the rule, stated so it can be applied without re-deriving
   the reasoning.
 - **Consequences** — what this does and doesn't justify, concretely enough
   to catch someone about to misapply it.
+
+## Status
+
+A status has two parts: where the decision stands, and how far it is
+implemented. For example: "Accepted (the maintainer, date); not yet
+implemented."
+
+### Where the decision stands
+
+- **Proposed**: written down, but not decided. Nothing may cite it as
+  settled policy. A proposal lists its open items.
+- **Accepted**: the maintainer has decided it, and the status names who
+  decided and when (the earliest ADRs say only "Accepted"). Amendments
+  have said **ruled** or **settled** for the same thing. A status of
+  **direction** is an accepted aim whose details are settled point by
+  point; only the settled points bind. "The direction is the
+  maintainer's" inside a Proposed status is different: it says who set
+  the aim, and the text is still a proposal.
+- **Rejected**: decided against. The text stays, and the status gives the
+  reason, so the question is not raised again without new information.
+- **Superseded**: replaced by a later ADR or amendment. The text stays as the
+  record, with a note pointing to what replaced it.
+
+An ADR or amendment may have parts that stand differently, most often a
+proposed rationale with ruled points inside it. The status then names each
+part, for example "the rationale is proposed; the four rulings are accepted
+(the maintainer, 2026-10-31) and not yet implemented". The ruled parts bind;
+the proposed parts may not be cited as settled.
+
+An ADR is never deleted or renumbered, and its accepted text is not rewritten
+to say something new. A change is made with an amendment.
+
+### Moving from Proposed
+
+A proposal is accepted when all of these hold:
+
+1. **The maintainer rules on it.** Only the maintainer's ruling accepts a
+   proposal; meeting the other conditions does not.
+2. **Its sources are checked.** Every page number and quotation it cites
+   has been checked against the source itself. When a point is cited from a
+   secondary source, the text says so.
+3. **It is consistent with every accepted ADR**, or it names the decision it
+   amends or supersedes.
+4. **Its known weak points are answered in the text.** An objection the
+   proposal knows of is either answered or listed as an open item, and a
+   claim the evidence does not support is narrowed.
+5. **If it changes how rules are read or judged (not only how a reading is
+   described), it has decided real cases.** The first rulings made under it
+   follow from it as written, with no exception made for them, and the
+   status names those rulings.
+
+A proposal is rejected, or sent back for revision, when any of these holds:
+
+- a source does not support the point it is cited for;
+- a real case needs a reading the proposal argues against (revise the
+  proposal; do not make a quiet exception);
+- it conflicts with an accepted ADR without saying it supersedes it.
+
+### Implementation
+
+An accepted decision binds new work at once, but it changes what the tool
+reports only when it is implemented. Until then the status says "not yet
+implemented".
+
+- A decision about rules may be implemented one rule at a time. The status
+  says how far it has reached.
+- A change in what existing output or options mean goes in the changelog
+  under "Changed" (ADR-0009).
+- A new ruling on how a rule is read adds new oracle labels for that
+  rule only, and the earlier labels stay as history (ADR-0018's
+  rule-text amendment).
+
+### Amendments
+
+An amendment is added at the end of the ADR it changes, under
+`## Amendment (YYYY-MM-DD): subject`. It has its own status and goes through
+the same steps as an ADR. When an amendment restates an earlier decision,
+mark the earlier decision where it stands, with a short note that names the
+amendment. Do not rewrite the earlier decision. A reader who stops at the
+earlier text then still learns that it has changed.
 
 ## Index
 
