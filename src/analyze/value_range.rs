@@ -1603,7 +1603,12 @@ fn parameter_spelling(rank: crate::utility::cert_c::data_model::Rank) -> &'stati
 /// `sqrt` is credited only where the environment makes it the correctly
 /// rounded binary64 square root (`iec_60559_sqrt`). Built once per file.
 pub(crate) struct LibraryCalls<'a> {
-    absolute_value: Vec<(&'static str, &'static str)>,
+    /// Where `abs`, `labs`, `llabs` and `sqrt` name the library's functions
+    /// in the file ([`absolute_value::LibraryNames`]).
+    names: absolute_value::LibraryNames,
+    /// Whether a `sqrt` the file may call is the library's correctly
+    /// rounded one: the environment makes it so and the name is the
+    /// library's somewhere.
     sqrt: bool,
     /// The integer facts the types a guard converts through are read with.
     facts: crate::settings::IntFacts,
@@ -1681,24 +1686,25 @@ impl<'a> LibraryCalls<'a> {
         >,
         facts: crate::settings::IntFacts,
         iec_60559_sqrt: bool,
+        file_path: Option<&std::path::Path>,
     ) -> Self {
-        let library = absolute_value::library_names(
+        let names = absolute_value::LibraryNames::of(
             root,
             source,
             &["abs", "labs", "llabs", "sqrt"],
-            |name| summaries.contains_key(name),
+            |name| {
+                summaries
+                    .get(name)
+                    .is_some_and(|summary| !summary.has_internal_linkage)
+            },
             &project
-                .map(absolute_value::ProjectMacroNames::of)
+                .map(absolute_value::ProjectLibraryMacros::of)
                 .unwrap_or_default(),
+            file_path,
         );
-        let absolute_value = absolute_value::FUNCTIONS
-            .into_iter()
-            .filter(|(name, _)| library.contains(name))
-            .map(|(name, rank)| (name, parameter_spelling(rank)))
-            .collect();
         Self {
-            absolute_value,
-            sqrt: iec_60559_sqrt && library.contains(&"sqrt"),
+            sqrt: iec_60559_sqrt && names.library_somewhere("sqrt"),
+            names,
             facts,
             types: Some(crate::utility::cert_c::expr_type::TypeEnv::visible(
                 visible, facts,
@@ -1716,7 +1722,7 @@ impl<'a> LibraryCalls<'a> {
     /// Credits no library call: for an analysis given no file context.
     fn none(facts: crate::settings::IntFacts) -> Self {
         Self {
-            absolute_value: Vec::new(),
+            names: absolute_value::LibraryNames::default(),
             sqrt: false,
             facts,
             types: None,
@@ -1724,12 +1730,13 @@ impl<'a> LibraryCalls<'a> {
         }
     }
 
-    /// The parameter type of the library's absolute-value function `name`.
-    fn absolute_value_parameter(&self, name: &str) -> Option<&'static str> {
-        self.absolute_value
-            .iter()
-            .find(|(f, _)| *f == name)
-            .map(|(_, param)| *param)
+    /// The parameter type of the library's absolute-value function `name`,
+    /// when a call of it at byte `at` is the library's.
+    fn absolute_value_parameter(&self, name: &str, at: usize) -> Option<&'static str> {
+        let rank = absolute_value::parameter_rank(name)?;
+        self.names
+            .library_at(name, at)
+            .then(|| parameter_spelling(rank))
     }
 
     /// The integer type `spelling` names, with its signedness (`true` for
@@ -1844,7 +1851,8 @@ fn absolute_value_operand(
     if callee.kind() != "identifier" {
         return None;
     }
-    let parameter = library.absolute_value_parameter(&get_text(&callee, source))?;
+    let parameter =
+        library.absolute_value_parameter(&get_text(&callee, source), callee.start_byte())?;
     let (arg, cast_nodes) = absolute_value::peel_casts(
         absolute_value::sole_argument_of_function_call(&call, &callee, source)?,
     )?;
@@ -1990,7 +1998,10 @@ fn truncated_square_root(
         return None;
     }
     let callee = call.child_by_field_name("function")?;
-    if callee.kind() != "identifier" || get_text(&callee, source) != "sqrt" {
+    if callee.kind() != "identifier"
+        || get_text(&callee, source) != "sqrt"
+        || !library.names.library_at("sqrt", callee.start_byte())
+    {
         return None;
     }
     let to_double = peel_parentheses(absolute_value::sole_argument_of_function_call(

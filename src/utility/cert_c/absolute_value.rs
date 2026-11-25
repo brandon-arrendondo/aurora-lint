@@ -3,22 +3,22 @@
 //! type says about the argument a call of one receives.
 //!
 //! A call is the library's only when nothing in the project takes the name
-//! over: a definition, a `static` declaration, a `#define`, or an object
-//! (a function pointer among them) the call resolves to where it stands
-//! (ADR-0006). The parameter type is the library's, so the argument
+//! over where it stands: an external definition, a definition or `static`
+//! declaration in the file, a `#define` in force at the call, or an object
+//! (a function pointer among them) the call resolves to (ADR-0006). The parameter type is the library's, so the argument
 //! converts to it at the call whatever it was cast to (C11 6.5.2.2p7), and
 //! the absolute value of that type's most negative value is undefined.
 
-use crate::analyze::context::ProjectContext;
+use crate::analyze::check_macros::collect_conditional_macro_names;
+use crate::analyze::dead_regions::DeadRegions;
 use crate::analyze::noreturn::library_names_redefined_among;
-use crate::utility::cert_c::ast_utils::{
-    get_node_text, resolve_identifier_declarator, DefinedMacroNames,
-};
+pub use crate::analyze::noreturn::ProjectLibraryMacros;
+use crate::utility::cert_c::ast_utils::{get_node_text, resolve_identifier_declarator};
 use crate::utility::cert_c::data_model::{IntFacts, IntWidth, Rank};
 use crate::utility::cert_c::declarator_utils::declares_function;
 use crate::utility::cert_c::expr_type::{CType, Sign};
-use std::collections::HashSet;
-use std::sync::Arc;
+use lang_parsing_substrate::query;
+use std::path::Path;
 use tree_sitter::Node;
 
 /// The library's absolute-value functions and the rank of each one's
@@ -38,56 +38,151 @@ pub fn parameter_rank(name: &str) -> Option<Rank> {
         .map(|(_, rank)| *rank)
 }
 
-/// Which of `candidates`, library function names, still name the library's
-/// function in the file `root`: none the project defines
-/// (`defined_by_project`, its function summaries), none this file defines
-/// or declares `static`, and none a `#define` makes a macro, in this file
-/// or in any file or header the project scanned, in any `#if` branch
-/// (`project`, [`ProjectMacroNames`]). Built once per file; a call must
-/// still resolve to no object where it stands
-/// ([`sole_argument_of_function_call`]).
-pub fn library_names(
-    root: &Node,
-    source: &str,
-    candidates: &[&'static str],
-    defined_by_project: impl Fn(&str) -> bool,
-    project: &ProjectMacroNames,
-) -> Vec<&'static str> {
-    let redefined = library_names_redefined_among(root, source, |name| candidates.contains(&name));
-    let own_macros = DefinedMacroNames::of(source);
-    candidates
-        .iter()
-        .copied()
-        .filter(|name| {
-            !defined_by_project(name)
-                && !redefined.contains(*name)
-                && !own_macros.contains(name)
-                && !project.contains(name)
-        })
-        .collect()
-}
-
-/// Every name a `#define` in a scanned file or header makes a macro, in
-/// any `#if` branch: the project's function-like and object-like macro
-/// names. Kept by a rule from its project context; empty without one.
+/// Which of a set of library function names name the library's function
+/// in one file, and where (ADR-0006). A name does not anywhere in the file
+/// when the project defines a function of that name with external linkage
+/// (a `static` one in another file is that file's), or this file defines
+/// one or declares one `static`. Otherwise a macro of that name decides,
+/// by position: from an unconditional `#define` of it in the file to the
+/// next `#undef` of it there, the name is the macro; before the file's
+/// first such directive, it is a macro when a project macro replaces it in
+/// every configuration ([`ProjectLibraryMacros::replaces`]: one in a header
+/// the file's include closure reaches). A definition only in a live `#if`
+/// arm leaves the name as it was, since a build without the arm calls the
+/// library, and a directive in a region the file proves dead does not
+/// count. Build once per file; a call must still resolve to no object
+/// where it stands ([`sole_argument_of_function_call`]).
+///
+/// The test is by spelling over the file's directives and the project's
+/// tables, so it over-approximates in two ways: an object-like project
+/// macro is taken to reach every file, since the prescan records no file
+/// for it, and an `#undef` in a live `#if` arm is taken to undo the macro
+/// for every build.
 #[derive(Clone, Debug, Default)]
-pub struct ProjectMacroNames {
-    function_like: Arc<HashSet<String>>,
-    object_like: Arc<HashSet<String>>,
+pub struct LibraryNames {
+    names: Vec<(&'static str, NameState)>,
 }
 
-impl ProjectMacroNames {
-    /// The names `context` holds.
-    pub fn of(context: &ProjectContext) -> Self {
-        Self {
-            function_like: context.function_macro_names.clone(),
-            object_like: context.defined_macro_names.clone(),
+/// What one candidate name is in a file ([`LibraryNames`]).
+#[derive(Clone, Debug)]
+enum NameState {
+    /// The project's or the file's own function: never the library's.
+    Defined,
+    /// The library's, except where a macro replaces it: `replaced_first`
+    /// before the first of `directives`, the file's `#define` (`true`) and
+    /// `#undef` (`false`) of the name in source order, each with its start
+    /// byte.
+    Library {
+        replaced_first: bool,
+        directives: Vec<(usize, bool)>,
+    },
+}
+
+impl LibraryNames {
+    /// The names among `candidates` in the file `root`, at `file_path`:
+    /// `external_definition` says whether the project defines a function
+    /// of the name with external linkage (pass its summaries), `project`
+    /// what its macros replace.
+    pub fn of(
+        root: &Node,
+        source: &str,
+        candidates: &[&'static str],
+        external_definition: impl Fn(&str) -> bool,
+        project: &ProjectLibraryMacros,
+        file_path: Option<&Path>,
+    ) -> Self {
+        let redefined =
+            library_names_redefined_among(root, source, |name| candidates.contains(&name));
+        let mut directives: Vec<(&str, usize, bool)> = Vec::new();
+        if candidates.iter().any(|name| source.contains(name)) && source.contains('#') {
+            let dead = DeadRegions::of(source);
+            let conditional = collect_conditional_macro_names(source);
+            for def in ["preproc_def", "preproc_function_def"]
+                .into_iter()
+                .flat_map(|kind| query::find_descendants_of_kind(*root, kind))
+            {
+                let Some(name) = def
+                    .child_by_field_name("name")
+                    .map(|n| get_node_text(&n, source))
+                else {
+                    continue;
+                };
+                if let Some(name) = candidates.iter().find(|c| **c == name) {
+                    if !dead.contains_node(&def) && !conditional.contains(*name) {
+                        directives.push((name, def.start_byte(), true));
+                    }
+                }
+            }
+            for call in query::find_descendants_of_kind(*root, "preproc_call") {
+                let is_undef = call
+                    .child_by_field_name("directive")
+                    .is_some_and(|d| get_node_text(&d, source).trim() == "#undef");
+                let Some(name) = call
+                    .child_by_field_name("argument")
+                    .map(|a| get_node_text(&a, source).trim().to_string())
+                else {
+                    continue;
+                };
+                if let Some(name) = candidates.iter().find(|c| **c == name) {
+                    if is_undef && !dead.contains_node(&call) {
+                        directives.push((name, call.start_byte(), false));
+                    }
+                }
+            }
+            directives.sort_by_key(|(_, at, _)| *at);
+        }
+        let names = candidates
+            .iter()
+            .map(|&name| {
+                let state = if external_definition(name) || redefined.contains(name) {
+                    NameState::Defined
+                } else {
+                    NameState::Library {
+                        replaced_first: project.replaces(name, file_path),
+                        directives: directives
+                            .iter()
+                            .filter(|(n, _, _)| *n == name)
+                            .map(|(_, at, define)| (*at, *define))
+                            .collect(),
+                    }
+                };
+                (name, state)
+            })
+            .collect();
+        Self { names }
+    }
+
+    /// Whether `name` names the library's function at byte `at` of the
+    /// file.
+    pub fn library_at(&self, name: &str, at: usize) -> bool {
+        match self.names.iter().find(|(n, _)| *n == name) {
+            Some((
+                _,
+                NameState::Library {
+                    replaced_first,
+                    directives,
+                },
+            )) => !directives
+                .iter()
+                .take_while(|(start, _)| *start < at)
+                .last()
+                .map_or(*replaced_first, |(_, define)| *define),
+            _ => false,
         }
     }
 
-    /// Whether some scanned file or header defines `name` as a macro.
-    pub fn contains(&self, name: &str) -> bool {
-        self.function_like.contains(name) || self.object_like.contains(name)
+    /// Whether `name` names the library's function somewhere in the file.
+    pub fn library_somewhere(&self, name: &str) -> bool {
+        match self.names.iter().find(|(n, _)| *n == name) {
+            Some((
+                _,
+                NameState::Library {
+                    replaced_first,
+                    directives,
+                },
+            )) => !replaced_first || directives.iter().any(|(_, define)| !define),
+            _ => false,
+        }
     }
 }
 
@@ -244,5 +339,66 @@ pub fn compare_with_minimum<'e>(
             Some(minimum) => Some(value.cmp(&minimum)),
             None => (value >= guaranteed).then_some(std::cmp::Ordering::Greater),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `abs` names the library's function at each `abs(` call of
+    /// `code`, in source order; `external` says whether the project defines
+    /// an `abs` with external linkage.
+    fn library_at_each_call(code: &str, external: bool) -> Vec<bool> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parser::c_language()).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let names = LibraryNames::of(
+            &tree.root_node(),
+            code,
+            &["abs", "labs"],
+            |name| external && name == "abs",
+            &ProjectLibraryMacros::default(),
+            None,
+        );
+        query::find_descendants_of_kind(tree.root_node(), "call_expression")
+            .into_iter()
+            .filter_map(|call| call.child_by_field_name("function"))
+            .filter(|callee| get_node_text(callee, code) == "abs")
+            .map(|callee| names.library_at("abs", callee.start_byte()))
+            .collect()
+    }
+
+    #[test]
+    fn a_file_macro_replaces_the_name_from_its_define_to_its_undef() {
+        let code = "int a(int x) { return abs(x); }\n\
+                    #define abs(v) my_abs(v)\n\
+                    int b(int x) { return abs(x); }\n\
+                    #undef abs\n\
+                    int c(int x) { return abs(x); }\n\
+                    #define abs my_abs\n\
+                    int d(int x) { return abs(x); }\n";
+        assert_eq!(
+            library_at_each_call(code, false),
+            vec![true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_dead_or_conditional_definition_leaves_the_library_name() {
+        let dead = "#if 0\n#define abs(v) my_abs(v)\n#endif\nint a(int x) { return abs(x); }\n";
+        assert_eq!(library_at_each_call(dead, false), vec![true]);
+        let conditional =
+            "#ifdef OWN\n#define abs(v) my_abs(v)\n#endif\nint a(int x) { return abs(x); }\n";
+        assert_eq!(library_at_each_call(conditional, false), vec![true]);
+    }
+
+    #[test]
+    fn a_function_of_the_name_is_never_the_library_s() {
+        let own = "static int abs(int v) { return v; }\nint a(int x) { return abs(x); }\n";
+        assert_eq!(library_at_each_call(own, false), vec![false]);
+        let plain = "int a(int x) { return abs(x); }\n";
+        assert_eq!(library_at_each_call(plain, true), vec![false]);
+        assert_eq!(library_at_each_call(plain, false), vec![true]);
     }
 }

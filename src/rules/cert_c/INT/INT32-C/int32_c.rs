@@ -117,11 +117,13 @@ pub struct Int32C {
     /// The integer data model the settings credit: which limit macros and
     /// `sizeof` values are constants.
     data_model: Cell<IntFacts>,
-    /// Every name a scanned file or header defines as a macro.
-    project_macro_names: RefCell<absolute_value::ProjectMacroNames>,
-    /// Which of `abs`, `labs` and `llabs` still name the library's
-    /// function in the current file ([`absolute_value::library_names`]).
-    library_absolute_value: RefCell<Vec<&'static str>>,
+    /// The project's macros, for what replaces a library name in a file.
+    project_library_macros: RefCell<absolute_value::ProjectLibraryMacros>,
+    /// Where `abs`, `labs` and `llabs` name the library's function in the
+    /// current file ([`absolute_value::LibraryNames`]).
+    library_absolute_value: RefCell<absolute_value::LibraryNames>,
+    /// The path of the file being checked, for its include closure.
+    file_path: RefCell<Option<std::path::PathBuf>>,
     /// The settings the rule runs under, for the noreturn set they trust.
     settings: RefCell<Arc<crate::settings::AnalysisSettings>>,
     /// The prescan's cross-file noreturn functions
@@ -156,8 +158,9 @@ impl Int32C {
             memo: ScopeMemo::default(),
             enclosing_declarations: RefCell::new(None),
             data_model: Cell::new(IntFacts::default()),
-            project_macro_names: RefCell::default(),
+            project_library_macros: RefCell::default(),
             library_absolute_value: RefCell::default(),
+            file_path: RefCell::default(),
             settings: RefCell::default(),
             noreturn_functions: RefCell::default(),
             file_noreturn_names: RefCell::default(),
@@ -444,8 +447,13 @@ impl CertRule for Int32C {
         *self.global_writers.borrow_mut() = context.global_writers.clone();
 
         *self.callers.borrow_mut() = context.callers.clone();
-        *self.project_macro_names.borrow_mut() = absolute_value::ProjectMacroNames::of(context);
+        *self.project_library_macros.borrow_mut() =
+            absolute_value::ProjectLibraryMacros::of(context);
         *self.noreturn_functions.borrow_mut() = context.noreturn_functions.clone();
+    }
+
+    fn set_file_path(&self, path: &std::path::Path) {
+        *self.file_path.borrow_mut() = Some(path.to_path_buf());
     }
 
     fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
@@ -492,12 +500,18 @@ impl CertRule for Int32C {
         );
         *self.function_return_types.borrow_mut() =
             overflow_helpers::collect_function_return_types(node, source);
-        *self.library_absolute_value.borrow_mut() = absolute_value::library_names(
+        *self.library_absolute_value.borrow_mut() = absolute_value::LibraryNames::of(
             node,
             source,
             &["abs", "labs", "llabs"],
-            |name| self.function_summaries.borrow().contains_key(name),
-            &self.project_macro_names.borrow(),
+            |name| {
+                self.function_summaries
+                    .borrow()
+                    .get(name)
+                    .is_some_and(|summary| !summary.has_internal_linkage)
+            },
+            &self.project_library_macros.borrow(),
+            self.file_path.borrow().as_deref(),
         );
 
         let visible = self.visible.borrow();
@@ -2232,7 +2246,7 @@ impl Int32C {
             || !self
                 .library_absolute_value
                 .borrow()
-                .contains(&function_name)
+                .library_at(function_name, callee.start_byte())
         {
             return None;
         }

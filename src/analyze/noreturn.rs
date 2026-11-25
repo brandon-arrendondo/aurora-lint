@@ -68,6 +68,7 @@ use crate::utility::cert_c::ast_utils::get_node_text;
 use lang_parsing_substrate::query;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use tree_sitter::Node;
 
 /// A value computed under each combination of the two options that decide
@@ -1093,30 +1094,60 @@ pub fn library_macro_replaces(
     if defines_here {
         return !collect_conditional_macro_names(source).contains(name);
     }
-    let Some(project) = project else {
-        return false;
-    };
-    if project.macros_defined_outside_project.contains(name)
-        || project.conditional_macro_names.contains(name)
-    {
-        return false;
+    project.is_some_and(|project| ProjectLibraryMacros::of(project).replaces(name, file_path))
+}
+
+/// The project's macros as [`library_macro_replaces`] reads them for a file
+/// that does not define the name itself: what a rule keeps from its project
+/// context to ask about a library name file by file.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectLibraryMacros {
+    outside_project: Arc<HashSet<String>>,
+    conditional: Arc<HashSet<String>>,
+    definitions: Arc<HashMap<String, Vec<MacroDefinition>>>,
+    function_arms: Arc<HashMap<String, Vec<crate::analyze::macro_expand::ProjectMacroArm>>>,
+    include_edges: Arc<HashMap<String, Vec<String>>>,
+}
+
+impl ProjectLibraryMacros {
+    /// The tables `project` holds.
+    pub fn of(project: &ProjectContext) -> Self {
+        Self {
+            outside_project: Arc::clone(&project.macros_defined_outside_project),
+            conditional: Arc::clone(&project.conditional_macro_names),
+            definitions: Arc::clone(&project.macro_definitions),
+            function_arms: Arc::clone(&project.function_macro_arms),
+            include_edges: Arc::clone(&project.include_edges),
+        }
     }
-    let object_like = project.macro_definitions.get(name).is_some_and(|defs| {
-        defs.iter()
-            .any(|def| matches!(def, MacroDefinition::Object { .. }))
-    });
-    if object_like {
-        return true;
+
+    /// Whether a project macro named `name` replaces the library function
+    /// in every configuration of the file at `file_path`: one the project
+    /// defines object-like anywhere (no defining file is recorded for it,
+    /// so it is taken to reach every file), or function-like in a header the
+    /// file's include closure reaches. Never one defined only in a live
+    /// `#if` arm, or only outside the project.
+    pub fn replaces(&self, name: &str, file_path: Option<&Path>) -> bool {
+        if self.outside_project.contains(name) || self.conditional.contains(name) {
+            return false;
+        }
+        let object_like = self.definitions.get(name).is_some_and(|defs| {
+            defs.iter()
+                .any(|def| matches!(def, MacroDefinition::Object { .. }))
+        });
+        if object_like {
+            return true;
+        }
+        let Some(arms) = self.function_arms.get(name) else {
+            return false;
+        };
+        let Some(path) = file_path else {
+            return false;
+        };
+        let closure = IncludeClosure::of(&self.include_edges, path).unwrap_or_default();
+        arms.iter()
+            .any(|arm| arm.files.iter().any(|file| closure.may_include(file)))
     }
-    let Some(arms) = project.function_macro_arms.get(name) else {
-        return false;
-    };
-    let Some(path) = file_path else {
-        return false;
-    };
-    let closure = IncludeClosure::of(&project.include_edges, path).unwrap_or_default();
-    arms.iter()
-        .any(|arm| arm.files.iter().any(|file| closure.may_include(file)))
 }
 
 /// True if `node` is an `expression_statement` calling one of the C standard

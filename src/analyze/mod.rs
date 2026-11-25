@@ -2355,6 +2355,7 @@ pub(crate) fn compute_vra_if_needed(
         &constant_tables,
         data_model,
         iec_60559_sqrt,
+        file_path,
     );
     let functions = function_definitions_by_start(root_node);
     let mut results = HashMap::new();

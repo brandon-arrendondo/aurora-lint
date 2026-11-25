@@ -12372,3 +12372,54 @@ fn con03_reads_a_type_name_by_its_definition_and_stays_silent_without_one() {
     );
     assert_eq!(reported(&[]), ["spare", "log_fd", "tally"]);
 }
+
+/// INT32-C's abs findings, as `file:line`, for a directory where `my_abs.h`
+/// defines `abs` as a macro, `includer.c` includes it and `other.c` does
+/// not, `own_static.c` defines its own `static abs`, `external_labs.c`
+/// defines `labs` for every file, and `undo.c` includes the header and
+/// `#undef`s the macro.
+fn int32_abs_library_name_findings() -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let tree = fixtures().join("int32_abs_library_names").join("f");
+    let manifest = fixtures().join("manifest_int32.toml");
+    let (code, _, _) = run_aurora_lint(&[
+        tree.to_str().unwrap(),
+        "-m",
+        manifest.to_str().unwrap(),
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let content = std::fs::read_to_string(&out).unwrap();
+    let violations: Vec<serde_json::Value> = serde_json::from_str(&content).unwrap();
+    let mut found: Vec<String> = violations
+        .iter()
+        .filter(|v| {
+            v["rule_id"] == "INT32-C"
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("most negative value"))
+        })
+        .map(|v| {
+            let file = v["file"].as_str().unwrap();
+            let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+            format!("{name}:{}", v["line"])
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn int32_abs_is_the_library_s_where_nothing_in_reach_replaces_it() {
+    // `other.c` neither includes the header that makes `abs` a macro nor
+    // defines one: another file's `static abs` is that file's own. `undo.c`
+    // includes the macro and then undefines it. The macro reaches
+    // `includer.c`, `own_static.c` calls its own function, and the external
+    // `labs` is every file's.
+    assert_eq!(
+        int32_abs_library_name_findings(),
+        vec!["other.c:4", "undo.c:6"]
+    );
+}
