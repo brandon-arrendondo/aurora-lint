@@ -1770,6 +1770,100 @@ pub fn condition_lower_bound(
     }
 }
 
+/// Whether `condition`, known to have evaluated to `known_true`, proves that
+/// `var` is not one value: `compare` says how an operand compares with that
+/// value (`Some(Equal)` for an operand that is it, `None` for one it cannot
+/// place).
+///
+/// Decomposed as [`condition_lower_bound`] is: a true `&&` or a false `||`
+/// makes each side a fact (either one is enough), `!` flips the truth, and
+/// parentheses are transparent, casts not. A leaf is `var OP c`, either
+/// operand order, read with the operator negated when the leaf is known
+/// false. `!=` the value, `==` another value, `>` the value or more, `>=`
+/// more than it, `<` the value or less and `<=` less than it prove it, so
+/// the early exit `if (x == INT_MIN) return;` and the conjunct
+/// `x > INT_MIN &&` both do.
+pub fn condition_excludes_value(
+    condition: &Node,
+    var: &dyn Fn(&Node) -> bool,
+    known_true: bool,
+    source: &str,
+    compare: &dyn Fn(&Node) -> Option<std::cmp::Ordering>,
+) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let cond = unwrap_parens(condition);
+    match cond.kind() {
+        "binary_expression" => {
+            let Some(op) = cond.child_by_field_name("operator").map(|o| o.kind()) else {
+                return false;
+            };
+            let (Some(left), Some(right)) = (
+                cond.child_by_field_name("left"),
+                cond.child_by_field_name("right"),
+            ) else {
+                return false;
+            };
+            let side =
+                |n: &Node, truth: bool| condition_excludes_value(n, var, truth, source, compare);
+            match op {
+                "&&" if known_true => side(&left, true) || side(&right, true),
+                "||" if !known_true => side(&left, false) || side(&right, false),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    let is_var = |n: &Node| var(&strip_parens(n));
+                    let (op, constant) = match (is_var(&left), is_var(&right)) {
+                        (true, false) => (op, right),
+                        (false, true) => (
+                            match op {
+                                "<" => ">",
+                                "<=" => ">=",
+                                ">" => "<",
+                                ">=" => "<=",
+                                other => other,
+                            },
+                            left,
+                        ),
+                        _ => return false,
+                    };
+                    let op = if known_true {
+                        op
+                    } else {
+                        match op {
+                            "==" => "!=",
+                            "!=" => "==",
+                            "<" => ">=",
+                            "<=" => ">",
+                            ">" => "<=",
+                            _ => "<",
+                        }
+                    };
+                    let Some(order) = compare(&strip_parens(&constant)) else {
+                        return false;
+                    };
+                    match op {
+                        "!=" => order == Equal,
+                        "==" => order != Equal,
+                        ">" => order != Less,
+                        ">=" => order == Greater,
+                        "<" => order != Greater,
+                        _ => order == Less,
+                    }
+                }
+                _ => false,
+            }
+        }
+        "unary_expression" => {
+            let is_not = cond
+                .child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "!");
+            is_not
+                && cond.child_by_field_name("argument").is_some_and(|arg| {
+                    condition_excludes_value(&arg, var, !known_true, source, compare)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// `node`'s source text with every whitespace character removed and any
 /// outer parentheses peeled -- the spelling [`condition_excludes_zero`]
 /// matches its `exprs` against, so `( a - b )` and `a-b` compare equal.
@@ -3367,6 +3461,94 @@ mod tests {
                 condition_lower_bound(&cond, &is_var, branch?, src, &eval, &unsigned_view)
             })
             .max()
+    }
+
+    /// Whether some dominating condition with a known branch at the `sink(`
+    /// call proves `i` is not 5, by `condition_excludes_value`.
+    fn excludes_five_at_sink(src: &str) -> bool {
+        let tree = parse_c_code(src);
+        let site = query::find_descendants_of_kind(tree.root_node(), "call_expression")
+            .into_iter()
+            .find(|n| {
+                n.child_by_field_name("function")
+                    .is_some_and(|f| get_node_text(&f, src) == "sink")
+            })
+            .expect("fixture has a sink() call");
+        let macros = MacroConstantMap::new();
+        let compare = |n: &Node| try_evaluate_expr(n, src, &macros).map(|v| v.cmp(&5));
+        let is_var = binds_as(&sink_argument(&site, "i", src), src);
+        dominating_conditions_with_branches(&site)
+            .into_iter()
+            .any(|(cond, branch)| {
+                branch.is_some_and(|truth| {
+                    condition_excludes_value(&cond, &is_var, truth, src, &compare)
+                })
+            })
+    }
+
+    #[test]
+    fn excludes_value_reads_each_operator_against_the_value() {
+        // (test, constant, proves `i != 5` where it holds, where it fails)
+        let cases = [
+            ("!=", 5, true, false),
+            ("!=", 4, false, true),
+            ("==", 5, false, true),
+            ("==", 4, true, false),
+            (">", 5, true, false),
+            (">", 4, false, true),
+            (">=", 6, true, false),
+            (">=", 5, false, true),
+            ("<", 5, true, false),
+            ("<", 6, false, true),
+            ("<=", 4, true, false),
+            ("<=", 5, false, true),
+        ];
+        for (op, c, when_true, when_false) in cases {
+            let held = format!("void f(int i) {{ if (i {op} {c}) sink(i); }}");
+            let failed = format!("void f(int i) {{ if (i {op} {c}) ; else sink(i); }}");
+            assert_eq!(excludes_five_at_sink(&held), when_true, "{held}");
+            assert_eq!(excludes_five_at_sink(&failed), when_false, "{failed}");
+        }
+    }
+
+    #[test]
+    fn excludes_value_decomposes_as_the_bound_readers_do() {
+        // Operand order, a true conjunct, a false disjunct, a negation.
+        assert!(excludes_five_at_sink(
+            "void f(int i) { if (5 != i) sink(i); }"
+        ));
+        assert!(excludes_five_at_sink(
+            "void f(int i) { if (5 < i) sink(i); }"
+        ));
+        assert!(excludes_five_at_sink(
+            "void f(int i, int j) { if (j && i != 5) sink(i); }"
+        ));
+        assert!(excludes_five_at_sink(
+            "int f(int i, int j) { if (j || i == 5) return 0; sink(i); return 1; }"
+        ));
+        assert!(excludes_five_at_sink(
+            "void f(int i) { if (!(i == 5)) sink(i); }"
+        ));
+        assert!(excludes_five_at_sink(
+            "void f(int i) { i != 5 && sink(i); }"
+        ));
+        // A true disjunction, a false conjunction, another variable, a cast,
+        // and a constant it cannot place prove nothing.
+        assert!(!excludes_five_at_sink(
+            "void f(int i, int j) { if (j || i != 5) sink(i); }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "int f(int i, int j) { if (j && i == 5) return 0; sink(i); return 1; }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "void f(int i, int j) { if (j != 5) sink(i); }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "void f(int i) { if ((char)i != 5) sink(i); }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "void f(int i, int k) { if (i != k) sink(i); }"
+        ));
     }
 
     #[test]

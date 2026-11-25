@@ -8,6 +8,7 @@ use crate::analyze::context::SummaryLookup;
 use crate::analyze::context::{ProjectContext, ScopedTable, VisibleTypes};
 use crate::analyze::function_summary::{self, FunctionSummary};
 use crate::analyze::macro_expand::FunctionMacro;
+use crate::analyze::noreturn::ByNoreturnTrust;
 use crate::analyze::value_range::RangeAnalysisResult;
 use crate::analyze::vra_access;
 use crate::manifest::Severity;
@@ -21,6 +22,7 @@ use crate::utility::cert_c::data_model::{self, Rank};
 use crate::utility::cert_c::expr_type::{self, integer_literal_width, FileTypes, TypeEnv};
 use crate::utility::cert_c::float_typing;
 use crate::utility::cert_c::guard_dominance;
+use crate::utility::cert_c::nonzero_facts;
 use crate::utility::cert_c::overflow_helpers;
 use crate::utility::cert_c::pointer_typing::{self, PointerFacts};
 use crate::utility::cert_c::std_functions;
@@ -120,6 +122,15 @@ pub struct Int32C {
     /// Which of `abs`, `labs` and `llabs` still name the library's
     /// function in the current file ([`absolute_value::library_names`]).
     library_absolute_value: RefCell<Vec<&'static str>>,
+    /// The settings the rule runs under, for the noreturn set they trust.
+    settings: RefCell<Arc<crate::settings::AnalysisSettings>>,
+    /// The prescan's cross-file noreturn functions
+    /// (`ProjectContext::noreturn_functions`), under each noreturn setting.
+    noreturn_functions: RefCell<ByNoreturnTrust<Arc<HashSet<String>>>>,
+    /// The functions that do not return as the current file sees them,
+    /// for an early exit before an abs call; built on its first use in a
+    /// file.
+    file_noreturn_names: RefCell<Option<HashSet<String>>>,
 }
 
 impl Int32C {
@@ -147,6 +158,9 @@ impl Int32C {
             data_model: Cell::new(IntFacts::default()),
             project_macro_names: RefCell::default(),
             library_absolute_value: RefCell::default(),
+            settings: RefCell::default(),
+            noreturn_functions: RefCell::default(),
+            file_noreturn_names: RefCell::default(),
         }
     }
 
@@ -401,6 +415,7 @@ impl CertRule for Int32C {
 
     fn set_analysis_settings(&self, settings: &std::sync::Arc<crate::settings::AnalysisSettings>) {
         self.data_model.set(settings.facts);
+        *self.settings.borrow_mut() = Arc::clone(settings);
     }
 
     fn rule_id(&self) -> &'static str {
@@ -430,6 +445,7 @@ impl CertRule for Int32C {
 
         *self.callers.borrow_mut() = context.callers.clone();
         *self.project_macro_names.borrow_mut() = absolute_value::ProjectMacroNames::of(context);
+        *self.noreturn_functions.borrow_mut() = context.noreturn_functions.clone();
     }
 
     fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
@@ -468,6 +484,7 @@ impl CertRule for Int32C {
         self.param_names_cache.borrow_mut().clear();
         self.function_text_cache.borrow_mut().clear();
         *self.enclosing_declarations.borrow_mut() = None;
+        *self.file_noreturn_names.borrow_mut() = None;
 
         *self.pointer_facts.borrow_mut() = PointerFacts::collect(node, source).with_project(
             self.project_arrays.borrow().clone(),
@@ -2169,36 +2186,36 @@ impl Int32C {
             return;
         }
 
-        // Skip if abs() call is part of a comparison condition (it IS a bounds check).
-        // Pattern: if (abs(x) <= limit) { ... } — the abs() is the safety check itself.
-        if self.is_inside_comparison_condition(node) {
+        // Skip when control reaching the call has ruled the minimum out.
+        if self.abs_argument_guarded(node, argument, source, function_name, env) {
             return;
         }
 
-        if !self.has_abs_overflow_check(node, source) {
-            let start_point = node.start_position();
-            let expr_text = get_node_text(node, source);
+        let start_point = node.start_position();
+        let expr_text = get_node_text(node, source);
 
-            violations.push(RuleViolation {
-                rule_id: self.rule_id().to_string(),
-                severity: Severity::High,
-                message: format!(
-                    "{}() may overflow when called with most negative value ({}): '{}'",
-                    function_name,
-                    match function_name {
-                        "labs" => "LONG_MIN",
-                        "llabs" => "LLONG_MIN",
-                        _ => "INT_MIN",
-                    },
-                    expr_text
-                ),
-                file_path: String::new(),
-                line: start_point.row + 1,
-                column: start_point.column + 1,
-                suggestion: Some("Check if argument equals INT_MIN/LONG_MIN/LLONG_MIN before calling abs/labs/llabs".to_string()),
+        violations.push(RuleViolation {
+            rule_id: self.rule_id().to_string(),
+            severity: Severity::High,
+            message: format!(
+                "{}() may overflow when called with most negative value ({}): '{}'",
+                function_name,
+                match function_name {
+                    "labs" => "LONG_MIN",
+                    "llabs" => "LLONG_MIN",
+                    _ => "INT_MIN",
+                },
+                expr_text
+            ),
+            file_path: String::new(),
+            line: start_point.row + 1,
+            column: start_point.column + 1,
+            suggestion: Some(
+                "Check if argument equals INT_MIN/LONG_MIN/LLONG_MIN before calling abs/labs/llabs"
+                    .to_string(),
+            ),
             ..Default::default()
-            });
-        }
+        });
     }
 
     /// The one argument of `call`, a call of `function_name`, when that is
@@ -2222,61 +2239,70 @@ impl Int32C {
         absolute_value::sole_argument_of_function_call(call, &callee, source)
     }
 
-    /// Check if this node is inside a comparison that's part of a condition
-    /// (e.g., `if (abs(x) <= limit)`).
-    fn is_inside_comparison_condition(&self, node: &Node) -> bool {
-        let mut current = node.parent();
-        let mut depth = 0;
-        while let Some(parent) = current {
-            if depth > 10 {
-                break;
-            }
-            match parent.kind() {
-                "binary_expression" => {
-                    // Check if this is a comparison operator
-                    for i in 0..parent.child_count() {
-                        if let Some(c) = parent.child(i) {
-                            if matches!(c.kind(), "<" | "<=" | ">" | ">=" | "==" | "!=") {
-                                // Now check if the comparison is part of an if/while condition
-                                if let Some(grandparent) = parent.parent() {
-                                    if grandparent.kind() == "parenthesized_expression" {
-                                        if let Some(ggp) = grandparent.parent() {
-                                            if matches!(
-                                                ggp.kind(),
-                                                "if_statement" | "while_statement"
-                                            ) {
-                                                return true;
-                                            }
-                                        }
-                                    }
-                                    // Also handle: if (abs(x) <= y && ...)
-                                    if matches!(grandparent.kind(), "binary_expression") {
-                                        if let Some(ggp) = grandparent.parent() {
-                                            if ggp.kind() == "parenthesized_expression" {
-                                                if let Some(gggp) = ggp.parent() {
-                                                    if matches!(
-                                                        gggp.kind(),
-                                                        "if_statement" | "while_statement"
-                                                    ) {
-                                                        return true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                return false;
-                            }
-                        }
-                    }
-                }
-                "function_definition" | "translation_unit" => break,
-                _ => {}
-            }
-            current = parent.parent();
-            depth += 1;
+    /// Whether control reaching `call`, a call of the library's
+    /// `function_name` with `argument`, has ruled out the parameter's most
+    /// negative value: the argument is a variable whose value reaches the
+    /// parameter unchanged ([`abs_operand_reaching_unchanged`]), and either
+    /// value-range analysis keeps it above the minimum there or a condition
+    /// known to hold there excludes the minimum
+    /// ([`nonzero_facts::known_conditions`],
+    /// [`guard_dominance::condition_excludes_value`]): an enclosing test, an
+    /// `&&` conjunct before the call, a `?:` branch, or an early exit. A
+    /// comparison the call itself stands in proves nothing of its
+    /// argument: `abs(x) < 10` is `abs(INT_MIN)` when `x` may be `INT_MIN`.
+    fn abs_argument_guarded(
+        &self,
+        call: &Node,
+        argument: Node,
+        source: &str,
+        function_name: &str,
+        env: &TypeEnv,
+    ) -> bool {
+        let Some(rank) = absolute_value::parameter_rank(function_name) else {
+            return false;
+        };
+        let Some(operand) = abs_operand_reaching_unchanged(argument, source, function_name, env)
+        else {
+            return false;
+        };
+        let name = get_node_text(&operand, source).to_string();
+        let facts = self.data_model.get();
+        let (guaranteed_minimum, _) = facts.guaranteed_range(true, rank);
+        let minimum = facts
+            .range(true, rank)
+            .map_or(guaranteed_minimum - 1, |(lo, _)| lo);
+        let above_minimum = self
+            .vra_var_ranges_at(call, source)
+            .and_then(|ranges| ranges.get(&name).copied())
+            .is_some_and(|range| i128::from(range.min) > minimum);
+        if above_minimum {
+            return true;
         }
-        false
+        if self.file_noreturn_names.borrow().is_none() {
+            let settings = Arc::clone(&self.settings.borrow());
+            let root = ast_utils::ancestors(call).last().unwrap_or(*call);
+            *self.file_noreturn_names.borrow_mut() =
+                Some(crate::analyze::noreturn::noreturn_names_for_file(
+                    self.noreturn_functions.borrow().get(&settings),
+                    &root,
+                    source,
+                    &settings,
+                ));
+        }
+        let noreturn = self.file_noreturn_names.borrow();
+        let known = nonzero_facts::known_conditions(
+            call,
+            std::slice::from_ref(&name),
+            source,
+            noreturn.as_ref().expect("built above"),
+        );
+        let macros = self.current_macros.borrow();
+        let eval = |n: &Node| const_eval::try_evaluate_expr(n, source, &*macros);
+        let compare = absolute_value::compare_with_minimum(rank, facts, source, &eval);
+        let var = guard_dominance::binds_as(&operand, source);
+        known.iter().any(|(condition, truth)| {
+            guard_dominance::condition_excludes_value(condition, &var, *truth, source, &compare)
+        })
     }
 
     /// Collect variable types from function parameters and local declarations.
@@ -3986,19 +4012,6 @@ impl Int32C {
             || guard_dominance::has_dominating_limit_guard(node, node, source)
     }
 
-    fn has_abs_overflow_check(&self, node: &Node, source: &str) -> bool {
-        // Check if there's a check for INT_MIN/LONG_MIN/LLONG_MIN before the abs call
-        if self.has_surrounding_check(node, source, &["INT_MIN", "if"])
-            || self.has_surrounding_check(node, source, &["LONG_MIN", "if"])
-            || self.has_surrounding_check(node, source, &["LLONG_MIN", "if"])
-        {
-            return true;
-        }
-        self.has_function_level_overflow_check(node, source, &["INT_MIN", "if"])
-            || self.has_function_level_overflow_check(node, source, &["LONG_MIN", "if"])
-            || self.has_function_level_overflow_check(node, source, &["LLONG_MIN", "if"])
-    }
-
     /// Check if the function containing this node has overflow checking code (all patterns must match).
     /// Scoped to operands: requires at least one operand name from the flagged expression to appear
     /// near the overflow guard pattern, preventing one variable's check from suppressing another's.
@@ -4320,6 +4333,42 @@ fn is_simple_c_identifier(s: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The variable `argument`, the argument of a call of the library's
+/// `abs`, `labs` or `llabs` (`function_name`), passes to the parameter with
+/// its value unchanged: through parentheses and casts each of which holds
+/// every value it receives, to a parameter type that holds them too (its
+/// own type, or one [`absolute_value::IntegerValues::fit_in`]), so a guard on the variable
+/// is a guard on the parameter. `None` for any other argument, and for a
+/// variable of no known integer type.
+fn abs_operand_reaching_unchanged<'t>(
+    argument: Node<'t>,
+    source: &str,
+    function_name: &str,
+    env: &TypeEnv,
+) -> Option<Node<'t>> {
+    let rank = absolute_value::parameter_rank(function_name)?;
+    let (operand, casts) = absolute_value::peel_casts(argument)?;
+    if operand.kind() != "identifier" {
+        return None;
+    }
+    let values_of = |node: &Node| {
+        expr_type::expr_type(node, source, env)
+            .and_then(|ty| absolute_value::IntegerValues::of(&ty, env.model))
+    };
+    // A type holds its own values, whatever widths the model leaves open.
+    let keeps = |from: absolute_value::IntegerValues, to| from == to || from.fit_in(to);
+    let mut values = values_of(&operand)?;
+    for cast in casts.iter().rev() {
+        let to = values_of(cast)?;
+        if !keeps(values, to) {
+            return None;
+        }
+        values = to;
+    }
+    let parameter = absolute_value::IntegerValues::signed_of_rank(rank, env.model);
+    keeps(values, parameter).then_some(operand)
 }
 
 /// Whether `argument`, the argument of a call of the library's `abs`,

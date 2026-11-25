@@ -210,3 +210,39 @@ impl IntegerValues {
             .is_some_and(|bits| bits < parameter.width.min)
     }
 }
+
+/// How an operand compares with the most negative value of the signed
+/// parameter type of rank `rank` under `facts`, for
+/// [`guard_dominance::condition_excludes_value`]: `Equal` for that type's
+/// `<limits.h>` minimum (`INT_MIN`, `LONG_MIN`, `LLONG_MIN`, which is that
+/// value under every data model, C11 5.2.4.2.1), and otherwise by the value
+/// `eval` gives the operand. Where the facts leave the minimum open, a value
+/// is known to be above it only when it is no lower than the minimum every
+/// implementation's type reaches (`IntFacts::guaranteed_range`).
+///
+/// [`guard_dominance::condition_excludes_value`]: crate::utility::cert_c::guard_dominance::condition_excludes_value
+pub fn compare_with_minimum<'e>(
+    rank: Rank,
+    facts: IntFacts,
+    source: &'e str,
+    eval: &'e dyn Fn(&Node) -> Option<i64>,
+) -> impl Fn(&Node) -> Option<std::cmp::Ordering> + 'e {
+    let limit = match rank {
+        Rank::Int => "INT_MIN",
+        Rank::Long => "LONG_MIN",
+        Rank::LongLong => "LLONG_MIN",
+        _ => "",
+    };
+    let exact = facts.range(true, rank).map(|(lo, _)| lo);
+    let (guaranteed, _) = facts.guaranteed_range(true, rank);
+    move |operand: &Node| {
+        if operand.kind() == "identifier" && get_node_text(operand, source) == limit {
+            return Some(std::cmp::Ordering::Equal);
+        }
+        let value = i128::from(eval(operand)?);
+        match exact {
+            Some(minimum) => Some(value.cmp(&minimum)),
+            None => (value >= guaranteed).then_some(std::cmp::Ordering::Greater),
+        }
+    }
+}
