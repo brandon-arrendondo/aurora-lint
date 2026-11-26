@@ -655,6 +655,23 @@ fn clamp_to_type_range(range: ValueRange, var_type: &Option<VarType>) -> ValueRa
     )
 }
 
+/// The range a value in `range` has once an assignment converts it to
+/// `vt`: the same range when the type holds it, and otherwise the type's
+/// whole range. A conversion to a signed type of a value it does not hold
+/// gives an implementation-defined result (C11 6.3.1.3p3), and to an
+/// unsigned type a wrapped one, so neither stops at the bound the way
+/// [`clamp_to_type_range`]'s saturation, which keeps loop arithmetic a
+/// fixed point, reads it: `x = u` for an `unsigned u` above `INT_MAX` may
+/// make `x` negative.
+fn convert_to_type_range(range: ValueRange, vt: &VarType) -> ValueRange {
+    let bounds = vt.full_range();
+    if range.min < bounds.min || range.max > bounds.max {
+        bounds
+    } else {
+        range
+    }
+}
+
 /// Process a declaration, extracting type and initial value range.
 fn process_declaration_range(
     node: &Node,
@@ -857,7 +874,7 @@ fn process_simple_assignment_range(
     if let Some(raw_range) = const_eval::try_evaluate_range(right, source, macros, var_ranges) {
         let var_type = state.get(var_name).and_then(|t| t.var_type.clone());
         let range = match &var_type {
-            Some(vt) => clamp_to_type_range(apply_unsigned_wrapping(raw_range, vt), &var_type),
+            Some(vt) => convert_to_type_range(apply_unsigned_wrapping(raw_range, vt), vt),
             None => raw_range,
         };
         state.insert(var_name.to_string(), TypedRange { range, var_type });
@@ -1502,32 +1519,30 @@ fn parse_comparison_condition(
             .or_else(|| const_eval::try_evaluate_range(side, source, macros, &var_ranges))
     };
     // A signed variable compared in an unsigned type (`x >= 0u`) is
-    // compared as a converted value, which bounds nothing of its own.
-    let unsigned_view = |var: &Node| library.compares_signed_var_unsigned(node, var, source);
-    if let Some(var_name) =
-        extract_simple_var(&left, source, names).filter(|_| !unsigned_view(&left))
-    {
+    // compared as a converted value, which bounds it only as
+    // `unsigned_comparison_info` reads.
+    let comparison_info = |var: &Node, var_name: String, op: &str, bound: ValueRange| {
+        if library.compares_signed_var_unsigned(node, var, source) {
+            library
+                .keeps_order_against_unsigned(var, bound, source)
+                .then(|| unsigned_comparison_info(var_name, op, bound, state))
+                .flatten()
+        } else {
+            make_comparison_info(var_name, op, bound, state, false)
+        }
+    };
+    if let Some(var_name) = extract_simple_var(&left, source, names) {
         if let Some(bound) = bound_of(&right) {
-            if let Some(info) = make_comparison_info(var_name, &op, bound, state, false) {
+            if let Some(info) = comparison_info(&left, var_name, &op, bound) {
                 results.push(info);
             }
         }
     }
 
     // Case 2: evaluable expression on left, identifier on right (reversed)
-    if let Some(var_name) =
-        extract_simple_var(&right, source, names).filter(|_| !unsigned_view(&right))
-    {
+    if let Some(var_name) = extract_simple_var(&right, source, names) {
         if let Some(bound) = bound_of(&left) {
-            // Reverse the operator
-            let rev_op = match op.as_str() {
-                "<" => ">",
-                "<=" => ">=",
-                ">" => "<",
-                ">=" => "<=",
-                other => other, // == and != are symmetric
-            };
-            if let Some(info) = make_comparison_info(var_name, rev_op, bound, state, false) {
+            if let Some(info) = comparison_info(&right, var_name, reversed(&op), bound) {
                 results.push(info);
             }
         }
@@ -1574,6 +1589,39 @@ fn parse_comparison_condition(
     }
 
     results
+}
+
+/// What `var OP K` says of a signed variable when the comparison converts
+/// it to an unsigned type, for a constant `K` its type holds
+/// ([`LibraryCalls::keeps_order_against_unsigned`]). A negative value
+/// converts to one above every such `K` (it gains at least `2^N` and loses
+/// at most `2^(N-1)`), so `==` and `!=` mean what they do in the
+/// variable's type, `x < K` and `x <= K` hold only for a value in
+/// `[0, K)` or `[0, K]`, and the false edges of `>` and `>=` the same;
+/// the true edges of `>` and `>=`, and the false edges of `<` and `<=`, are
+/// also taken by every negative value, so they narrow nothing.
+fn unsigned_comparison_info(
+    var_name: String,
+    op: &str,
+    bound: ValueRange,
+    state: &RangeMap,
+) -> Option<RangeConditionInfo> {
+    let info = make_comparison_info(var_name, op, bound, state, false)?;
+    let non_negative = |range: ValueRange| ValueRange::new(range.min.max(0), range.max);
+    match op {
+        "==" | "!=" => Some(info),
+        "<" | "<=" => Some(RangeConditionInfo {
+            true_range: info.true_range.map(non_negative),
+            false_range: None,
+            ..info
+        }),
+        ">" | ">=" => Some(RangeConditionInfo {
+            true_range: None,
+            false_range: info.false_range.map(non_negative),
+            ..info
+        }),
+        _ => None,
+    }
 }
 
 /// The comparison `a OP b` read as `b OP' a`.
@@ -1650,9 +1698,37 @@ impl<'a> ConstantReader<'a> {
     /// is; the constant evaluator reads such a name only from the data
     /// model's own limits.
     fn may_be_integer_constant(&self, node: &Node) -> bool {
-        use crate::utility::cert_c::constant_expression::{
-            ConstantExpressions, Constness, ProjectTables,
-        };
+        use crate::utility::cert_c::constant_expression::Constness;
+        self.with_test(node, |test, node| {
+            test.integer_constant_expression(&node) != Constness::NotConstant
+        })
+        .unwrap_or(false)
+    }
+
+    /// The type of the integer constant `node` from its spelling, its
+    /// enumerator or its macro's replacement list
+    /// ([`ConstantExpressions::constant_type`]); `None` for anything else.
+    ///
+    /// [`ConstantExpressions::constant_type`]: crate::utility::cert_c::constant_expression::ConstantExpressions::constant_type
+    fn constant_type(
+        &self,
+        node: &Node,
+        facts: crate::settings::IntFacts,
+    ) -> Option<crate::utility::cert_c::expr_type::CType> {
+        self.with_test(node, |test, node| test.constant_type(&node, facts))
+            .flatten()
+    }
+
+    /// `answer` of the file's test and the node of its tree that is `node`.
+    fn with_test<T>(
+        &self,
+        node: &Node,
+        answer: impl FnOnce(
+            &crate::utility::cert_c::constant_expression::ConstantExpressions<'a, 'a>,
+            Node<'a>,
+        ) -> T,
+    ) -> Option<T> {
+        use crate::utility::cert_c::constant_expression::{ConstantExpressions, ProjectTables};
         // The same node, reached from the root the test holds: the test is
         // typed by that tree's lifetime, which the caller's node need not
         // share, so it is found again by its byte range and kind.
@@ -1665,9 +1741,7 @@ impl<'a> ConstantReader<'a> {
             }
             found = n.parent().filter(|p| p.byte_range() == node.byte_range());
         }
-        let Some(node) = found else {
-            return false;
-        };
+        let node = found?;
         let test = self.test.get_or_init(|| {
             let tables = self.tables.get_or_init(|| {
                 self.project
@@ -1676,7 +1750,7 @@ impl<'a> ConstantReader<'a> {
             });
             ConstantExpressions::new(self.root, self.source, tables)
         });
-        test.integer_constant_expression(&node) != Constness::NotConstant
+        Some(answer(test, node))
     }
 }
 
@@ -1694,9 +1768,39 @@ impl<'a> LibraryCalls<'a> {
             crate::utility::cert_c::expr_type::expr_type(n, source, env)
                 .and_then(|ty| IntegerValues::of(&ty, self.facts))
         };
+        // An operand the type reader cannot type may be a macro constant
+        // (`#define ULIM 5u`) or an enumerator, typed from what it is.
+        let operand_values = |n: &Node| {
+            values_of(n).or_else(|| {
+                let constants = self.constants.as_ref()?;
+                IntegerValues::of(&constants.constant_type(n, self.facts)?, self.facts)
+            })
+        };
         values_of(var).is_some_and(|v| v.signed == Some(true))
-            && absolute_value::comparison_signedness(comparison, source, self.facts, &values_of)
-                == Some(false)
+            && absolute_value::comparison_signedness(
+                comparison,
+                source,
+                self.facts,
+                &operand_values,
+            ) == Some(false)
+    }
+
+    /// Whether `bound` is one constant `K` that the type of the signed
+    /// variable `var` holds on every implementation the facts allow
+    /// (`0 <= K <= max`, [`IntegerValues::guaranteed_bounds`]), so that
+    /// comparing `var` with `K` in an unsigned type orders it as
+    /// [`unsigned_comparison_info`] reads.
+    fn keeps_order_against_unsigned(&self, var: &Node, bound: ValueRange, source: &str) -> bool {
+        let Some(env) = self.types.as_ref() else {
+            return false;
+        };
+        let maximum = crate::utility::cert_c::expr_type::expr_type(var, source, env)
+            .and_then(|ty| IntegerValues::of(&ty, self.facts))
+            .and_then(IntegerValues::guaranteed_bounds)
+            .map(|(_, max)| max);
+        bound.min == bound.max
+            && bound.min >= 0
+            && maximum.is_some_and(|max| i128::from(bound.max) <= max)
     }
 
     #[allow(clippy::too_many_arguments)]

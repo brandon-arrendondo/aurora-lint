@@ -37,7 +37,9 @@ use crate::utility::cert_c::ast_utils::{
 use crate::utility::cert_c::declarator_utils::{
     inner_declarator, typedef_declarators, TypedefShape,
 };
-use crate::utility::cert_c::expr_type::is_standard_typedef_name;
+use crate::utility::cert_c::expr_type::{
+    is_standard_typedef_name, number_literal_type, CType, IntFacts, Rank, Sign,
+};
 
 /// Whether an expression is an integer constant expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +201,125 @@ impl<'a, 'p> ConstantExpressions<'a, 'p> {
         self.work_left.set(WORK);
         self.cut_short.set(false);
         self.expression(*expr, self.source, *expr, 0)
+    }
+
+    /// The type of `expr`, a node of this file, when it is an integer
+    /// constant whose type the expression shows: a literal, by its digits
+    /// and suffix (C11 6.4.4.1, [`number_literal_type`]); an enumerator,
+    /// which is `int` (6.7.2.2p3); or an object-like macro, by its
+    /// replacement list, read the same way, when every live definition
+    /// gives the same type. Parentheses and unary `-`, `+` and `~` keep the
+    /// type, as a literal is never below `int`. `None` for anything else, or
+    /// a name an object in scope declares. `expr` may come from another
+    /// borrow of the same tree: it is found again in this one by its byte
+    /// range and kind.
+    ///
+    /// [`number_literal_type`]: crate::utility::cert_c::expr_type::number_literal_type
+    pub fn constant_type(&self, expr: &Node, facts: IntFacts) -> Option<CType> {
+        let expr = self.own_node(expr)?;
+        self.work_left.set(WORK);
+        self.typed(expr, self.source, expr, 0, facts)
+    }
+
+    /// The node of this test's tree with `node`'s byte range and kind.
+    fn own_node(&self, node: &Node) -> Option<Node<'a>> {
+        let mut found = self
+            .root
+            .descendant_for_byte_range(node.start_byte(), node.end_byte());
+        while let Some(n) = found {
+            if n.kind_id() == node.kind_id() && n.byte_range() == node.byte_range() {
+                return Some(n);
+            }
+            found = n.parent().filter(|p| p.byte_range() == node.byte_range());
+        }
+        None
+    }
+
+    fn typed<'e>(
+        &self,
+        expr: Node<'e>,
+        src: &str,
+        anchor: Node<'a>,
+        depth: usize,
+        facts: IntFacts,
+    ) -> Option<CType> {
+        if depth > DEPTH || self.work_left.get() == 0 {
+            return None;
+        }
+        self.work_left.set(self.work_left.get() - 1);
+        match expr.kind() {
+            "number_literal" => {
+                let text = get_node_text(&expr, src).trim_start_matches(['-', '+']);
+                is_integer_literal(text)
+                    .then(|| number_literal_type(text, facts))
+                    .flatten()
+            }
+            "parenthesized_expression" => {
+                self.typed(expr.named_child(0)?, src, anchor, depth + 1, facts)
+            }
+            "unary_expression" => {
+                let operator = expr.child_by_field_name("operator")?;
+                if !matches!(get_node_text(&operator, src), "-" | "+" | "~") {
+                    return None;
+                }
+                let argument = expr.child_by_field_name("argument")?;
+                self.typed(argument, src, anchor, depth + 1, facts)
+            }
+            "identifier" => {
+                let name = get_node_text(&expr, src);
+                if self.object(anchor, name).is_some() {
+                    return None;
+                }
+                if self.enumerator_rank(anchor, name).is_some() {
+                    return Some(CType::Int {
+                        sign: Sign::Signed,
+                        rank: Rank::Int,
+                    });
+                }
+                self.macro_type(name, anchor, depth, facts)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type every live object-like definition of `name` gives where
+    /// `anchor` is, as [`Self::constant_type`] reads it.
+    fn macro_type(
+        &self,
+        name: &str,
+        anchor: Node<'a>,
+        depth: usize,
+        facts: IntFacts,
+    ) -> Option<CType> {
+        if self.expanding.borrow().iter().any(|n| n == name) {
+            return None;
+        }
+        let file = self.file();
+        let definitions = file
+            .definitions
+            .get(name)
+            .filter(|defs| !defs.is_empty())
+            .or_else(|| self.project.definitions.get(name))?;
+        let bodies: Vec<Option<String>> = definitions
+            .iter()
+            .map(|def| match def {
+                MacroDefinition::Object { body } => Some(body.clone()),
+                _ => None,
+            })
+            .collect();
+        self.expanding.borrow_mut().push(name.to_string());
+        let mut types = bodies.iter().map(|body| {
+            let parsed = self.parsed_body(body.as_ref()?)?;
+            let value = query::find_descendants_of_kind(parsed.tree.root_node(), "init_declarator")
+                .into_iter()
+                .next()
+                .and_then(|d| d.child_by_field_name("value"))?;
+            self.typed(value, &parsed.text, anchor, depth + 1, facts)
+        });
+        let first = types.next().flatten();
+        let agreed = first.filter(|ty| types.all(|other| other.as_ref() == Some(ty)));
+        self.expanding.borrow_mut().pop();
+        agreed
     }
 
     /// Whether `expr`, read in `src`, is an integer constant expression,

@@ -414,6 +414,16 @@ pub fn comparison_signedness(
     })
 }
 
+/// The lower end of a range [`value_bounds`] is given that is open: the
+/// least value of the node's type, under a data model that leaves its width
+/// open. Arithmetic keeps it only where it keeps the value (adding zero,
+/// multiplying by one); any other operation overflows `i128` or yields a
+/// finite end, which is then held to the type as usual.
+pub const OPEN_BELOW: i128 = i128::MIN;
+
+/// The upper end of an open range, as [`OPEN_BELOW`].
+pub const OPEN_ABOVE: i128 = i128::MAX;
+
 /// Bounds on the value of the integer expression `node`, inclusive, built
 /// up from its operands. `known` gives what is known of a node by other
 /// means, such as a constant's value or a variable's range where it stands,
@@ -428,7 +438,9 @@ pub fn comparison_signedness(
 /// type's, wrapped or undefined, never more. Where the data model leaves
 /// the type's width open, bounds stand only inside the range every
 /// implementation's type holds ([`IntegerValues::guaranteed_bounds`]), and
-/// there are none past it. `None` when some part of the expression has
+/// there are none past it, though an open end `known` gives
+/// ([`OPEN_BELOW`], [`OPEN_ABOVE`]) is the type's own limit and stands.
+/// `None` when some part of the expression has
 /// neither.
 pub fn value_bounds(
     node: &Node,
@@ -444,9 +456,13 @@ pub fn value_bounds(
             // Under an open width a value is known only inside the range
             // every implementation's type holds: past it, a conversion may
             // have changed it and an unsigned result wrapped.
+            // An open end ([`OPEN_BELOW`], [`OPEN_ABOVE`]) is the type's own
+            // limit, whatever the width, so it is never outside it.
             None => values
                 .guaranteed_bounds()
-                .filter(|(min, max)| lo >= *min && hi <= *max)
+                .filter(|(min, max)| {
+                    (lo == OPEN_BELOW || lo >= *min) && (hi == OPEN_ABOVE || hi <= *max)
+                })
                 .map(|_| (lo, hi)),
         },
         None => Some((lo, hi)),
@@ -507,7 +523,20 @@ pub fn value_bounds(
                 _ => None,
             }
         }
-        "cast_expression" => operand("value").and_then(within),
+        "cast_expression" => operand("value").and_then(|(lo, hi)| {
+            // An open end is the operand's type's limit, so it crosses only
+            // into a type that holds every value of the operand's.
+            let open = lo == OPEN_BELOW || hi == OPEN_ABOVE;
+            let widens = || {
+                let operand = node.child_by_field_name("value")?;
+                let (from, to) = (values_of(&operand)?, values_of(node)?);
+                Some(from == to || from.fit_in(to))
+            };
+            if open && widens() != Some(true) {
+                return None;
+            }
+            within((lo, hi))
+        }),
         _ => None,
     };
     derived.or_else(own)

@@ -18,6 +18,7 @@ use crate::utility::cert_c::absolute_value;
 use crate::utility::cert_c::ast_utils::{
     self, get_node_text, get_sanitized_node_text, ScopeDeclarations,
 };
+use crate::utility::cert_c::constant_expression;
 use crate::utility::cert_c::data_model::{self, Rank};
 use crate::utility::cert_c::expr_type::{self, integer_literal_width, FileTypes, TypeEnv};
 use crate::utility::cert_c::float_typing;
@@ -57,6 +58,9 @@ fn strip_outer_parens<'a>(node: &Node<'a>) -> Node<'a> {
 pub struct Int32C {
     project_macros: RefCell<Arc<MacroConstantMap>>,
     current_macros: RefCell<MacroConstantMap>,
+    /// The project's macro definitions and typedefs, which the constant
+    /// test types a comparison's macro operand by.
+    project_tables: RefCell<constant_expression::ProjectTables>,
     struct_field_types: RefCell<Arc<HashMap<String, HashMap<String, String>>>>,
     /// The typedefs and struct fields this file sees, for typing operands by
     /// declaration.
@@ -140,6 +144,7 @@ impl Int32C {
         Self {
             project_macros: RefCell::new(Arc::new(MacroConstantMap::new())),
             current_macros: RefCell::new(MacroConstantMap::new()),
+            project_tables: RefCell::new(constant_expression::ProjectTables::default()),
             struct_field_types: RefCell::new(Arc::new(HashMap::new())),
             visible: RefCell::default(),
             typedef_types: RefCell::new(Arc::new(HashMap::new())),
@@ -450,6 +455,8 @@ impl CertRule for Int32C {
         *self.project_library_macros.borrow_mut() =
             absolute_value::ProjectLibraryMacros::of(context);
         *self.noreturn_functions.borrow_mut() = context.noreturn_functions.clone();
+        *self.project_tables.borrow_mut() =
+            constant_expression::ProjectTables::from_context(context);
     }
 
     fn set_file_path(&self, path: &std::path::Path) {
@@ -2291,21 +2298,31 @@ impl Int32C {
         let ranges = self.vra_var_ranges_at(call, source);
         // A variable's range where it stands. An open end is not a value
         // the code established but the end of `i64`, so it is read as the
-        // variable's type's limit, and as no limit where the width is open.
+        // variable's type's limit, and as an open end where the width is
+        // open.
         let known = |node: &Node| {
             let variable = (node.kind() == "identifier")
                 .then(|| ranges.as_ref()?.get(get_node_text(node, source)).copied())
                 .flatten();
+            // Value-range analysis does not convert what it stores, so an
+            // open end is the variable's own limit only when nothing of a
+            // wider type was stored into it: after `if (l > 100) x = l;`
+            // with a `long l`, the open top is `long`'s.
+            let variable = variable.filter(|range| {
+                let open =
+                    data_model::is_open_bottom(range.min) || data_model::is_open_top(range.max);
+                !open || stores_hold_type(node, source, &values_of)
+            });
             variable
                 .map(|range| {
                     let own = values_of(node).and_then(absolute_value::IntegerValues::bounds);
                     let lo = if data_model::is_open_bottom(range.min) {
-                        own.map_or(i128::MIN, |(lo, _)| lo)
+                        own.map_or(absolute_value::OPEN_BELOW, |(lo, _)| lo)
                     } else {
                         i128::from(range.min)
                     };
                     let hi = if data_model::is_open_top(range.max) {
-                        own.map_or(i128::MAX, |(_, hi)| hi)
+                        own.map_or(absolute_value::OPEN_ABOVE, |(_, hi)| hi)
                     } else {
                         i128::from(range.max)
                     };
@@ -2352,8 +2369,22 @@ impl Int32C {
         let eval = |n: &Node| const_eval::try_evaluate_expr(n, source, &*macros);
         let compare = absolute_value::compare_with_minimum(rank, facts, source, &eval);
         let var = guard_dominance::binds_as(&operand, source);
+        // An operand the type reader cannot type may be a macro constant
+        // (`#define ULIM 5u`) or an enumerator, typed from what it is; the
+        // file's constant test is built only when one is met.
+        let tables = self.project_tables.borrow();
+        let root = ast_utils::ancestors(call).last().unwrap_or(*call);
+        let constants = std::cell::OnceCell::new();
+        let operand_values = |node: &Node| {
+            values_of(node).or_else(|| {
+                let test = constants.get_or_init(|| {
+                    constant_expression::ConstantExpressions::new(root, source, &tables)
+                });
+                absolute_value::IntegerValues::of(&test.constant_type(node, env.model)?, env.model)
+            })
+        };
         let signed = |comparison: &Node| {
-            absolute_value::compares_in_signed_type(comparison, source, env.model, &values_of)
+            absolute_value::compares_in_signed_type(comparison, source, env.model, &operand_values)
         };
         known.iter().any(|(condition, truth)| {
             guard_dominance::condition_excludes_value(
@@ -4390,6 +4421,112 @@ fn is_simple_c_identifier(s: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Whether every value stored into the local variable or parameter `var`
+/// has a type whose values its own type holds (`values_of`,
+/// [`absolute_value::IntegerValues::fit_in`]): a parameter's incoming value,
+/// its initializer, and each assignment to the object it names, resolved by
+/// declaration (ADR-0006), in its function. False for a variable whose
+/// address is taken, which a callee may write, for one declared outside a
+/// function, and where a type is not known.
+fn stores_hold_type(
+    var: &Node,
+    source: &str,
+    values_of: &dyn Fn(&Node) -> Option<absolute_value::IntegerValues>,
+) -> bool {
+    let name = get_node_text(var, source);
+    let Some(own) = values_of(var) else {
+        return false;
+    };
+    let holds = |from: absolute_value::IntegerValues, to: absolute_value::IntegerValues| {
+        from == to || from.fit_in(to)
+    };
+    // A cast is a conversion as much as the store is: `x = (int)u` takes
+    // `u`'s value, whatever `int` makes of it.
+    let fits = |value: &Node| {
+        let mut node = *value;
+        let mut to = own;
+        loop {
+            let Some(values) = values_of(&node) else {
+                return false;
+            };
+            if !holds(values, to) {
+                return false;
+            }
+            match node.kind() {
+                "parenthesized_expression" => match node.named_child(0) {
+                    Some(inner) => node = inner,
+                    None => return true,
+                },
+                "cast_expression" => match node.child_by_field_name("value") {
+                    Some(inner) => {
+                        to = values;
+                        node = inner;
+                    }
+                    None => return false,
+                },
+                _ => return true,
+            }
+        }
+    };
+    let Some((declaration, declarator)) =
+        ast_utils::resolve_identifier_declarator(var, name, source)
+    else {
+        return false;
+    };
+    let Some(function) =
+        ast_utils::ancestors(&declaration).find(|n| n.kind() == "function_definition")
+    else {
+        return false;
+    };
+    let same_object = |ident: &Node| {
+        get_node_text(ident, source) == name
+            && ast_utils::resolve_identifier_declarator(ident, name, source)
+                .is_some_and(|(_, d)| d.id() == declarator.id())
+    };
+    fn bare(mut n: Node<'_>) -> Node<'_> {
+        while n.kind() == "parenthesized_expression" {
+            match n.named_child(0) {
+                Some(inner) => n = inner,
+                None => break,
+            }
+        }
+        n
+    }
+    let initializer = ast_utils::ancestors(&declarator)
+        .take_while(|n| n.id() != declaration.id())
+        .chain(std::iter::once(declarator))
+        .find(|n| n.kind() == "init_declarator")
+        .and_then(|d| d.child_by_field_name("value"));
+    if initializer.is_some_and(|value| !fits(&value)) {
+        return false;
+    }
+    let nodes = ["assignment_expression", "pointer_expression"]
+        .into_iter()
+        .flat_map(|kind| lang_parsing_substrate::query::find_descendants_of_kind(function, kind));
+    for node in nodes {
+        match node.kind() {
+            "assignment_expression" => {
+                let target = node.child_by_field_name("left").map(bare);
+                if target.is_some_and(|t| t.kind() == "identifier" && same_object(&t))
+                    && !node.child_by_field_name("right").is_some_and(|r| fits(&r))
+                {
+                    return false;
+                }
+            }
+            _ => {
+                let address = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| get_node_text(&op, source) == "&");
+                let operand = node.child_by_field_name("argument").map(bare);
+                if address && operand.is_some_and(|o| o.kind() == "identifier" && same_object(&o)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The variable `argument`, the argument of a call of the library's
