@@ -1501,7 +1501,12 @@ fn parse_comparison_condition(
         truncated_square_root(side, source, macros, library)
             .or_else(|| const_eval::try_evaluate_range(side, source, macros, &var_ranges))
     };
-    if let Some(var_name) = extract_simple_var(&left, source, names) {
+    // A signed variable compared in an unsigned type (`x >= 0u`) is
+    // compared as a converted value, which bounds nothing of its own.
+    let unsigned_view = |var: &Node| library.compares_signed_var_unsigned(node, var, source);
+    if let Some(var_name) =
+        extract_simple_var(&left, source, names).filter(|_| !unsigned_view(&left))
+    {
         if let Some(bound) = bound_of(&right) {
             if let Some(info) = make_comparison_info(var_name, &op, bound, state, false) {
                 results.push(info);
@@ -1510,7 +1515,9 @@ fn parse_comparison_condition(
     }
 
     // Case 2: evaluable expression on left, identifier on right (reversed)
-    if let Some(var_name) = extract_simple_var(&right, source, names) {
+    if let Some(var_name) =
+        extract_simple_var(&right, source, names).filter(|_| !unsigned_view(&right))
+    {
         if let Some(bound) = bound_of(&left) {
             // Reverse the operator
             let rev_op = match op.as_str() {
@@ -1674,6 +1681,24 @@ impl<'a> ConstantReader<'a> {
 }
 
 impl<'a> LibraryCalls<'a> {
+    /// Whether the comparison `comparison` converts the signed variable
+    /// `var` to an unsigned type before comparing it
+    /// ([`absolute_value::compares_in_signed_type`]): `x >= 0u` holds for
+    /// every `x`, so it narrows nothing. False where a type is not known,
+    /// which narrows as before ([`absolute_value::comparison_signedness`]).
+    fn compares_signed_var_unsigned(&self, comparison: &Node, var: &Node, source: &str) -> bool {
+        let Some(env) = self.types.as_ref() else {
+            return false;
+        };
+        let values_of = |n: &Node| {
+            crate::utility::cert_c::expr_type::expr_type(n, source, env)
+                .and_then(|ty| IntegerValues::of(&ty, self.facts))
+        };
+        values_of(var).is_some_and(|v| v.signed == Some(true))
+            && absolute_value::comparison_signedness(comparison, source, self.facts, &values_of)
+                == Some(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn of_file(
         root: &Node<'a>,

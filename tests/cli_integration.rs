@@ -12376,8 +12376,9 @@ fn con03_reads_a_type_name_by_its_definition_and_stays_silent_without_one() {
 /// INT32-C's abs findings, as `file:line`, for a directory where `my_abs.h`
 /// defines `abs` as a macro, `includer.c` includes it and `other.c` does
 /// not, `own_static.c` defines its own `static abs`, `external_labs.c`
-/// defines `labs` for every file, and `undo.c` includes the header and
-/// `#undef`s the macro.
+/// defines `labs` for every file, `undo.c` includes the header and
+/// `#undef`s the macro, and `static_inline_user.c` includes `static_abs.h`,
+/// which defines a `static inline abs` of its own.
 fn int32_abs_library_name_findings() -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.json");

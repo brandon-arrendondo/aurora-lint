@@ -5,8 +5,8 @@
  *
  * Both operands of `a - b` promote to int from uint8_t, so the difference
  * lies in [-255, 255] whatever int's width: never INT_MIN. The same holds
- * through a structure member, a cast that keeps the value, unary minus, a
- * product of two such operands, and a constant offset.
+ * through a structure member, a cast that keeps the value, unary minus, and
+ * a product with a constant, which stays inside every int's range.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -41,7 +41,7 @@ int negated(uint8_t x)
 
 int product(uint8_t x, uint8_t y)
 {
-    return abs(x * y - 100);
+    return abs(x * 64 - y);
 }
 
 long widened(uint8_t x, uint8_t y)

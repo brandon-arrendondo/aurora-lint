@@ -1527,6 +1527,14 @@ pub struct ProjectContext {
     /// that looks it up need not spell a path the same way.
     #[serde(default)]
     pub scoped_names_by_file: Arc<HashMap<String, Arc<HashSet<String>>>>,
+    /// `file -> the functions that file defines `static``, every scanned
+    /// file or header with one, keyed by real path. A summary of a lone
+    /// `static` definition is kept under its bare name and records no
+    /// file, so this is what tells a translation unit that reaches the
+    /// definition (its own file, or a header its include closure holds,
+    /// such as a `static inline` helper) from one that cannot call it.
+    #[serde(default)]
+    pub static_functions_by_file: Arc<HashMap<String, Arc<HashSet<String>>>>,
     /// Every file-scope object and enumeration-constant name declared in a
     /// scanned file or resolved header, `extern` declarations and `#if` arms
     /// included: a name a body reads without binding it is one of these, or a
@@ -1941,7 +1949,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 96;
+const PRESCAN_CACHE_FORMAT: u32 = 99;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

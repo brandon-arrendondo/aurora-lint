@@ -1107,6 +1107,54 @@ pub struct ProjectLibraryMacros {
     definitions: Arc<HashMap<String, Vec<MacroDefinition>>>,
     function_arms: Arc<HashMap<String, Vec<crate::analyze::macro_expand::ProjectMacroArm>>>,
     include_edges: Arc<HashMap<String, Vec<String>>>,
+    static_functions: Arc<HashMap<String, Arc<HashSet<String>>>>,
+}
+
+/// [`ProjectLibraryMacros`] as one file sees it, with the file's include
+/// closure built once for every name asked about.
+pub struct LibraryNamesInReach<'p> {
+    project: &'p ProjectLibraryMacros,
+    file: Option<String>,
+    closure: Option<IncludeClosure>,
+}
+
+impl LibraryNamesInReach<'_> {
+    /// [`ProjectLibraryMacros::replaces`] for this file.
+    pub fn replaces(&self, name: &str) -> bool {
+        let project = self.project;
+        if project.outside_project.contains(name) || project.conditional.contains(name) {
+            return false;
+        }
+        let object_like = project.definitions.get(name).is_some_and(|defs| {
+            defs.iter()
+                .any(|def| matches!(def, MacroDefinition::Object { .. }))
+        });
+        if object_like {
+            return true;
+        }
+        let (Some(arms), Some(closure)) = (project.function_arms.get(name), &self.closure) else {
+            return false;
+        };
+        arms.iter()
+            .any(|arm| arm.files.iter().any(|file| closure.may_include(file)))
+    }
+
+    /// Whether a function named `name` with internal linkage is defined in
+    /// this file or in a header its include closure reaches (a `static
+    /// inline` helper), so a call of the name here may be a call of it.
+    pub fn defines_static(&self, name: &str) -> bool {
+        self.project
+            .static_functions
+            .iter()
+            .filter(|(_, names)| names.contains(name))
+            .any(|(file, _)| {
+                self.file.as_deref() == Some(file.as_str())
+                    || self
+                        .closure
+                        .as_ref()
+                        .is_some_and(|closure| closure.may_include(file))
+            })
+    }
 }
 
 impl ProjectLibraryMacros {
@@ -1118,6 +1166,16 @@ impl ProjectLibraryMacros {
             definitions: Arc::clone(&project.macro_definitions),
             function_arms: Arc::clone(&project.function_macro_arms),
             include_edges: Arc::clone(&project.include_edges),
+            static_functions: Arc::clone(&project.static_functions_by_file),
+        }
+    }
+
+    /// The tables as the file at `file_path` sees them.
+    pub fn in_reach(&self, file_path: Option<&Path>) -> LibraryNamesInReach<'_> {
+        LibraryNamesInReach {
+            project: self,
+            file: file_path.map(crate::analyze::compile_commands::real_path),
+            closure: file_path.and_then(|path| IncludeClosure::of(&self.include_edges, path)),
         }
     }
 
@@ -1128,25 +1186,7 @@ impl ProjectLibraryMacros {
     /// file's include closure reaches. Never one defined only in a live
     /// `#if` arm, or only outside the project.
     pub fn replaces(&self, name: &str, file_path: Option<&Path>) -> bool {
-        if self.outside_project.contains(name) || self.conditional.contains(name) {
-            return false;
-        }
-        let object_like = self.definitions.get(name).is_some_and(|defs| {
-            defs.iter()
-                .any(|def| matches!(def, MacroDefinition::Object { .. }))
-        });
-        if object_like {
-            return true;
-        }
-        let Some(arms) = self.function_arms.get(name) else {
-            return false;
-        };
-        let Some(path) = file_path else {
-            return false;
-        };
-        let closure = IncludeClosure::of(&self.include_edges, path).unwrap_or_default();
-        arms.iter()
-            .any(|arm| arm.files.iter().any(|file| closure.may_include(file)))
+        self.in_reach(file_path).replaces(name)
     }
 }
 

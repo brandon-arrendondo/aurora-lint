@@ -82,7 +82,9 @@ impl LibraryNames {
     /// The names among `candidates` in the file `root`, at `file_path`:
     /// `external_definition` says whether the project defines a function
     /// of the name with external linkage (pass its summaries), `project`
-    /// what its macros replace.
+    /// what its macros replace and which files define one with internal
+    /// linkage, which takes the name in a file that is one of them or
+    /// includes one.
     pub fn of(
         root: &Node,
         source: &str,
@@ -131,14 +133,18 @@ impl LibraryNames {
             }
             directives.sort_by_key(|(_, at, _)| *at);
         }
+        let reach = project.in_reach(file_path);
         let names = candidates
             .iter()
             .map(|&name| {
-                let state = if external_definition(name) || redefined.contains(name) {
+                let state = if external_definition(name)
+                    || redefined.contains(name)
+                    || reach.defines_static(name)
+                {
                     NameState::Defined
                 } else {
                     NameState::Library {
-                        replaced_first: project.replaces(name, file_path),
+                        replaced_first: reach.replaces(name),
                         directives: directives
                             .iter()
                             .filter(|(n, _, _)| *n == name)
@@ -305,6 +311,23 @@ impl IntegerValues {
             .is_some_and(|bits| bits < parameter.width.min)
     }
 
+    /// The least and greatest values every implementation the data model
+    /// allows gives the type: the range of the narrowest it may be, with
+    /// the C11 5.2.4.2.1 magnitudes for a signed one (`-(2^(n-1) - 1)` up),
+    /// and plain `char`'s `[0, 127]`, which both signednesses hold.
+    pub fn guaranteed_bounds(self) -> Option<(i128, i128)> {
+        let bits = self.width.min;
+        if !(1..=64).contains(&bits) {
+            return None;
+        }
+        let half = 1i128 << (bits - 1);
+        Some(match self.signed {
+            Some(true) => (1 - half, half - 1),
+            Some(false) => (0, (half << 1) - 1),
+            None => (0, half - 1),
+        })
+    }
+
     /// The least and greatest of these values on every implementation the
     /// data model allows, inclusive: the range of the widest the type may
     /// be, both signednesses' for plain `char`. `None` when the data model
@@ -320,10 +343,82 @@ impl IntegerValues {
     }
 }
 
+/// Whether the comparison `comparison` (`a < b`, `a != b`, ...) is
+/// performed in a signed type: both operands' types, promoted (C11
+/// 6.3.1.1p2), are signed, or the unsigned one's values all fit in the
+/// signed one's, so the usual arithmetic conversions keep the signed type
+/// (6.3.1.8p1). Then a signed operand reaches the comparison unchanged.
+/// Otherwise both convert to an unsigned type, where a negative operand is
+/// a large value: `x >= 0u` holds for every `x`. `INT_MIN`, `LONG_MIN` and
+/// `LLONG_MIN` are signed by definition, which counts where the limit
+/// macros have no value, and a negative decimal literal the parser keeps
+/// whole has the signed type its suffix names. False when either
+/// type is not known: [`comparison_signedness`] tells that case apart.
+pub fn compares_in_signed_type(
+    comparison: &Node,
+    source: &str,
+    facts: IntFacts,
+    values_of: &dyn Fn(&Node) -> Option<IntegerValues>,
+) -> bool {
+    comparison_signedness(comparison, source, facts, values_of) == Some(true)
+}
+
+/// Whether the comparison `comparison` is performed in a signed type
+/// (`Some(true)`, [`compares_in_signed_type`]) or an unsigned one
+/// (`Some(false)`); `None` when either operand's type is not known.
+pub fn comparison_signedness(
+    comparison: &Node,
+    source: &str,
+    facts: IntFacts,
+    values_of: &dyn Fn(&Node) -> Option<IntegerValues>,
+) -> Option<bool> {
+    let int = IntegerValues::signed_of_rank(Rank::Int, facts);
+    let operand = |field: &str| {
+        let node = comparison.child_by_field_name(field)?;
+        let values = values_of(&node).or_else(|| {
+            let mut bare = node;
+            while bare.kind() == "parenthesized_expression" {
+                bare = bare.named_child(0)?;
+            }
+            let text = get_node_text(&bare, source);
+            // A negative literal the parser keeps whole (`-100`), which the
+            // type reader does not take: a decimal constant is signed, of
+            // the rank its suffix names at least.
+            if bare.kind() == "number_literal" && text.starts_with('-') {
+                let suffix = text.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
+                let lower = suffix.to_ascii_lowercase();
+                let rank = match lower.as_str() {
+                    "" => Rank::Int,
+                    "l" => Rank::Long,
+                    "ll" => Rank::LongLong,
+                    _ => return None,
+                };
+                return Some(IntegerValues::signed_of_rank(rank, facts));
+            }
+            let rank = match text {
+                "INT_MIN" => Rank::Int,
+                "LONG_MIN" => Rank::Long,
+                "LLONG_MIN" => Rank::LongLong,
+                _ => return None,
+            };
+            Some(IntegerValues::signed_of_rank(rank, facts))
+        })?;
+        Some(if values.fit_in(int) { int } else { values })
+    };
+    let (a, b) = (operand("left")?, operand("right")?);
+    Some(match (a.signed, b.signed) {
+        (Some(true), Some(true)) => true,
+        (Some(true), _) => b.fit_in(a),
+        (_, Some(true)) => a.fit_in(b),
+        _ => false,
+    })
+}
+
 /// Bounds on the value of the integer expression `node`, inclusive, built
 /// up from its operands. `known` gives what is known of a node by other
 /// means, such as a constant's value or a variable's range where it stands,
-/// and is asked of every node first. A parenthesized expression is its
+/// and is asked of every node first, its answer held to the node's type as
+/// a derived one is. A parenthesized expression is its
 /// operand's, and `+`, `-`, `*` and unary `-` combine their operands'
 /// bounds. A cast keeps the bounds it receives when its type holds them,
 /// and anything else is bounded by the values of its own type (`values_of`,
@@ -331,31 +426,38 @@ impl IntegerValues {
 /// stays in `[-255, 255]` though its type is `int`. So does an operation
 /// whose operands' bounds leave its own type: the value is then the
 /// type's, wrapped or undefined, never more. Where the data model leaves
-/// the type's width open, a signed result keeps its operands' bounds (one
-/// outside them is an overflow, undefined) and a negative one of a type
-/// that may be unsigned has none. `None` when some part of the expression
-/// has neither.
+/// the type's width open, bounds stand only inside the range every
+/// implementation's type holds ([`IntegerValues::guaranteed_bounds`]), and
+/// there are none past it. `None` when some part of the expression has
+/// neither.
 pub fn value_bounds(
     node: &Node,
     source: &str,
     values_of: &dyn Fn(&Node) -> Option<IntegerValues>,
     known: &dyn Fn(&Node) -> Option<(i128, i128)>,
 ) -> Option<(i128, i128)> {
-    if let Some(bounds) = known(node) {
-        return Some(bounds);
-    }
     let own = || values_of(node).and_then(IntegerValues::bounds);
     let within = |(lo, hi): (i128, i128)| match values_of(node) {
         Some(values) => match values.bounds() {
             Some((min, max)) if lo < min || hi > max => Some((min, max)),
             Some(_) => Some((lo, hi)),
-            // A type of open width that may be unsigned wraps a negative
-            // result to values no bound here describes.
-            None if lo < 0 && values.signed != Some(true) => None,
-            None => Some((lo, hi)),
+            // Under an open width a value is known only inside the range
+            // every implementation's type holds: past it, a conversion may
+            // have changed it and an unsigned result wrapped.
+            None => values
+                .guaranteed_bounds()
+                .filter(|(min, max)| lo >= *min && hi <= *max)
+                .map(|_| (lo, hi)),
         },
         None => Some((lo, hi)),
     };
+    // What is known of a node is checked against its type like anything
+    // derived: a range a variable's value range carries over from a wider
+    // value it was set from (`int x = u`), or a constant whose evaluation
+    // ignores a narrowing cast (`(int)0x80000000u`), is the type's.
+    if let Some(bounds) = known(node) {
+        return within(bounds);
+    }
     let operand = |field: &str| {
         node.child_by_field_name(field)
             .and_then(|child| value_bounds(&child, source, values_of, known))

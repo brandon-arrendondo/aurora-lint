@@ -906,6 +906,7 @@ fn prescan_file_list(
     // the phase 4 passes need it: they re-parse source and re-derive call
     // sites, so they have to resolve names the same way the fold did.
     let mut scoped_by_file: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut static_functions_by_file: HashMap<String, Arc<HashSet<String>>> = HashMap::new();
 
     // Phase 3: merge results sequentially
     let mut known_functions: HashSet<String> = HashSet::new();
@@ -1086,6 +1087,21 @@ fn prescan_file_list(
 
         if let (Some(key), false) = (file_key.as_ref(), scoped_names.is_empty()) {
             scoped_by_file.insert(key.clone(), scoped_names.clone());
+        }
+        // By the display path, which a header has too (`source_path` is a
+        // `.c` file's alone): a header's `static inline` definitions are
+        // what an includer may call.
+        if !r.local_static_functions.is_empty() && !r.display_path.is_empty() {
+            static_functions_by_file
+                .entry(crate::analyze::compile_commands::real_path(Path::new(
+                    &r.display_path,
+                )))
+                .and_modify(|names| {
+                    let mut all = (**names).clone();
+                    all.extend(r.local_static_functions.iter().cloned());
+                    *names = Arc::new(all);
+                })
+                .or_insert_with(|| Arc::new(r.local_static_functions.iter().cloned().collect()));
         }
 
         // OR-merge taint/summary bits and free/close detection facts; first
@@ -1902,6 +1918,7 @@ fn prescan_file_list(
         scanned_header_paths: Arc::new(scanned_header_paths),
         function_summaries: function_summaries.into(),
         scoped_names_by_file: Arc::new(scoped_names_by_file),
+        static_functions_by_file: Arc::new(static_functions_by_file),
         call_graph: Arc::new(call_graph),
         callers: Arc::new(callers),
         ambiguous_call_targets: Arc::new(ambiguous_call_targets),

@@ -2352,8 +2352,13 @@ impl Int32C {
         let eval = |n: &Node| const_eval::try_evaluate_expr(n, source, &*macros);
         let compare = absolute_value::compare_with_minimum(rank, facts, source, &eval);
         let var = guard_dominance::binds_as(&operand, source);
+        let signed = |comparison: &Node| {
+            absolute_value::compares_in_signed_type(comparison, source, env.model, &values_of)
+        };
         known.iter().any(|(condition, truth)| {
-            guard_dominance::condition_excludes_value(condition, &var, *truth, source, &compare)
+            guard_dominance::condition_excludes_value(
+                condition, &var, *truth, source, &compare, &signed,
+            )
         })
     }
 

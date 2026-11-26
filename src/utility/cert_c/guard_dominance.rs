@@ -1783,12 +1783,19 @@ pub fn condition_lower_bound(
 /// more than it, `<` the value or less and `<=` less than it prove it, so
 /// the early exit `if (x == INT_MIN) return;` and the conjunct
 /// `x > INT_MIN &&` both do.
+///
+/// A leaf counts only where `signed_comparison` says the comparison is
+/// performed in a signed type that holds `var`. One the usual arithmetic
+/// conversions perform in an unsigned type (`x >= 0u`, `x > 5U`) converts
+/// a negative `var` to a large value first (C11 6.3.1.8), so it is true
+/// for the most negative one too. The caller owns the type test.
 pub fn condition_excludes_value(
     condition: &Node,
     var: &dyn Fn(&Node) -> bool,
     known_true: bool,
     source: &str,
     compare: &dyn Fn(&Node) -> Option<std::cmp::Ordering>,
+    signed_comparison: &dyn Fn(&Node) -> bool,
 ) -> bool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let cond = unwrap_parens(condition);
@@ -1803,8 +1810,9 @@ pub fn condition_excludes_value(
             ) else {
                 return false;
             };
-            let side =
-                |n: &Node, truth: bool| condition_excludes_value(n, var, truth, source, compare);
+            let side = |n: &Node, truth: bool| {
+                condition_excludes_value(n, var, truth, source, compare, signed_comparison)
+            };
             match op {
                 "&&" if known_true => side(&left, true) || side(&right, true),
                 "||" if !known_true => side(&left, false) || side(&right, false),
@@ -1824,6 +1832,9 @@ pub fn condition_excludes_value(
                         ),
                         _ => return false,
                     };
+                    if !signed_comparison(&cond) {
+                        return false;
+                    }
                     let op = if known_true {
                         op
                     } else {
@@ -1857,7 +1868,14 @@ pub fn condition_excludes_value(
                 .is_some_and(|o| o.kind() == "!");
             is_not
                 && cond.child_by_field_name("argument").is_some_and(|arg| {
-                    condition_excludes_value(&arg, var, !known_true, source, compare)
+                    condition_excludes_value(
+                        &arg,
+                        var,
+                        !known_true,
+                        source,
+                        compare,
+                        signed_comparison,
+                    )
                 })
         }
         _ => false,
@@ -3464,7 +3482,8 @@ mod tests {
     }
 
     /// Whether some dominating condition with a known branch at the `sink(`
-    /// call proves `i` is not 5, by `condition_excludes_value`.
+    /// call proves `i` is not 5, by `condition_excludes_value`; a
+    /// comparison with a `u`-suffixed literal is the only unsigned one.
     fn excludes_five_at_sink(src: &str) -> bool {
         let tree = parse_c_code(src);
         let site = query::find_descendants_of_kind(tree.root_node(), "call_expression")
@@ -3476,12 +3495,17 @@ mod tests {
             .expect("fixture has a sink() call");
         let macros = MacroConstantMap::new();
         let compare = |n: &Node| try_evaluate_expr(n, src, &macros).map(|v| v.cmp(&5));
+        let signed = |leaf: &Node| {
+            !query::find_descendants_of_kind(*leaf, "number_literal")
+                .iter()
+                .any(|n| get_node_text(n, src).ends_with(['u', 'U']))
+        };
         let is_var = binds_as(&sink_argument(&site, "i", src), src);
         dominating_conditions_with_branches(&site)
             .into_iter()
             .any(|(cond, branch)| {
                 branch.is_some_and(|truth| {
-                    condition_excludes_value(&cond, &is_var, truth, src, &compare)
+                    condition_excludes_value(&cond, &is_var, truth, src, &compare, &signed)
                 })
             })
     }
@@ -3509,6 +3533,24 @@ mod tests {
             assert_eq!(excludes_five_at_sink(&held), when_true, "{held}");
             assert_eq!(excludes_five_at_sink(&failed), when_false, "{failed}");
         }
+    }
+
+    #[test]
+    fn excludes_value_credits_only_a_comparison_made_signed() {
+        // `i > 5u` holds for every negative `i`, converted to unsigned; a
+        // signed conjunct beside it still proves it.
+        assert!(!excludes_five_at_sink(
+            "void f(int i) { if (i > 5u) sink(i); }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "void f(int i) { if (i == 5U) return; sink(i); }"
+        ));
+        assert!(!excludes_five_at_sink(
+            "void f(int i) { if (i > 4 && i != 5u) sink(i); }"
+        ));
+        assert!(excludes_five_at_sink(
+            "void f(int i) { if (i > 5u && i != 5) sink(i); }"
+        ));
     }
 
     #[test]

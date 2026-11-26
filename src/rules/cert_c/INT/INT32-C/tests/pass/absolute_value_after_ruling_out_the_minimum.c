@@ -4,7 +4,8 @@
  * Status: PASS - every abs runs where its argument cannot be the minimum
  *
  * Each call is reached only where a test has excluded the parameter
- * type's most negative value: a `&&` conjunct before it, an early return,
+ * type's most negative value: a `&&` conjunct before it (against
+ * INT_MIN or a negative constant), an early return,
  * the other branch of a `?:`, an enclosing test, a negated test, a range
  * test with constants every implementation's int holds, labs and llabs
  * against their own minima, and a value range that stops above the
@@ -17,6 +18,16 @@
 int conjunct(int x)
 {
     return x != INT_MIN && abs(x) < 10;
+}
+
+int conjunct_on_a_negative_constant(int x)
+{
+    return x > -100 && abs(x) < 10;
+}
+
+int conjunct_on_a_negated_constant(int x)
+{
+    return x >= -(100) && abs(x) < 10;
 }
 
 int early_return(int x)
