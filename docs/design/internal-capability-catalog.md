@@ -1250,7 +1250,10 @@ actually consumes:
   type's bounds is implementation-defined and an unsigned one wraps, so
   saturating at the bound would read `x = u` for an unsigned `u` as
   non-negative. Arithmetic on the variable still saturates, which keeps
-  loops a fixed point.
+  loops a fixed point, and so does an assignment to a signed variable
+  whose `e` leaves the type only through `+ - *` or a negation of values
+  it holds (`overflows_only`): `y = -y` after `y < 0` overflows only at
+  `INT_MIN`, which is undefined, so `y` stays non-negative.
 - A file-scope object's range does not survive what may write it unseen
   (`nonzero_facts::FileScopeFacts`): a call to a function that is not a
   library function widens it (a `static` one only when another function

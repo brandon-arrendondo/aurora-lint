@@ -672,6 +672,53 @@ fn convert_to_type_range(range: ValueRange, vt: &VarType) -> ValueRange {
     }
 }
 
+/// Whether a signed `vt` can leave its range under `expr` only through
+/// arithmetic on values it holds, rather than by converting one it does
+/// not. `Y = -Y` for an `int Y` overflows (undefined, C11 6.5p5, and
+/// reported as such), so the stored value saturates the way
+/// [`clamp_to_type_range`] reads loop arithmetic; `x = u + 1` for an
+/// `unsigned u` converts a value `int` may not hold, so
+/// [`convert_to_type_range`] gives it the type's whole range.
+fn overflows_only(
+    expr: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    vt: &VarType,
+) -> bool {
+    let bounds = vt.full_range();
+    let held = |n: &Node| {
+        const_eval::try_evaluate_range(n, source, macros, var_ranges)
+            .is_some_and(|r| r.min >= bounds.min && r.max <= bounds.max)
+    };
+    let operand = |n: &Node| held(n) || overflows_only(n, source, macros, var_ranges, vt);
+    match expr.kind() {
+        "parenthesized_expression" => expr
+            .named_child(0)
+            .is_some_and(|inner| overflows_only(&inner, source, macros, var_ranges, vt)),
+        "unary_expression" => {
+            matches!(
+                expr.child_by_field_name("operator").map(|o| o.kind()),
+                Some("-" | "+")
+            ) && expr
+                .child_by_field_name("argument")
+                .is_some_and(|a| operand(&a))
+        }
+        "binary_expression" => {
+            matches!(
+                expr.child_by_field_name("operator").map(|o| o.kind()),
+                Some("+" | "-" | "*")
+            ) && expr
+                .child_by_field_name("left")
+                .is_some_and(|l| operand(&l))
+                && expr
+                    .child_by_field_name("right")
+                    .is_some_and(|r| operand(&r))
+        }
+        _ => false,
+    }
+}
+
 /// Process a declaration, extracting type and initial value range.
 fn process_declaration_range(
     node: &Node,
@@ -874,6 +921,9 @@ fn process_simple_assignment_range(
     if let Some(raw_range) = const_eval::try_evaluate_range(right, source, macros, var_ranges) {
         let var_type = state.get(var_name).and_then(|t| t.var_type.clone());
         let range = match &var_type {
+            Some(vt) if vt.is_signed && overflows_only(right, source, macros, var_ranges, vt) => {
+                clamp_to_type_range(raw_range, &var_type)
+            }
             Some(vt) => convert_to_type_range(apply_unsigned_wrapping(raw_range, vt), vt),
             None => raw_range,
         };
