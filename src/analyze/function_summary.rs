@@ -78,6 +78,10 @@ pub struct DefinitionFacts {
     pub nulls: HashSet<usize>,
     /// ... of [`FunctionSummary::returned_value_escapes`].
     pub escapes: bool,
+    /// ... of [`FunctionSummary::param_field_writes`]: no entry for a
+    /// parameter this definition may write anywhere through.
+    #[serde(default)]
+    pub field_writes: HashMap<usize, HashSet<String>>,
     /// The definition's own parameter forwards, by which
     /// [`settle_definition_facts`] credits a callee's fact.
     pub passthroughs: HashMap<usize, Vec<(String, usize)>>,
@@ -112,6 +116,7 @@ impl DefinitionFacts {
             closes: summary.closes_params.clone(),
             nulls: summary.nulls_params.clone(),
             escapes: summary.returned_value_escapes,
+            field_writes: summary.param_field_writes.clone(),
             passthroughs: summary.param_passthroughs.clone(),
             unconditional_passthroughs: summary.unconditional_param_passthroughs.clone(),
             ..Self::default()
@@ -726,6 +731,28 @@ pub struct FunctionSummary {
     /// MEM31-C ownership model).
     #[serde(default)]
     pub frees_param_fields: HashMap<usize, HashSet<String>>,
+    /// The subset of `frees_param_fields` the body always frees: a direct
+    /// `free(param->f)` (or a declared deallocator's) reached on every path
+    /// except one guarded on the freed field or a base it is read through
+    /// being null, where there is nothing to free (`if (c && c->buffer)
+    /// free(c->buffer);`), with no early return before it and no write to
+    /// the field after it. The MUST fact a double-free accusation through a
+    /// caller's `destroy(&box)` needs, as `unconditional_frees_params` is
+    /// for a by-value argument.
+    #[serde(default)]
+    pub unconditional_frees_param_fields: HashMap<usize, HashSet<String>>,
+    /// For a parameter whose every use in the body is accounted for, the
+    /// arrow-joined field paths the body assigns through it (`c->size = 0`
+    /// is `"size"`); no entry when some use could write through it unseen
+    /// -- a call handed it or a field of it, its address, a copy of it, a
+    /// write through a subscript. A caller reads it to forget only the
+    /// fields a call refills: `destroy(&b)` that frees `b.buffer` and zeroes
+    /// `b.size` refills nothing a second `destroy(&b)` would not free again.
+    /// For a name with several definitions, a field stays only if every
+    /// definition with an entry writes it, and a definition without one
+    /// writes anything.
+    #[serde(default)]
+    pub param_field_writes: HashMap<usize, HashSet<String>>,
     /// Fields off a parameter this body hands to a named callee, as
     /// `(arrow-joined field path, callee, position of the argument in that
     /// call)`: `x_release(m->will)` is `("will", "x_release", 0)` against
@@ -3440,6 +3467,19 @@ fn pointee_null_guard_on(condition: &Node, source: &str, name: &str) -> Option<b
 /// under a test that `name` (or, with `pointee`, `*name`) is null leaves
 /// nothing behind to free, so it does not count.
 fn returns_before(node: &Node, body: &Node, source: &str, name: &str, pointee: bool) -> bool {
+    exits_before(node, body, source, name, pointee, &["return_statement"])
+}
+
+/// [`returns_before`] for any statement of the `jumps` kinds: a `goto` past
+/// `node` skips it as a `return` before it does.
+fn exits_before(
+    node: &Node,
+    body: &Node,
+    source: &str,
+    name: &str,
+    pointee: bool,
+    jumps: &[&str],
+) -> bool {
     let on_null_branch = |ret: &Node| {
         let mut current = *ret;
         for parent in ast_utils::ancestors(ret) {
@@ -3469,9 +3509,11 @@ fn returns_before(node: &Node, body: &Node, source: &str, name: &str, pointee: b
         }
         false
     };
-    lang_parsing_substrate::query::find_descendants_of_kind(*body, "return_statement")
-        .into_iter()
-        .any(|ret| ret.end_byte() <= node.start_byte() && !on_null_branch(&ret))
+    jumps.iter().any(|kind| {
+        lang_parsing_substrate::query::find_descendants_of_kind(*body, kind)
+            .into_iter()
+            .any(|ret| ret.end_byte() <= node.start_byte() && !on_null_branch(&ret))
+    })
 }
 
 /// `is_unconditionally_reached`, except that the consequence of an `if`
@@ -4737,11 +4779,13 @@ impl FunctionSummary {
         let escape = self.returned_value_escapes
             && !self.escape_arms.is_empty()
             && excluded(Some(&self.escape_arms));
+        let field_writes = self.live_field_writes(source, line);
         if frees.is_empty()
             && pointees.is_empty()
             && stores.is_empty()
             && fields.is_empty()
             && !escape
+            && field_writes.is_none()
         {
             return Cow::Borrowed(self);
         }
@@ -4754,10 +4798,55 @@ impl FunctionSummary {
         seen.stores_params.retain(|idx| !stores.contains(idx));
         seen.frees_param_fields
             .retain(|idx, _| !fields.contains(idx));
+        seen.unconditional_frees_param_fields
+            .retain(|idx, _| !fields.contains(idx));
         if escape {
             seen.returned_value_escapes = false;
         }
+        if let Some(field_writes) = field_writes {
+            seen.param_field_writes = field_writes;
+        }
         Cow::Owned(seen)
+    }
+
+    /// [`Self::param_field_writes`] merged over only the definitions that
+    /// can compile together with `line`, when some cannot: a definition
+    /// `#if` leaves out of this build writes nothing in it, so it must not
+    /// narrow which fields a call forgets. `None` when every definition is
+    /// live (the merged fact already is the answer).
+    fn live_field_writes(
+        &self,
+        source: &str,
+        line: usize,
+    ) -> Option<HashMap<usize, HashSet<String>>> {
+        if self.definitions.len() < 2 {
+            return None;
+        }
+        let live: Vec<&DefinitionFacts> = self
+            .definitions
+            .iter()
+            .filter(|d| {
+                d.arms.is_empty()
+                    || crate::analyze::dead_regions::line_compiles_under(source, line, &d.arms)
+            })
+            .collect();
+        if live.is_empty() || live.len() == self.definitions.len() {
+            return None;
+        }
+        // As in the merge: a definition with no entry may write any field
+        // and narrows nothing; the others intersect.
+        let mut merged: HashMap<usize, HashSet<String>> = HashMap::new();
+        for definition in live {
+            for (idx, paths) in &definition.field_writes {
+                match merged.get_mut(idx) {
+                    Some(mine) => mine.retain(|path| paths.contains(path)),
+                    None => {
+                        merged.insert(*idx, paths.clone());
+                    }
+                }
+            }
+        }
+        (merged != self.param_field_writes).then_some(merged)
     }
 }
 
@@ -4887,10 +4976,14 @@ impl FunctionSummary {
         for (idx, common) in fields {
             match common {
                 Some(common) => {
+                    if let Some(must) = all.unconditional_frees_param_fields.get_mut(&idx) {
+                        must.retain(|f| common.contains(f));
+                    }
                     all.frees_param_fields.insert(idx, common);
                 }
                 None => {
                     all.frees_param_fields.remove(&idx);
+                    all.unconditional_frees_param_fields.remove(&idx);
                 }
             }
         }
@@ -5291,6 +5384,26 @@ pub fn merge_summary_variant(existing: &mut FunctionSummary, mut summary: Functi
     for (idx, fields) in summary.frees_param_fields {
         existing
             .frees_param_fields
+            .entry(idx)
+            .or_default()
+            .extend(fields);
+    }
+    // Intersected: a caller reads it to withhold an accusation, which every
+    // build that can link under this name has to support (ADR-0010). A
+    // definition with no entry may write any field, so it narrows nothing.
+    for (idx, fields) in summary.param_field_writes {
+        match existing.param_field_writes.get_mut(&idx) {
+            Some(mine) => mine.retain(|f| fields.contains(f)),
+            None => {
+                existing.param_field_writes.insert(idx, fields);
+            }
+        }
+    }
+    // Unioned for the reason `unconditional_frees_params` is: each
+    // definition is its own configuration (ADR-0010).
+    for (idx, fields) in summary.unconditional_frees_param_fields {
+        existing
+            .unconditional_frees_param_fields
             .entry(idx)
             .or_default()
             .extend(fields);
@@ -6961,7 +7074,229 @@ fn analyze_param_usage<'a>(
     // Detect direct field frees off a parameter: free(param->field) or
     // free((*param)->field) (the double-pointer-deref idiom used by
     // `void destroy(T **param)` style destructors).
-    collect_frees_param_fields(&sweep.calls, source, params, function_macros, summary);
+    collect_frees_param_fields(&sweep.calls, body, source, params, function_macros, summary);
+    collect_param_field_writes(body, source, params, function_macros, summary);
+}
+
+/// [`FunctionSummary::param_field_writes`]: one walk over the identifiers in
+/// `body`, classifying each use of a parameter by the plain field chain it
+/// heads and where that chain sits.
+fn collect_param_field_writes(
+    body: &Node,
+    source: &str,
+    params: &[String],
+    function_macros: &HashMap<String, crate::analyze::macro_expand::FunctionMacro>,
+    summary: &mut FunctionSummary,
+) {
+    let mut writes: Vec<Option<HashSet<String>>> = vec![Some(HashSet::new()); params.len()];
+    for ident in lang_parsing_substrate::query::find_descendants_of_kind(*body, "identifier") {
+        let name = ident.utf8_text(source.as_bytes()).unwrap_or("");
+        let Some(idx) = params.iter().position(|p| !p.is_empty() && p == name) else {
+            continue;
+        };
+        if writes[idx].is_none() {
+            continue;
+        }
+        match classify_param_use(&ident, source, function_macros) {
+            ParamUse::Read => {}
+            ParamUse::Writes(path) => {
+                if let Some(set) = writes[idx].as_mut() {
+                    set.insert(path);
+                }
+            }
+            ParamUse::Opaque => writes[idx] = None,
+        }
+    }
+    for (idx, set) in writes.into_iter().enumerate() {
+        if let Some(set) = set {
+            summary.param_field_writes.insert(idx, set);
+        }
+    }
+}
+
+enum ParamUse {
+    Read,
+    /// The path, `->`-joined, is written, and so is everything reached
+    /// through it. A path ending in [`BELOW_FIELD`] is the field's value
+    /// handed somewhere else: what it points at may be written, the field
+    /// itself and its siblings are not.
+    Writes(String),
+    Opaque,
+}
+
+/// The last step of a [`FunctionSummary::param_field_writes`] path that
+/// writes only what the field points at, never the field: `c->data` passed
+/// by value, copied out or dereferenced.
+pub const BELOW_FIELD: &str = "*";
+
+/// Whether a write recorded as `written` (a
+/// [`FunctionSummary::param_field_writes`] path) can reach the field at
+/// `path`.
+pub fn field_write_reaches(written: &str, path: &str) -> bool {
+    match written
+        .strip_suffix(BELOW_FIELD)
+        .and_then(|w| w.strip_suffix("->"))
+    {
+        Some(field) => path
+            .strip_prefix(field)
+            .is_some_and(|rest| rest.starts_with("->")),
+        None => {
+            path == written
+                || path
+                    .strip_prefix(written)
+                    .is_some_and(|rest| rest.starts_with("->"))
+        }
+    }
+}
+
+/// How one occurrence `ident` of a parameter uses it: the field chain it
+/// heads (`p->a->b`, `(*p)->a`, parentheses and casts aside) is assigned,
+/// read, freed, or put somewhere a write through it cannot be followed.
+///
+/// A field's value that leaves the chain -- an argument, a copy, a return,
+/// a dereference -- can be written through only below that field, so it
+/// writes the paths under the field and leaves its siblings alone. Only the
+/// parameter itself leaving makes every field unknown.
+fn classify_param_use(
+    ident: &Node,
+    source: &str,
+    function_macros: &HashMap<String, crate::analyze::macro_expand::FunctionMacro>,
+) -> ParamUse {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    // Climb the chain the identifier heads.
+    let mut top = *ident;
+    let mut fields: Vec<String> = Vec::new();
+    // How many fields precede the first subscript: the path a caller can
+    // name, since an element is not one of its fields.
+    let mut before_subscript: Option<usize> = None;
+    while let Some(parent) = top.parent() {
+        let is_base = |field: &str| {
+            parent
+                .child_by_field_name(field)
+                .is_some_and(|c| c.id() == top.id())
+        };
+        match parent.kind() {
+            "parenthesized_expression" | "cast_expression" => {}
+            "pointer_expression"
+                if fields.is_empty()
+                    && before_subscript.is_none()
+                    && parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|o| o.kind() == "*") => {}
+            "field_expression" if is_base("argument") => {
+                let Some(field) = parent.child_by_field_name("field") else {
+                    return ParamUse::Opaque;
+                };
+                fields.push(text(&field));
+            }
+            "subscript_expression" if is_base("argument") => {
+                before_subscript.get_or_insert(fields.len());
+            }
+            _ => break,
+        }
+        top = parent;
+    }
+    let subscripted = before_subscript.is_some();
+    let named = before_subscript.unwrap_or(fields.len());
+    // The value at the top of the chain goes somewhere unseen: what it
+    // points at may be written.
+    let escapes = || {
+        if named == 0 {
+            ParamUse::Opaque
+        } else {
+            ParamUse::Writes(format!("{}->{BELOW_FIELD}", fields[..named].join("->")))
+        }
+    };
+    let Some(parent) = top.parent() else {
+        return ParamUse::Read;
+    };
+    let is_child = |field: &str| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|c| c.id() == top.id())
+    };
+    match parent.kind() {
+        "assignment_expression" if is_child("left") => {
+            if subscripted {
+                // `p->items[i] = x` refills an element, not `p->items`; a
+                // chain through the element names nothing a caller tracks.
+                return if fields.is_empty() || top.kind() == "subscript_expression" {
+                    ParamUse::Read
+                } else {
+                    ParamUse::Opaque
+                };
+            }
+            if fields.is_empty() {
+                // `p = q` rebinds the local copy only; `*p = v` writes all.
+                return if top.kind() == "identifier" {
+                    ParamUse::Read
+                } else {
+                    ParamUse::Opaque
+                };
+            }
+            ParamUse::Writes(fields.join("->"))
+        }
+        // Copied out: the copy can write what the value points at.
+        "assignment_expression" | "init_declarator" | "return_statement" => escapes(),
+        "conditional_expression" if !is_child("condition") => escapes(),
+        "initializer_list" | "initializer_pair" | "comma_expression" => escapes(),
+        "update_expression" => {
+            if fields.is_empty() || subscripted {
+                ParamUse::Read
+            } else {
+                ParamUse::Writes(fields.join("->"))
+            }
+        }
+        "argument_list" => {
+            let callee = parent
+                .parent()
+                .and_then(|call| call.child_by_field_name("function"))
+                .map(|f| text(&f))
+                .unwrap_or_default();
+            if callee == "free" || call_roles::frees_argument(&callee).is_some() {
+                return ParamUse::Read;
+            }
+            // A function-like macro that assigns this argument
+            // (`CLEAR(c->buffer)` as `(x) = NULL`) writes the field itself.
+            let position = parent
+                .named_children(&mut parent.walk())
+                .position(|arg| arg.id() == top.id());
+            let assigned = position.is_some_and(|i| {
+                crate::analyze::macro_expand::macro_output_param_indices(
+                    function_macros,
+                    &callee,
+                    crate::analyze::macro_expand::Live::Any,
+                )
+                .contains(&i)
+            });
+            if assigned && named > 0 && !subscripted {
+                ParamUse::Writes(fields.join("->"))
+            } else if assigned {
+                ParamUse::Opaque
+            } else {
+                escapes()
+            }
+        }
+        "pointer_expression" => {
+            let address = parent
+                .child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "&");
+            if address && named > 0 {
+                // `&p->field` hands out the field itself.
+                ParamUse::Writes(fields[..named].join("->"))
+            } else if address {
+                ParamUse::Opaque
+            } else {
+                escapes()
+            }
+        }
+        _ => ParamUse::Read,
+    }
 }
 
 /// POSIX fd_set macros (`FD_ZERO`, `FD_SET`, `FD_CLR`) write through their
@@ -7080,6 +7415,7 @@ fn closes_param_before_reassignment(sweep: &BodySweep, source: &str, param_name:
 ///     that argument. The callee's name is not evidence either way.
 fn collect_frees_param_fields(
     calls: &[Node],
+    body: &Node,
     source: &str,
     params: &[String],
     function_macros: &HashMap<String, crate::analyze::macro_expand::FunctionMacro>,
@@ -7141,12 +7477,30 @@ fn collect_frees_param_fields(
         if func_name == "free" {
             for arg in &args {
                 credit_field(summary, arg);
+                credit_unconditional_field_free(
+                    &call,
+                    arg,
+                    body,
+                    source,
+                    params,
+                    function_macros,
+                    summary,
+                );
             }
             continue;
         }
         if let Some(k) = call_roles::frees_argument(func_name) {
             if let Some(arg) = args.get(k) {
                 credit_field(summary, arg);
+                credit_unconditional_field_free(
+                    &call,
+                    arg,
+                    body,
+                    source,
+                    params,
+                    function_macros,
+                    summary,
+                );
             }
             continue;
         }
@@ -7181,6 +7535,235 @@ fn collect_frees_param_fields(
                 arg_pos,
             ));
         }
+    }
+}
+
+/// The lvalues `node` is read through, outermost last, when it is a plain
+/// field chain off a variable: `c->buffer` is `[c, c->buffer]`, and
+/// `(*pp)->buffer` reads as `pp->buffer` does, `lvalue_of`'s spelling.
+/// Casts and parentheses are peeled. A subscript, a call or any other step
+/// gives `None`, because `lvalue_of` would drop the index and name another
+/// element's field the same.
+fn plain_field_chain(node: &Node, source: &str) -> Option<Vec<crate::analyze::points_to::LValue>> {
+    use crate::analyze::points_to::LValue;
+    let node = init_state::strip_arg_casts(node);
+    match node.kind() {
+        "identifier" => Some(vec![LValue::Var(
+            node.utf8_text(source.as_bytes()).ok()?.to_string(),
+        )]),
+        "field_expression" => {
+            let mut chain = plain_field_chain(&node.child_by_field_name("argument")?, source)?;
+            let field = node
+                .child_by_field_name("field")?
+                .utf8_text(source.as_bytes())
+                .ok()?
+                .to_string();
+            let base = std::rc::Rc::new(chain.last()?.clone());
+            chain.push(LValue::Field(base, field));
+            Some(chain)
+        }
+        "pointer_expression" => {
+            let deref = node
+                .child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "*");
+            let inner = init_state::strip_arg_casts(&node.child_by_field_name("argument")?);
+            (deref && inner.kind() == "identifier")
+                .then(|| plain_field_chain(&inner, source))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `condition`, when true, says only that some of `bases` are
+/// non-null: each `&&` operand is one of them, bare or compared `!=` to a
+/// null literal.
+fn field_non_null_guard(
+    condition: &Node,
+    source: &str,
+    bases: &[crate::analyze::points_to::LValue],
+) -> bool {
+    let text = |n: &Node| n.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    let is_null_literal = |n: &Node| matches!(text(n), "NULL" | "0" | "nullptr");
+    let is_base = |n: &Node| {
+        matches!(
+            init_state::strip_arg_casts(n).kind(),
+            "identifier" | "field_expression"
+        ) && plain_field_chain(n, source)
+            .and_then(|chain| chain.last().cloned())
+            .is_some_and(|lv| bases.contains(&lv))
+    };
+    match condition.kind() {
+        "parenthesized_expression" => condition
+            .named_child(0)
+            .is_some_and(|inner| field_non_null_guard(&inner, source, bases)),
+        "binary_expression" => {
+            let (Some(left), Some(right), Some(operator)) = (
+                condition.child_by_field_name("left"),
+                condition.child_by_field_name("right"),
+                condition.child_by_field_name("operator"),
+            ) else {
+                return false;
+            };
+            match text(&operator) {
+                "&&" => {
+                    field_non_null_guard(&left, source, bases)
+                        && field_non_null_guard(&right, source, bases)
+                }
+                "!=" => {
+                    (is_base(&left) && is_null_literal(&right))
+                        || (is_null_literal(&left) && is_base(&right))
+                }
+                _ => false,
+            }
+        }
+        "identifier" | "field_expression" => is_base(condition),
+        _ => false,
+    }
+}
+
+/// Record a field `call` frees off a parameter as freed on every path
+/// ([`FunctionSummary::unconditional_frees_param_fields`]) when `arg` is a
+/// plain field chain off the parameter and nothing stands before the call
+/// but `if`s testing that the field, or a base it is read through, is
+/// non-null. A path that skips the free there holds NULL in the field, and
+/// a second free of NULL frees nothing.
+///
+/// A `return` or `goto` that can skip the call, or a parameter rebound
+/// before it, withdraws it. So does any use after the free that could
+/// write the field: a body that clears or refills `c->buffer`, itself or
+/// through a helper handed `c`, leaves the caller's field no dangling
+/// pointer for a second call to free.
+fn credit_unconditional_field_free(
+    call: &Node,
+    arg: &Node,
+    body: &Node,
+    source: &str,
+    params: &[String],
+    function_macros: &HashMap<String, crate::analyze::macro_expand::FunctionMacro>,
+    summary: &mut FunctionSummary,
+) {
+    use crate::analyze::points_to::LValue;
+    let Some(chain) = plain_field_chain(arg, source) else {
+        return;
+    };
+    let Some(LValue::Var(root)) = chain.first() else {
+        return;
+    };
+    if chain.len() < 2 {
+        return;
+    }
+    let Some(idx) = params.iter().position(|p| !p.is_empty() && p == root) else {
+        return;
+    };
+    // A `goto` before the free can jump past it as a `return` can leave.
+    // A `break` or `continue` can only skip it from inside a loop or switch
+    // around the call, which the walk below already refuses.
+    if exits_before(
+        call,
+        body,
+        source,
+        root,
+        false,
+        &["return_statement", "goto_statement"],
+    ) {
+        return;
+    }
+    let uses: Vec<Node> =
+        lang_parsing_substrate::query::find_descendants_of_kind(*body, "identifier")
+            .into_iter()
+            .filter(|ident| ident.utf8_text(source.as_bytes()).ok() == Some(root.as_str()))
+            .collect();
+    // A parameter rebound before the free (`c = c->next`) frees another
+    // object's field, not the caller's.
+    if uses
+        .iter()
+        .any(|ident| ident.end_byte() <= call.start_byte() && rebinds_param(ident))
+    {
+        return;
+    }
+    let mut current = *call;
+    for parent in ast_utils::ancestors(call) {
+        if parent.id() == body.id() {
+            break;
+        }
+        if parent.kind() == "if_statement" {
+            let through_consequence = parent
+                .child_by_field_name("consequence")
+                .is_some_and(|arm| arm.id() == current.id());
+            let guarded = parent
+                .child_by_field_name("condition")
+                .is_some_and(|c| field_non_null_guard(&c, source, &chain));
+            if !(through_consequence && guarded) {
+                return;
+            }
+        } else if matches!(
+            parent.kind(),
+            "switch_statement"
+                | "case_statement"
+                | "conditional_expression"
+                | "for_statement"
+                | "while_statement"
+                | "do_statement"
+        ) || parent.kind().starts_with("preproc_if")
+        {
+            return;
+        }
+        current = parent;
+    }
+    let path = chain[1..]
+        .iter()
+        .filter_map(|lv| match lv {
+            LValue::Field(_, field) => Some(field.as_str()),
+            LValue::Var(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("->");
+    // Every use must be one the summary can follow. A copy of the
+    // parameter, taken before the free or after it, can clear the field
+    // unseen (`box_t *a = c; free(c->buffer); a->buffer = NULL;`), and so
+    // can a helper handed it; after the free, a write that reaches the
+    // field leaves the caller nothing dangling to free.
+    let accounted = uses.iter().all(|ident| {
+        let after = ident.start_byte() >= call.end_byte();
+        match classify_param_use(ident, source, function_macros) {
+            ParamUse::Read => true,
+            ParamUse::Writes(written) => !after || !field_write_reaches(&written, &path),
+            ParamUse::Opaque => false,
+        }
+    });
+    if !accounted {
+        return;
+    }
+    summary
+        .unconditional_frees_param_fields
+        .entry(idx)
+        .or_default()
+        .insert(path);
+}
+
+/// Whether the parameter occurrence `ident` is rebound or has its address
+/// taken: assigned (`c = c->next`, `c += 1`), stepped (`c++`), or `&c`.
+fn rebinds_param(ident: &Node) -> bool {
+    let mut top = *ident;
+    while let Some(parent) = top.parent() {
+        if parent.kind() != "parenthesized_expression" {
+            break;
+        }
+        top = parent;
+    }
+    let Some(parent) = top.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "assignment_expression" => parent
+            .child_by_field_name("left")
+            .is_some_and(|left| left.id() == top.id()),
+        "update_expression" => true,
+        "pointer_expression" => parent
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "&"),
+        _ => false,
     }
 }
 

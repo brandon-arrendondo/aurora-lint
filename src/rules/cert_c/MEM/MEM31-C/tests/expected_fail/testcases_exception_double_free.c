@@ -10,7 +10,9 @@
  * testcases_real_free_before_goto_label.c). This fixture
  * once passed on a misfire instead: handed `&container`, the helper's
  * `container->buffer` was not read as the caller's `container.buffer`, so
- * the block both calls free was reported as never freed.
+ * the block both calls free was reported as never freed. MEM30-C, where
+ * CERT files double frees, reports it: the guard tests only that the field
+ * holds something to free (double_free_through_a_null_guarded_field_release.c).
  */
 
 #include <stdio.h>

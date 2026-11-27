@@ -5,7 +5,7 @@ use super::super::{CertRule, RuleViolation};
 use crate::analyze::const_eval;
 use crate::analyze::context::ProjectContext;
 use crate::analyze::context::ScopedTable;
-use crate::analyze::function_summary::FunctionSummary;
+use crate::analyze::function_summary::{self, FunctionSummary};
 use crate::analyze::macro_expand::FunctionMacro;
 use crate::analyze::macro_gaps;
 use crate::analyze::noreturn::ByNoreturnTrust;
@@ -3525,10 +3525,12 @@ impl MemoryAnalyzer {
                             let freed = self
                                 .process_summary_free_call(node, source, &must_free, violations);
                             self.process_address_of_args(node, source, Some(&summary), violations);
+                            self.process_field_frees(node, source, &summary, violations);
                             return freed;
                         }
                         self.check_function_args_for_freed(node, source, violations);
                         self.process_address_of_args(node, source, Some(&summary), violations);
+                        self.process_field_frees(node, source, &summary, violations);
                         return HashSet::new();
                     }
 
@@ -3779,10 +3781,118 @@ impl MemoryAnalyzer {
             return None;
         }
         let lv = lvalue_of(&actual_arg, source)?;
+        let display_name = get_node_text(&actual_arg, source).to_string();
+        self.mark_lvalue_freed(node, lv, &display_name, source, violations);
+
+        // Report this argument's node id so callers can skip re-walking it
+        // as a "use" of the pointer it just marked freed — the call site
+        // that passes a pointer to be freed isn't itself a use-after-free
+        // .
+        Some(arg.id())
+    }
+
+    /// What a callee's body does to the fields of an argument: handed
+    /// `&box`, its `param->buffer` is the caller's `box.buffer`; handed a
+    /// pointer `c`, it is `c->buffer`. Run after
+    /// [`Self::process_address_of_args`], whose refill of `box` itself
+    /// leaves its fields as they were.
+    ///
+    /// The fields the body assigns through the parameter
+    /// (`param_field_writes`) are refilled, so their freed state is
+    /// forgotten first: `init(&b)` after `free(b.buffer)` gives `b.buffer` a
+    /// fresh block, and a later `free(b.buffer)` is no double free. A field
+    /// whose value the body only hands on (`show(c->data)`) may have what
+    /// it points at written, so only the paths under it are forgotten. A
+    /// body whose uses of the parameter are not all accounted for may refill
+    /// any field, and every freed path inside the argument is forgotten.
+    ///
+    /// Then each field the body frees on every path
+    /// (`unconditional_frees_param_fields`) is released here.
+    /// `destroy_container(&c)` twice, its body `if (c && c->buffer)
+    /// free(c->buffer);`, frees `c.buffer` twice: the guard skips the free
+    /// only while the field holds nothing to free.
+    fn process_field_frees(
+        &mut self,
+        call: &Node,
+        source: &str,
+        summary: &FunctionSummary,
+        violations: &mut Vec<RuleViolation>,
+    ) {
+        let seen = summary.at(source, call.start_position().row + 1);
+        let args = crate::analyze::macro_semantics::positional_args(call);
+        for (idx, arg) in args.iter().enumerate() {
+            let fields = seen.unconditional_frees_param_fields.get(&idx);
+            let refills = seen.param_field_writes.get(&idx);
+            if fields.is_none() && refills.is_some_and(HashSet::is_empty) {
+                continue;
+            }
+            let (base, separator) = match address_of_operand(arg) {
+                Some(inner) => (inner, "."),
+                None => (*arg, "->"),
+            };
+            if base.kind() != "identifier" && base.kind() != "field_expression" {
+                continue;
+            }
+            if path_has_subscript(&base) {
+                continue;
+            }
+            let Some(base_lv) = lvalue_of(&base, source) else {
+                continue;
+            };
+            match refills {
+                Some(paths) => {
+                    for path in paths {
+                        // `data->*`: the callee writes through the field's
+                        // value, so only the paths under the field change.
+                        let (path, field_too) = match path
+                            .strip_suffix(function_summary::BELOW_FIELD)
+                            .and_then(|p| p.strip_suffix("->"))
+                        {
+                            Some(field) => (field, false),
+                            None => (path.as_str(), true),
+                        };
+                        let lv = path.split("->").fold(base_lv.clone(), |lv, field| {
+                            LValue::Field(std::rc::Rc::new(lv), field.to_string())
+                        });
+                        self.rebind_forgets_paths_inside(&lv);
+                        if field_too {
+                            self.forget_freed_path(&lv);
+                        }
+                    }
+                }
+                // Some use of the parameter could write through it unseen.
+                None => self.rebind_forgets_paths_inside(&base_lv),
+            }
+            let Some(fields) = fields else {
+                continue;
+            };
+            let base_text = get_node_text(&base, source);
+            let mut fields: Vec<&String> = fields.iter().collect();
+            fields.sort();
+            for path in fields {
+                let lv = path.split("->").fold(base_lv.clone(), |lv, field| {
+                    LValue::Field(std::rc::Rc::new(lv), field.to_string())
+                });
+                let display = format!("{base_text}{separator}{path}");
+                self.mark_lvalue_freed(call, lv, &display, source, violations);
+            }
+        }
+    }
+
+    /// The lvalue half of [`Self::mark_arg_freed`]: report a double free
+    /// when `lv` is already freed, then mark it, its union siblings and its
+    /// aliases freed by the release at `node`.
+    fn mark_lvalue_freed(
+        &mut self,
+        node: &Node,
+        lv: LValue,
+        display_name: &str,
+        source: &str,
+        violations: &mut Vec<RuleViolation>,
+    ) {
         // For union support: also track the base variable — when
         // free(u.member1) is called, u.member2 also becomes invalid.
         let base_var = lv.is_field().then(|| lv.root_var().to_string());
-        let display_name = get_node_text(&actual_arg, source);
 
         // Resolve to canonical name (in case of alias)
         let canonical = resolve_canonical(&self.aliases, &lv);
@@ -3857,12 +3967,6 @@ impl MemoryAnalyzer {
         for alias in aliases_to_free {
             self.freed_vars.insert(alias);
         }
-
-        // Report this argument's node id so callers can skip re-walking it
-        // as a "use" of the pointer it just marked freed — the call site
-        // that passes a pointer to be freed isn't itself a use-after-free
-        // .
-        Some(arg.id())
     }
 
     /// `f(&p)` after `free(p)`: the callee was handed the SLOT, and the
