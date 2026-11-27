@@ -1558,6 +1558,15 @@ pub struct ProjectContext {
     /// (ADR-0006). Each definition is read as `ArrayTypedef`.
     #[serde(default)]
     pub array_typedefs_by_file: Arc<ArrayTypedefsByFile>,
+    /// Per file (the real path, as [`Self::typedef_arms_by_file`] keys it),
+    /// headers read outside the scan included, the type names its
+    /// object-like `#define`s leave in force at its end
+    /// ([`crate::analyze::check_macros::type_macros_left_in_force`]): for
+    /// reading a name a header defines as a macro in a translation unit
+    /// whose include closure holds the header, and in no other (ADR-0006).
+    #[serde(default)]
+    pub type_macros_by_file:
+        Arc<HashMap<String, HashMap<String, crate::analyze::check_macros::MacroLeftInForce>>>,
     /// Names of typedefs whose declared type is a function pointer -- e.g.
     /// sqlite's `typedef int (*RecordCompare)(void *, int);` in
     /// `sqliteInt.h`. `collect_from_simple_typedef` filed under

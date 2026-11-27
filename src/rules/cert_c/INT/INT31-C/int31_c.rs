@@ -88,6 +88,11 @@ pub struct Int31C {
     /// the configuration runs take, one at a time.
     disagreeing:
         RefCell<std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>>>,
+    /// The type names each file's `#define`s leave in force at its end,
+    /// read for a name this file inherits from the headers it includes.
+    type_macros_by_file: RefCell<
+        Arc<HashMap<String, HashMap<String, crate::analyze::check_macros::MacroLeftInForce>>>,
+    >,
     project_typedef_arms: RefCell<Arc<HashMap<String, Vec<String>>>>,
     typedef_arms_by_file: RefCell<Arc<TypedefArmsByFile>>,
     /// Both layers of the include graph (`ProjectContext::include_edges` and
@@ -123,6 +128,7 @@ impl Int31C {
             define_sites: RefCell::default(),
             configuration: RefCell::default(),
             disagreeing: RefCell::default(),
+            type_macros_by_file: RefCell::default(),
             project_typedef_arms: RefCell::default(),
             typedef_arms_by_file: RefCell::default(),
             include_edges: RefCell::default(),
@@ -812,19 +818,6 @@ fn spelled_signedness(type_str: &str) -> Option<bool> {
     None
 }
 
-/// Whether a macro's replacement list reads as a type: a type is spelled by
-/// identifiers and keywords alone, so a body holding a number, an operator
-/// or a parenthesis (`8`, `(1 << 3)`) is not one.
-fn reads_as_type(body: &str) -> bool {
-    !body.trim().is_empty()
-        && body.split_whitespace().all(|w| {
-            w.chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-}
-
 /// The spelling a type name is read as where the file's definitions of it
 /// in force disagree on its sign ([`Int31C::macro_reading`]): a name nothing
 /// defines, whose sign and width are unknown.
@@ -1016,6 +1009,7 @@ impl CertRule for Int31C {
         *self.macro_definitions.borrow_mut() = context.macro_definitions.clone();
         *self.project_typedef_arms.borrow_mut() = context.typedef_arms.clone();
         *self.typedef_arms_by_file.borrow_mut() = context.typedef_arms_by_file.clone();
+        *self.type_macros_by_file.borrow_mut() = context.type_macros_by_file.clone();
         *self.include_edges.borrow_mut() = context.include_edges.clone();
         *self.include_edges_beyond.borrow_mut() = context.include_edges_beyond_search_path.clone();
 
@@ -1114,8 +1108,42 @@ impl Int31C {
         spelling
     }
 
-    /// What the file's own object-like `#define`s of the type name `name`
-    /// make it on `line` ([`ObjectMacroTimeline::in_force`]): nothing before
+    /// What the headers this file's include closure holds leave the type
+    /// name `name` defined as by an object-like `#define`
+    /// ([`crate::analyze::check_macros::type_macros_left_in_force`]): their
+    /// bodies, and whether some build leaves one of them with the name as
+    /// it was before. `None` where no such header defines it, or the
+    /// closure is not known; a header the file does not include defines
+    /// nothing here (ADR-0006).
+    fn header_type_macro(&self, name: &str) -> Option<(Vec<String>, bool)> {
+        let by_file = Arc::clone(&self.type_macros_by_file.borrow());
+        if by_file.is_empty() {
+            return None;
+        }
+        let closure = self.include_closure()?;
+        let own = self
+            .file_path
+            .borrow()
+            .as_deref()
+            .map(crate::analyze::compile_commands::real_path);
+        let mut bodies = Vec::new();
+        let mut inherits = false;
+        let mut found = false;
+        for (file, macros) in by_file.iter() {
+            if own.as_deref() == Some(file.as_str()) || !closure.files.contains(file) {
+                continue;
+            }
+            if let Some(left) = macros.get(name) {
+                found = true;
+                bodies.extend(left.bodies.iter().cloned());
+                inherits |= left.inherits;
+            }
+        }
+        found.then_some((bodies, inherits))
+    }
+
+    /// What the object-like `#define`s of the type name `name` make it on
+    /// `line`, the file's own ([`ObjectMacroTimeline::in_force`]): nothing before
     /// the first definition, after an `#undef`, or where every definition in
     /// force is something other than a type (`#define BYTE 8`); the body,
     /// where exactly one definition is in force and no build reaches the
@@ -1125,9 +1153,12 @@ impl Int31C {
     ///
     /// Where several are, or a build may reach the line with the name as it
     /// was before the file defined it, each is one build's reading, the
-    /// name's reading without the file's definitions one more, its typedef
-    /// or vocabulary reading. Where those readings agree on the sign, the
-    /// name is read as before. Where
+    /// name's reading without the file's definitions one more. What the name
+    /// was before is what the headers its include closure holds leave it
+    /// defined as ([`Self::header_type_macro`]), where one does, and
+    /// otherwise its typedef or vocabulary reading; the closure is the whole
+    /// file's, so a header included below the line answers there too. Where
+    /// those readings agree on the sign, the name is read as before. Where
     /// they do not, every build that compiles the use counts (ADR-0010 D1):
     /// the first run reads the name as unknown and records the builds, and
     /// [`Self::check_configurations`] runs the check again in each, so a
@@ -1139,7 +1170,6 @@ impl Int31C {
             return MacroReading::None;
         }
         let in_force = self.macro_timeline.borrow().in_force(name, line);
-        let inherits = in_force.inherits;
         let compiling: Vec<String> = in_force
             .bodies
             .iter()
@@ -1153,12 +1183,22 @@ impl Int31C {
         } else {
             compiling
         };
+        let mut inherits = in_force.inherits;
+        if inherits {
+            if let Some((header_bodies, header_inherits)) = self.header_type_macro(name) {
+                texts.extend(header_bodies);
+                inherits = header_inherits;
+            }
+        }
         texts.sort();
         texts.dedup();
         let bodies: Vec<Option<String>> = texts
             .iter()
-            .map(|b| reads_as_type(b).then(|| b.trim().to_string()))
+            .map(|b| {
+                crate::analyze::check_macros::reads_as_type_name(b).then(|| b.trim().to_string())
+            })
             .collect();
+
         if bodies.iter().all(Option::is_none) {
             return MacroReading::None;
         }

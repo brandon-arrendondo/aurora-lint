@@ -12651,3 +12651,59 @@ fn a_unit_whose_steps_are_slow_ends_in_a_time_limit_refusal_not_a_watchdog_abort
         started.elapsed()
     );
 }
+
+/// A `#define` of a type name in a header answers for that name in the
+/// files whose include closure holds the header, and in no other: `use.c`
+/// includes `types.h`, where `DWORD` is `int`, so widening a `DWORD` to
+/// `size_t` changes its sign there; `plain.c` includes nothing, so its
+/// `DWORD` is the Windows SDK's unsigned one; and `other.h`, which no file
+/// includes, does not make `LONG` unsigned anywhere. `cond.h` defines
+/// `QWORD` as `int` only under `#ifdef SIGNED_QWORD`, so widening it in
+/// `cond.c` changes its sign in that build, which the finding names.
+#[test]
+fn int31_type_name_defined_by_an_included_header() {
+    let project = fixtures().join("int31_header_type_macros");
+    let findings = |file: &str| -> Vec<(u64, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.json");
+        let (code, _, stderr) = run_aurora_lint(&[
+            project.join(file).to_str().unwrap(),
+            "--rules",
+            "INT31-C",
+            "-d",
+            project.to_str().unwrap(),
+            "-e",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let content = std::fs::read_to_string(&out).unwrap();
+        let violations: Vec<serde_json::Value> = serde_json::from_str(&content).unwrap();
+        violations
+            .iter()
+            .map(|v| {
+                (
+                    v["line"].as_u64().unwrap(),
+                    v["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let used = findings("use.c");
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0].0, 6, "{used:?}");
+    assert!(used[0].1.contains("Signed to unsigned"), "{used:?}");
+
+    let plain = findings("plain.c");
+    assert!(plain.is_empty(), "{plain:?}");
+
+    let conditional = findings("cond.c");
+    assert_eq!(conditional.len(), 1, "{conditional:?}");
+    assert_eq!(conditional[0].0, 6, "{conditional:?}");
+    assert!(
+        conditional[0]
+            .1
+            .contains("in a build where an included header `#define`s `QWORD` as `int`"),
+        "{conditional:?}"
+    );
+}

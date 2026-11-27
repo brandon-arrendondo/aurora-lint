@@ -81,6 +81,9 @@ struct FilePrescanResult {
     typedef_arms: HashMap<String, Vec<String>>,
     /// This file's array typedefs (`collect_array_typedefs`).
     array_typedefs: HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
+    /// The type names this file's `#define`s leave in force at its end
+    /// (`type_macros_left_in_force`).
+    type_macros: HashMap<String, crate::analyze::check_macros::MacroLeftInForce>,
     /// Every name a file-scope `typedef` here declares
     /// (`typedef_names_declared`).
     typedef_names: HashSet<String>,
@@ -240,6 +243,7 @@ impl FilePrescanResult {
             typedef_types: HashMap::new(),
             typedef_arms: HashMap::new(),
             array_typedefs: HashMap::new(),
+            type_macros: HashMap::new(),
             typedef_names: HashSet::new(),
             function_pointer_typedef_names: HashSet::new(),
             function_typedef_names: HashSet::new(),
@@ -460,6 +464,7 @@ fn process_file(
         collect_typedef_aliases(&root, &source, &mut result.typedef_types);
         collect_typedef_arms(&root, &source, &mut result.typedef_arms);
         collect_array_typedefs(&root, &source, &mut result.array_typedefs);
+        result.type_macros = crate::analyze::check_macros::type_macros_left_in_force(&source);
         result.typedef_names =
             crate::utility::cert_c::declarator_utils::typedef_names_declared(&root, &source);
         collect_function_pointer_typedef_names(
@@ -949,6 +954,10 @@ fn prescan_file_list(
     let mut typedef_arms: HashMap<String, Vec<String>> = HashMap::new();
     let mut typedef_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     let mut array_typedefs_by_file = crate::analyze::context::ArrayTypedefsByFile::new();
+    let mut type_macros_by_file: HashMap<
+        String,
+        HashMap<String, crate::analyze::check_macros::MacroLeftInForce>,
+    > = HashMap::new();
     let mut typedef_names_by_file: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any_header_typedef_names: HashSet<String> = HashSet::new();
     let mut function_pointer_typedef_names: HashSet<String> = HashSet::new();
@@ -1332,6 +1341,14 @@ fn prescan_file_list(
                     .or_default(),
                 r.array_typedefs,
             );
+        }
+        if !r.type_macros.is_empty() {
+            type_macros_by_file
+                .entry(crate::analyze::compile_commands::real_path(Path::new(
+                    &r.display_path,
+                )))
+                .or_default()
+                .extend(r.type_macros);
         }
         // A typedef in a .c file is visible only in that translation unit
         // (and one that #includes the file), which its closure decides.
@@ -1964,6 +1981,7 @@ fn prescan_file_list(
         typedef_arms: Arc::new(typedef_arms),
         typedef_arms_by_file: Arc::new(typedef_arms_by_file),
         array_typedefs_by_file: Arc::new(array_typedefs_by_file),
+        type_macros_by_file: Arc::new(type_macros_by_file),
         function_pointer_typedef_names: Arc::new(function_pointer_typedef_names),
         function_typedef_names: Arc::new(function_typedef_names),
         pointer_typedef_names: Arc::new(pointer_typedef_names),
@@ -8620,6 +8638,21 @@ fn typedef_declarator_layers(
     }
 }
 
+/// The type names a header an `#include` resolved to leaves `#define`d,
+/// under its key in [`ProjectContext::type_macros_by_file`], for a header
+/// inside the project as [`record_header_typedef_arms`] records its
+/// typedefs.
+fn record_header_type_macros(context: &mut ProjectContext, source: &str, header_key: &str) {
+    let type_macros = crate::analyze::check_macros::type_macros_left_in_force(source);
+    if type_macros.is_empty() {
+        return;
+    }
+    Arc::make_mut(&mut context.type_macros_by_file)
+        .entry(header_key.to_string())
+        .or_default()
+        .extend(type_macros);
+}
+
 /// Adds `arms` to one file's typedef arms, each name's kept sorted and
 /// without repeats, so a header read again, or both scanned and resolved,
 /// adds nothing.
@@ -9916,6 +9949,7 @@ pub fn resolve_includes_scoped(
                 if !outside_project {
                     record_header_typedef_arms(context, &root, &hsource, &header_key);
                     record_header_array_typedefs(context, &root, &hsource, &header_key);
+                    record_header_type_macros(context, &hsource, &header_key);
                 }
                 let names = crate::utility::cert_c::declarator_utils::typedef_names_declared(
                     &root, &hsource,

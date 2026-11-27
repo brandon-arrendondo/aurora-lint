@@ -548,6 +548,73 @@ impl NameTimeline {
     }
 }
 
+/// Whether a macro's replacement list reads as a type: a type is spelled by
+/// identifiers and keywords alone, so a body holding a number, an operator
+/// or a parenthesis (`8`, `(1 << 3)`) is not one.
+pub fn reads_as_type_name(body: &str) -> bool {
+    !body.trim().is_empty()
+        && body.split_whitespace().all(|w| {
+            w.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// What a file's object-like `#define`s leave a name standing for at its
+/// end, for a translation unit that includes the file: the
+/// [`ObjectMacroTimeline::in_force`] of a line past the end.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MacroLeftInForce {
+    /// Every replacement list in force, each once, sorted, with an empty
+    /// string for one that does not read as a type
+    /// ([`reads_as_type_name`]).
+    pub bodies: Vec<String>,
+    /// Whether some build leaves the file with none of its definitions of
+    /// the name applying, so what the name was before the file stands.
+    pub inherits: bool,
+}
+
+/// The names `source` leaves defined, at its end, by an object-like
+/// `#define` in a live arm whose body reads as a type ([`MacroLeftInForce`]),
+/// for reading a type name a header defines as a macro in the files that
+/// include it. A name the file `#undef`s again, or defines only as
+/// something other than a type (an include guard, `#define WORD 16`), is
+/// left out.
+pub fn type_macros_left_in_force(source: &str) -> HashMap<String, MacroLeftInForce> {
+    if !source.contains("define") {
+        return HashMap::new();
+    }
+    let timeline = ObjectMacroTimeline::of(source);
+    timeline
+        .names()
+        .filter_map(|name| {
+            let in_force = timeline.in_force(name, usize::MAX);
+            if !in_force.bodies.iter().any(|b| reads_as_type_name(b)) {
+                return None;
+            }
+            let bodies = in_force
+                .bodies
+                .iter()
+                .map(|b| {
+                    if reads_as_type_name(b) {
+                        b.trim().to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect();
+            Some((
+                name.clone(),
+                MacroLeftInForce {
+                    bodies,
+                    inherits: in_force.inherits,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// What [`ObjectMacroTimeline::in_force`] finds for one name.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InForce {
