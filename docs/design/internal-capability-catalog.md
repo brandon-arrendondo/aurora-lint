@@ -1245,15 +1245,18 @@ actually consumes:
   `x >= K`; the other edges, and any other bound (`x >= 0u`, a `K` past
   `INT_MAX`), narrow nothing. Where a type is not known it narrows as
   before.
-- An assignment `x = e` gives `x` the range of `e` when `x`'s type holds
-  it, and otherwise the type's whole range: a conversion past a signed
-  type's bounds is implementation-defined and an unsigned one wraps, so
-  saturating at the bound would read `x = u` for an unsigned `u` as
-  non-negative. Arithmetic on the variable still saturates, which keeps
-  loops a fixed point, and so does an assignment to a signed variable
-  whose `e` leaves the type only through `+ - *` or a negation of values
-  it holds (`overflows_only`): `y = -y` after `y < 0` overflows only at
-  `INT_MIN`, which is undefined, so `y` stays non-negative.
+- An assignment `x = e` or an initialization `T x = e` gives `x` the
+  range of `e` when `x`'s type holds it, and otherwise the type's whole
+  range: a conversion past a signed type's bounds is implementation-defined
+  and an unsigned one wraps, so saturating at the bound would read `x = u`
+  for an unsigned `u` as non-negative. Arithmetic on the variable still
+  saturates, which keeps loops a fixed point, and so does storing into a
+  signed variable an `e` computed in that same type (`arithmetic_type`,
+  the promoted and usually converted type of `e`'s operands, as far as
+  VRA knows them): `y = -y` after `y < 0` overflows only at `INT_MIN`,
+  which is undefined, so `y` stays non-negative, while `x = a * 2` for a
+  `long a`, `x = u * 2u`, and a `short` sum stored back in a `short` are
+  conversions.
 - A file-scope object's range does not survive what may write it unseen
   (`nonzero_facts::FileScopeFacts`): a call to a function that is not a
   library function widens it (a `static` one only when another function

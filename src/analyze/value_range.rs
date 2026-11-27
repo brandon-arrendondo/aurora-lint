@@ -672,50 +672,161 @@ fn convert_to_type_range(range: ValueRange, vt: &VarType) -> ValueRange {
     }
 }
 
-/// Whether a signed `vt` can leave its range under `expr` only through
-/// arithmetic on values it holds, rather than by converting one it does
-/// not. `Y = -Y` for an `int Y` overflows (undefined, C11 6.5p5, and
-/// reported as such), so the stored value saturates the way
-/// [`clamp_to_type_range`] reads loop arithmetic; `x = u + 1` for an
-/// `unsigned u` converts a value `int` may not hold, so
-/// [`convert_to_type_range`] gives it the type's whole range.
-fn overflows_only(
+/// The type in which `expr`'s arithmetic is performed (C11 6.3.1.1p2,
+/// 6.3.1.8), as far as the scan knows its operands' types: a local's or a
+/// parameter's declared type, the target of a cast that keeps every value of
+/// its operand's type, an unsuffixed constant `int`
+/// holds, each promoted, and each binary `+ - * / %` brought to the common
+/// type of its sides. `None` where an operand's type is unknown, a constant
+/// carries a suffix, or a width is left open.
+///
+/// A signed target whose right-hand side is computed in that same type leaves
+/// the type's range only by overflowing (undefined, C11 6.5p5, and reported as
+/// such), so the stored value saturates the way [`clamp_to_type_range`] reads
+/// loop arithmetic: `y = -y` for an `int y`. Any other right-hand side, such
+/// as `x = a * 2` for a `long a`, `x = u * 2u`, or the `int` sum of two
+/// `short`s stored back in a `short`, is a conversion, which
+/// [`convert_to_type_range`] reads.
+fn arithmetic_type(
     expr: &Node,
     source: &str,
     macros: &MacroConstantMap,
-    var_ranges: &VarRangeMap,
-    vt: &VarType,
-) -> bool {
-    let bounds = vt.full_range();
-    let held = |n: &Node| {
-        const_eval::try_evaluate_range(n, source, macros, var_ranges)
-            .is_some_and(|r| r.min >= bounds.min && r.max <= bounds.max)
+    type_of: &dyn Fn(&Node) -> Option<VarType>,
+) -> Option<VarType> {
+    let int_bits = declared_width("int", macros);
+    if int_bits == 0 {
+        return None;
+    }
+    let promote = |t: VarType| -> Option<VarType> {
+        match t.bit_width {
+            0 => None,
+            w if w < int_bits => Some(VarType {
+                is_signed: true,
+                bit_width: int_bits,
+            }),
+            _ => Some(t),
+        }
     };
-    let operand = |n: &Node| held(n) || overflows_only(n, source, macros, var_ranges, vt);
+    let recurse = |n: &Node| arithmetic_type(n, source, macros, type_of);
     match expr.kind() {
-        "parenthesized_expression" => expr
-            .named_child(0)
-            .is_some_and(|inner| overflows_only(&inner, source, macros, var_ranges, vt)),
+        "parenthesized_expression" => recurse(&expr.named_child(0)?),
+        "identifier" => promote(type_of(expr)?),
+        "number_literal" => {
+            let text = get_text(expr, source);
+            if text
+                .chars()
+                .any(|c| matches!(c, 'u' | 'U' | 'l' | 'L' | '.' | 'p' | 'P'))
+                || (!text.starts_with("0x") && !text.starts_with("0X") && text.contains(['e', 'E']))
+            {
+                return None;
+            }
+            let int = VarType {
+                is_signed: true,
+                bit_width: int_bits,
+            };
+            let value = const_eval::try_evaluate_range(expr, source, macros, &VarRangeMap::new())?;
+            let bounds = int.full_range();
+            (value.min >= bounds.min && value.max <= bounds.max).then_some(int)
+        }
+        "char_literal" => Some(VarType {
+            is_signed: true,
+            bit_width: int_bits,
+        }),
+        "cast_expression" => {
+            let target = expr.child_by_field_name("type")?;
+            if target.child_by_field_name("declarator").is_some() {
+                return None;
+            }
+            let (signed, spelling) = declaration_int_spelling(&target, source)?;
+            let to = VarType {
+                is_signed: signed,
+                bit_width: declared_width(&spelling, macros),
+            };
+            // A cast that may change the value is itself the conversion.
+            let from = recurse(&expr.child_by_field_name("value")?)?;
+            let keeps = to.bit_width != 0
+                && if from.is_signed == to.is_signed {
+                    from.bit_width <= to.bit_width
+                } else {
+                    !from.is_signed && to.is_signed && from.bit_width < to.bit_width
+                };
+            if keeps {
+                promote(to)
+            } else {
+                None
+            }
+        }
         "unary_expression" => {
-            matches!(
+            if !matches!(
                 expr.child_by_field_name("operator").map(|o| o.kind()),
                 Some("-" | "+")
-            ) && expr
-                .child_by_field_name("argument")
-                .is_some_and(|a| operand(&a))
+            ) {
+                return None;
+            }
+            recurse(&expr.child_by_field_name("argument")?)
         }
         "binary_expression" => {
-            matches!(
+            if !matches!(
                 expr.child_by_field_name("operator").map(|o| o.kind()),
-                Some("+" | "-" | "*")
-            ) && expr
-                .child_by_field_name("left")
-                .is_some_and(|l| operand(&l))
-                && expr
-                    .child_by_field_name("right")
-                    .is_some_and(|r| operand(&r))
+                Some("+" | "-" | "*" | "/" | "%")
+            ) {
+                return None;
+            }
+            let left = recurse(&expr.child_by_field_name("left")?)?;
+            let right = recurse(&expr.child_by_field_name("right")?)?;
+            Some(common_type(left, right))
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+/// The common type of two promoted integer operands (C11 6.3.1.8p1), for
+/// types known by signedness and width alone.
+fn common_type(a: VarType, b: VarType) -> VarType {
+    if a.is_signed == b.is_signed {
+        return if a.bit_width >= b.bit_width { a } else { b };
+    }
+    let (unsigned, signed) = if a.is_signed { (b, a) } else { (a, b) };
+    if unsigned.bit_width >= signed.bit_width {
+        unsigned
+    } else {
+        signed
+    }
+}
+
+/// The range a variable of `var_type` holds after storing `value`, whose
+/// range is `raw`: saturated where `value` is computed in that same signed
+/// type ([`arithmetic_type`]), otherwise converted, with an unsigned type
+/// wrapping.
+#[allow(clippy::too_many_arguments)]
+fn stored_range(
+    raw: ValueRange,
+    var_type: &Option<VarType>,
+    value: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    state: &RangeMap,
+    local_types: &HashMap<String, VarType>,
+    names: &ShadowedNames,
+) -> ValueRange {
+    let Some(vt) = var_type else {
+        return raw;
+    };
+    let type_of = |ident: &Node| {
+        let key = names.key(ident, &get_text(ident, source)).into_owned();
+        state
+            .get(&key)
+            .and_then(|t| t.var_type.clone())
+            .or_else(|| local_types.get(&key).cloned())
+    };
+    if vt.is_signed
+        && vt.bit_width != 0
+        && arithmetic_type(value, source, macros, &type_of)
+            .is_some_and(|t| t.is_signed && t.bit_width == vt.bit_width)
+    {
+        clamp_to_type_range(raw, var_type)
+    } else {
+        convert_to_type_range(apply_unsigned_wrapping(raw, vt), vt)
     }
 }
 
@@ -751,11 +862,16 @@ fn process_declaration_range(
                         if let Some(raw_range) =
                             const_eval::try_evaluate_range(&value, source, macros, &var_ranges)
                         {
-                            let range = if let Some(vt) = &var_type {
-                                apply_unsigned_wrapping(raw_range, vt)
-                            } else {
-                                raw_range
-                            };
+                            let range = stored_range(
+                                raw_range,
+                                &var_type,
+                                &value,
+                                source,
+                                macros,
+                                state,
+                                &HashMap::new(),
+                                names,
+                            );
                             state.insert(
                                 var_name,
                                 TypedRange {
@@ -891,6 +1007,7 @@ fn process_assignment_range(
             state,
             local_types,
             &var_ranges,
+            names,
         ),
         "+=" | "-=" | "*=" | "<<=" | ">>=" => process_compound_assignment_range(
             &var_name,
@@ -917,16 +1034,20 @@ fn process_simple_assignment_range(
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
     var_ranges: &VarRangeMap,
+    names: &ShadowedNames,
 ) {
     if let Some(raw_range) = const_eval::try_evaluate_range(right, source, macros, var_ranges) {
         let var_type = state.get(var_name).and_then(|t| t.var_type.clone());
-        let range = match &var_type {
-            Some(vt) if vt.is_signed && overflows_only(right, source, macros, var_ranges, vt) => {
-                clamp_to_type_range(raw_range, &var_type)
-            }
-            Some(vt) => convert_to_type_range(apply_unsigned_wrapping(raw_range, vt), vt),
-            None => raw_range,
-        };
+        let range = stored_range(
+            raw_range,
+            &var_type,
+            right,
+            source,
+            macros,
+            state,
+            local_types,
+            names,
+        );
         state.insert(var_name.to_string(), TypedRange { range, var_type });
         return;
     }
