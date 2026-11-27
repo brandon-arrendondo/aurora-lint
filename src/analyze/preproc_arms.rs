@@ -17,7 +17,9 @@
 //! these two offsets sit in DIFFERENT arms of one conditional, so no single
 //! translation unit contains both.
 
+use crate::analyze::const_eval;
 use lang_parsing_substrate::query;
+use std::collections::HashMap;
 use std::ops::Range;
 use tree_sitter::Node;
 
@@ -328,6 +330,560 @@ pub fn never_compile_together(a: &Node, b: &Node, source: &str) -> bool {
     })
 }
 
+/// The arm node itself for an [`EnclosingArm`]: its chain's head, followed
+/// through `alternative` as many times as the arm's place.
+fn arm_node<'t>(arm: &EnclosingArm<'t>) -> Option<Node<'t>> {
+    let mut node = arm.head;
+    for _ in 0..arm.index {
+        node = node.child_by_field_name("alternative")?;
+    }
+    Some(node)
+}
+
+/// One alternative of an arm's test, an `&&` of terms: the names it requires
+/// defined (`defined(A)`, `#ifdef A`) and undefined (`!defined(B)`,
+/// `#ifndef B`). `unknown` marks a term read no further (`C > 1`, a bare
+/// `X`, whose value and not its definition decides), and `never` a literal
+/// `0`.
+#[derive(Clone, Debug, Default)]
+struct Conjunction<'s> {
+    defined: Vec<&'s str>,
+    undefined: Vec<&'s str>,
+    unknown: bool,
+    never: bool,
+}
+
+impl Conjunction<'_> {
+    /// One name tested, and nothing else.
+    fn single_term(&self) -> bool {
+        !self.unknown && !self.never && self.defined.len() + self.undefined.len() == 1
+    }
+}
+
+fn peel_parentheses<'t>(node: &Node<'t>) -> Node<'t> {
+    let mut inner = *node;
+    while inner.kind() == "parenthesized_expression" {
+        match inner.named_child(0) {
+            Some(child) => inner = child,
+            None => break,
+        }
+    }
+    inner
+}
+
+fn operator_is(node: &Node, source: &str, operator: &str) -> bool {
+    node.kind() == "binary_expression"
+        && node
+            .child_by_field_name("operator")
+            .and_then(|op| source.get(op.byte_range()))
+            == Some(operator)
+}
+
+/// Read `node` as terms of one `&&` chain into `out`.
+fn read_conjunction<'s>(node: &Node, source: &'s str, out: &mut Conjunction<'s>) {
+    let node = peel_parentheses(node);
+    let name_of = |defined: &Node| {
+        defined
+            .named_child(0)
+            .and_then(|n| source.get(n.byte_range()))
+    };
+    match node.kind() {
+        "binary_expression" if operator_is(&node, source, "&&") => {
+            for side in ["left", "right"] {
+                match node.child_by_field_name(side) {
+                    Some(operand) => read_conjunction(&operand, source, out),
+                    None => out.unknown = true,
+                }
+            }
+        }
+        "preproc_defined" => match name_of(&node) {
+            Some(name) => out.defined.push(name),
+            None => out.unknown = true,
+        },
+        "unary_expression" => {
+            let negated = node
+                .child_by_field_name("argument")
+                .map(|a| peel_parentheses(&a))
+                .filter(|a| a.kind() == "preproc_defined")
+                .and_then(|a| name_of(&a));
+            let is_not = node
+                .child_by_field_name("operator")
+                .and_then(|op| source.get(op.byte_range()))
+                == Some("!");
+            match negated {
+                Some(name) if is_not => out.undefined.push(name),
+                _ => out.unknown = true,
+            }
+        }
+        "number_literal" => match const_eval::integer_literal_value(&node, source) {
+            Some(0) => out.never = true,
+            Some(_) => {}
+            None => out.unknown = true,
+        },
+        _ => out.unknown = true,
+    }
+}
+
+/// Read `node` as alternatives of an `||`, each an `&&` chain.
+fn read_disjunction<'s>(node: &Node, source: &'s str, out: &mut Vec<Conjunction<'s>>) {
+    let node = peel_parentheses(node);
+    if operator_is(&node, source, "||") {
+        for side in ["left", "right"] {
+            if let Some(operand) = node.child_by_field_name(side) {
+                read_disjunction(&operand, source, out);
+            }
+        }
+        return;
+    }
+    let mut conjunction = Conjunction::default();
+    read_conjunction(&node, source, &mut conjunction);
+    out.push(conjunction);
+}
+
+/// An arm's own test as alternatives; `None` for `#else`, which has none.
+fn arm_test<'s>(arm: &Node, source: &'s str) -> Option<Vec<Conjunction<'s>>> {
+    match arm.kind() {
+        "preproc_ifdef" | "preproc_elifdef" => {
+            let negative = arm
+                .child(0)
+                .and_then(|t| source.get(t.byte_range()))
+                .is_some_and(|t| t.contains("ndef"));
+            let mut conjunction = Conjunction::default();
+            match arm
+                .child_by_field_name("name")
+                .and_then(|n| source.get(n.byte_range()))
+            {
+                Some(name) if negative => conjunction.undefined.push(name),
+                Some(name) => conjunction.defined.push(name),
+                None => conjunction.unknown = true,
+            }
+            Some(vec![conjunction])
+        }
+        "preproc_if" | "preproc_elif" => {
+            let mut alternatives = Vec::new();
+            match arm.child_by_field_name("condition") {
+                Some(condition) => read_disjunction(&condition, source, &mut alternatives),
+                None => alternatives.push(Conjunction {
+                    unknown: true,
+                    ..Conjunction::default()
+                }),
+            }
+            Some(alternatives)
+        }
+        _ => None,
+    }
+}
+
+/// The arms of the chain opened by `head` before its arm `index`.
+fn earlier_arms<'t>(head: Node<'t>, index: u32) -> impl Iterator<Item = (u32, Node<'t>)> {
+    std::iter::successors(Some(head), |arm| arm.child_by_field_name("alternative"))
+        .take(index as usize)
+        .enumerate()
+        .map(|(i, arm)| (i as u32, arm))
+}
+
+/// What every configuration compiling a node has: the names its enclosing
+/// arms require defined or undefined, read off each arm's own test where it
+/// is a single alternative, and off each earlier arm of the chain where that
+/// arm's every alternative tests one name (so its being false says which).
+#[derive(Debug, Default)]
+struct Known<'s> {
+    defined: Vec<&'s str>,
+    undefined: Vec<&'s str>,
+}
+
+fn known_at<'s>(at: &Node, source: &'s str) -> Known<'s> {
+    let mut known = Known::default();
+    for arm in enclosing_arms(at) {
+        if let Some(mut test) = arm_node(&arm).and_then(|node| arm_test(&node, source)) {
+            if test.len() == 1 {
+                let only = test.remove(0);
+                known.defined.extend(only.defined);
+                known.undefined.extend(only.undefined);
+            }
+        }
+        for (_, earlier) in earlier_arms(arm.head, arm.index) {
+            let Some(test) = arm_test(&earlier, source) else {
+                continue;
+            };
+            if test.iter().all(Conjunction::single_term) {
+                for term in test {
+                    known.undefined.extend(term.defined);
+                    known.defined.extend(term.undefined);
+                }
+            }
+        }
+    }
+    known
+}
+
+/// Where the file `#define`s each object-like macro, read once per file: for
+/// each definition, the names known defined wherever it runs (each
+/// alternative of its arm's test, with every macro the arm defines beside
+/// it). A macro defined outside any arm, or `#undef`'d anywhere, has no entry
+/// worth reading (`None`).
+///
+/// What this reads is the file's own text. A macro set on the command line
+/// (`-DUNIX`) is defined where none of these definitions runs, so the
+/// implication drawn from it holds only for a build that leaves the macro to
+/// the file.
+#[derive(Debug, Default)]
+pub struct MacroDefinitions {
+    sites: HashMap<String, Option<Vec<Vec<Vec<String>>>>>,
+    /// Every `#define` and `#undef` some configuration runs, in file order.
+    changes: Vec<MacroChange>,
+}
+
+/// One `#define` or `#undef` of [`MacroDefinitions`].
+#[derive(Debug)]
+struct MacroChange {
+    name: String,
+    /// Where the directive starts.
+    at: usize,
+    /// `true` for a `#define`, `false` for an `#undef`.
+    defines: bool,
+    /// The arms around it, as each chain's start and the arm's place.
+    arms: Vec<(usize, u32)>,
+}
+
+impl MacroChange {
+    fn new(name: &str, node: &Node, defines: bool) -> Self {
+        Self {
+            name: name.to_owned(),
+            at: node.start_byte(),
+            defines,
+            arms: enclosing_arms(node)
+                .iter()
+                .map(|arm| (arm.head.start_byte(), arm.index))
+                .collect(),
+        }
+    }
+}
+
+/// Whether some arm around `node` is one no configuration takes (`#if 0`).
+fn under_never_arm(node: &Node, source: &str) -> bool {
+    enclosing_arms(node).iter().any(|arm| {
+        arm_node(arm)
+            .and_then(|node| arm_test(&node, source))
+            .is_some_and(|test| test.iter().all(|alternative| alternative.never))
+    })
+}
+
+impl MacroDefinitions {
+    /// Read every `#define` and `#undef` under `root`.
+    pub fn collect(root: &Node, source: &str) -> Self {
+        let mut sites: HashMap<String, Option<Vec<Vec<Vec<String>>>>> = HashMap::new();
+        let mut changes: Vec<MacroChange> = Vec::new();
+        let name_of = |d: &Node| {
+            d.child_by_field_name("name")
+                .and_then(|n| source.get(n.byte_range()))
+        };
+        for define in query::find_descendants_of_kind(*root, "preproc_def") {
+            let Some(name) = name_of(&define) else {
+                continue;
+            };
+            // A definition no configuration runs (`#if 0`) defines nothing.
+            if under_never_arm(&define, source) {
+                continue;
+            }
+            changes.push(MacroChange::new(name, &define, true));
+            let arm = define.parent().filter(|p| {
+                matches!(
+                    p.kind(),
+                    "preproc_if"
+                        | "preproc_ifdef"
+                        | "preproc_elif"
+                        | "preproc_elifdef"
+                        | "preproc_else"
+                )
+            });
+            let site = arm.map(|arm| {
+                let beside: Vec<String> = (0..arm.named_child_count())
+                    .filter_map(|i| arm.named_child(i))
+                    .filter(|sibling| sibling.kind() == "preproc_def")
+                    .filter_map(|sibling| name_of(&sibling))
+                    .map(str::to_owned)
+                    .collect();
+                let test = arm_test(&arm, source).unwrap_or_else(|| vec![Conjunction::default()]);
+                test.into_iter()
+                    .filter(|alternative| !alternative.never)
+                    .map(|alternative| {
+                        alternative
+                            .defined
+                            .iter()
+                            .map(|n| (*n).to_owned())
+                            .chain(beside.iter().cloned())
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<String>>>()
+            });
+            let entry = sites
+                .entry(name.to_owned())
+                .or_insert_with(|| Some(Vec::new()));
+            match (entry.as_mut(), site) {
+                (Some(list), Some(site)) => list.push(site),
+                _ => *entry = None,
+            }
+        }
+        for call in query::find_descendants_of_kind(*root, "preproc_call") {
+            let directive = call
+                .child_by_field_name("directive")
+                .and_then(|d| source.get(d.byte_range()))
+                .unwrap_or("");
+            if directive.trim() != "#undef" {
+                continue;
+            }
+            let argument = call
+                .child_by_field_name("argument")
+                .and_then(|a| source.get(a.byte_range()))
+                .unwrap_or("");
+            if under_never_arm(&call, source) {
+                continue;
+            }
+            if let Some(name) = names_in(argument).next() {
+                sites.insert(name.to_owned(), None);
+                changes.push(MacroChange::new(name, &call, false));
+            }
+        }
+        for define in query::find_descendants_of_kind(*root, "preproc_function_def") {
+            if let Some(name) = name_of(&define) {
+                if !under_never_arm(&define, source) {
+                    changes.push(MacroChange::new(name, &define, true));
+                }
+            }
+        }
+        changes.sort_by_key(|change| change.at);
+        Self { sites, changes }
+    }
+
+    /// Whether some configuration `#define`s or `#undef`s one of `names` in
+    /// the bytes `range`.
+    fn changes_in(&self, names: &[&str], range: Range<usize>) -> bool {
+        self.changes_within(range)
+            .any(|change| names.contains(&change.name.as_str()))
+    }
+
+    /// The changes that start in the bytes `range`, in file order.
+    fn changes_within(&self, range: Range<usize>) -> impl Iterator<Item = &MacroChange> {
+        let first = self
+            .changes
+            .partition_point(|change| change.at < range.start);
+        self.changes[first..]
+            .iter()
+            .take_while(move |change| change.at < range.end)
+    }
+
+    /// Whether every definition of `name` runs only where `test` holds, by
+    /// the names known defined there.
+    fn only_where(&self, name: &str, test: &[Conjunction]) -> bool {
+        let Some(Some(sites)) = self.sites.get(name) else {
+            return false;
+        };
+        !sites.is_empty()
+            && sites.iter().all(|site| {
+                site.iter().all(|known| {
+                    test.iter().any(|alternative| {
+                        !alternative.unknown
+                            && !alternative.never
+                            && alternative.undefined.is_empty()
+                            && !alternative.defined.is_empty()
+                            && alternative
+                                .defined
+                                .iter()
+                                .all(|n| known.iter().any(|k| k == n))
+                    })
+                })
+            })
+    }
+}
+
+/// Whether `test` holds wherever `known` does: one alternative's every term
+/// is known, or a macro known defined is defined by the file only where the
+/// test holds.
+fn holds(test: &[Conjunction], known: &Known, definitions: &MacroDefinitions) -> bool {
+    let direct = test.iter().any(|alternative| {
+        !alternative.unknown
+            && !alternative.never
+            && alternative
+                .defined
+                .iter()
+                .all(|n| known.defined.contains(n))
+            && alternative
+                .undefined
+                .iter()
+                .all(|n| known.undefined.contains(n))
+    });
+    direct
+        || known
+            .defined
+            .iter()
+            .any(|name| definitions.only_where(name, test))
+}
+
+/// Whether `test` is false wherever `known` holds: every alternative has a
+/// term known false, or is a literal `0`.
+fn fails(test: &[Conjunction], known: &Known) -> bool {
+    test.iter().all(|alternative| {
+        alternative.never
+            || alternative
+                .defined
+                .iter()
+                .any(|n| known.undefined.contains(n))
+            || alternative
+                .undefined
+                .iter()
+                .any(|n| known.defined.contains(n))
+    })
+}
+
+/// How the configurations compiling an access stand to a declaration, as
+/// [`arms_reaching`] reads the tests of the arms around the declaration.
+#[derive(Debug)]
+pub enum Reach<'t> {
+    /// No configuration compiling the access compiles the declaration: an
+    /// arm around it has its test false there, or an earlier arm of its
+    /// chain has its test hold there, and a chain takes its first true arm.
+    Never,
+    /// Neither shown: some arm's test is not shown to hold or to fail.
+    Unshown,
+    /// Every arm around the declaration has its test hold. The earlier arms
+    /// of those chains not shown false come with it, as `(head, index)`
+    /// pairs: empty means the declaration is compiled wherever the access
+    /// is, and an arm left over means a build compiling the access may take
+    /// that arm instead.
+    Through(Vec<EnclosingArm<'t>>),
+}
+
+/// Whether every configuration compiling `at` compiles `of` as well, as far
+/// as the tests of the arms around `of` show. Each such arm must have its own
+/// test hold wherever `at` compiles (an `#else` has none), and every earlier
+/// arm of its chain must be false there, since a chain takes its first true
+/// arm only.
+///
+/// A test holds where the arms around `at` require each name of one of its
+/// alternatives (`defined(A) || defined(B)`, `#ifdef A`, `!defined(C)`), or
+/// require a macro the file defines only where the test holds (see
+/// [`MacroDefinitions`]). An earlier arm is false where they require a name
+/// it tests the other way in each alternative, or it is `#if 0`.
+///
+/// The arms around `of` are tested where their directives are, and so are
+/// the arms around `at`, so the two say nothing of each other where some
+/// configuration `#define`s or `#undef`s a name those arms test after the
+/// first of those directives and before the later of `of` and `at`: that is
+/// [`Reach::Unshown`]. A chain around both is tested once for both, so its
+/// own directive starts no such span. It does where a name it tests is one
+/// the other arms test too, since what it says of that name is then compared
+/// with what they say; an include guard's `#define` of its own name changes
+/// nothing.
+pub fn arms_reaching<'t>(
+    of: &Node<'t>,
+    at: &Node,
+    source: &str,
+    definitions: &MacroDefinitions,
+) -> Reach<'t> {
+    let around = enclosing_arms(of);
+    let around_at = enclosing_arms(at);
+    let in_both = |arm: &EnclosingArm| {
+        around_at
+            .iter()
+            .any(|other| other.head.id() == arm.head.id())
+    };
+    let own: Vec<&EnclosingArm> = around
+        .iter()
+        .filter(|arm| !in_both(arm))
+        .chain(
+            around_at
+                .iter()
+                .filter(|arm| !around.iter().any(|ours| ours.head.id() == arm.head.id())),
+        )
+        .collect();
+    let tested: Vec<&str> = own
+        .iter()
+        .flat_map(|arm| chain_condition_names(&arm.head, source))
+        .collect();
+    let end = of.start_byte().max(at.start_byte());
+    let start = own
+        .iter()
+        .map(|arm| arm.head.start_byte())
+        .chain([of.start_byte(), at.start_byte()])
+        .min()
+        .unwrap_or(0);
+    if definitions.changes_in(&tested, start..end) {
+        return Reach::Unshown;
+    }
+    // A name a shared chain tests may have changed since, ahead of every
+    // arm only one side is in. Where its last change runs wherever that
+    // chain's arm does, that change says what both sides see of it.
+    let shared: Vec<(usize, u32)> = around
+        .iter()
+        .filter(|arm| in_both(arm))
+        .map(|arm| (arm.head.start_byte(), arm.index))
+        .collect();
+    let mut settled: Vec<(&str, bool)> = Vec::new();
+    for arm in around.iter().filter(|arm| in_both(arm)) {
+        for name in chain_condition_names(&arm.head, source) {
+            if !tested.contains(&name) || settled.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            let Some(last) = definitions
+                .changes_within(arm.head.start_byte()..end)
+                .filter(|change| change.name == name)
+                .last()
+            else {
+                continue;
+            };
+            if !last.arms.iter().all(|place| shared.contains(place)) {
+                return Reach::Unshown;
+            }
+            settled.push((name, last.defines));
+        }
+    }
+    let mut known = known_at(at, source);
+    for (name, defined) in settled {
+        known.defined.retain(|n| *n != name);
+        known.undefined.retain(|n| *n != name);
+        if defined {
+            known.defined.push(name);
+        } else {
+            known.undefined.push(name);
+        }
+    }
+    let mut open = Vec::new();
+    let mut shown = true;
+    // An arm around both sides is taken wherever `at` is compiled.
+    let own_arms: Vec<EnclosingArm> = around.iter().filter(|arm| !in_both(arm)).copied().collect();
+    for arm in own_arms {
+        let Some(node) = arm_node(&arm) else {
+            return Reach::Unshown;
+        };
+        if let Some(test) = arm_test(&node, source) {
+            if fails(&test, &known) {
+                return Reach::Never;
+            }
+            shown &= holds(&test, &known, definitions);
+        }
+        for (index, earlier) in earlier_arms(arm.head, arm.index) {
+            let Some(test) = arm_test(&earlier, source) else {
+                continue;
+            };
+            if holds(&test, &known, definitions) {
+                return Reach::Never;
+            }
+            if !fails(&test, &known) {
+                open.push(EnclosingArm {
+                    head: arm.head,
+                    index,
+                });
+            }
+        }
+    }
+    if shown {
+        Reach::Through(open)
+    } else {
+        Reach::Unshown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +911,236 @@ mod tests {
             root.descendant_for_byte_range(at, at + 1).unwrap()
         };
         never_compile_together(&node("int a"), &node("int b"), source)
+    }
+
+    /// `arms_reaching` of `int a` at `int b` in `source`: `Some(n)` with the
+    /// number of earlier arms left open.
+    fn reach(source: &str) -> Option<usize> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&c_language()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let node = |needle: &str| {
+            let at = at(source, needle);
+            root.descendant_for_byte_range(at, at + 1).unwrap()
+        };
+        let definitions = MacroDefinitions::collect(&root, source);
+        match arms_reaching(&node("int a"), &node("int b"), source, &definitions) {
+            Reach::Through(open) => Some(open.len()),
+            Reach::Never | Reach::Unshown => None,
+        }
+    }
+
+    fn taken(source: &str) -> bool {
+        reach(source) == Some(0)
+    }
+
+    /// Whether `arms_reaching` of `int a` at `int b` is `Reach::Never`.
+    fn never_reached(source: &str) -> bool {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&c_language()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let node = |needle: &str| {
+            let at = at(source, needle);
+            root.descendant_for_byte_range(at, at + 1).unwrap()
+        };
+        let definitions = MacroDefinitions::collect(&root, source);
+        matches!(
+            arms_reaching(&node("int a"), &node("int b"), source, &definitions),
+            Reach::Never
+        )
+    }
+
+    #[test]
+    fn an_arm_behind_an_earlier_arm_taken_at_the_access_is_never_reached() {
+        let chain = "#if defined(A)\nint x;\n#elif defined(B)\nint y;\n#else\nint a;\n#endif\n";
+        assert!(never_reached(&format!("{chain}#ifdef B\nint b;\n#endif\n")));
+        assert!(never_reached(&format!("{chain}#ifdef A\nint b;\n#endif\n")));
+        assert!(!never_reached(&format!(
+            "{chain}#ifdef C\nint b;\n#endif\n"
+        )));
+        assert_eq!(
+            reach(&format!("{chain}#ifdef C\nint b;\n#endif\n")),
+            Some(2)
+        );
+        // An arm whose own test is false at the access is never reached.
+        assert!(never_reached(
+            "#ifdef A\nint a;\n#endif\n#ifndef A\nint b;\n#endif\n"
+        ));
+    }
+
+    #[test]
+    fn a_tested_name_redefined_between_declaration_and_access_decides_nothing() {
+        let decl = "#ifndef A\nint x;\n#else\nint a;\n#endif\n";
+        let access = "#ifdef A\nint b;\n#endif\n";
+        assert!(taken(&format!("{decl}{access}")));
+        for change in ["#define A\n", "#undef A\n"] {
+            let source = format!("{decl}{change}{access}");
+            assert_eq!(reach(&source), None);
+            assert!(!never_reached(&source));
+        }
+        // Nor where the change sits in the declaration's own arm, ahead of it.
+        assert_eq!(
+            reach(&format!(
+                "#ifndef A\n#define A\nint x;\n#else\nint a;\n#endif\n{access}"
+            )),
+            None
+        );
+        // Or between the access's own arm and the declaration, inside it.
+        assert_eq!(
+            reach("#ifdef A\n#undef A\n#ifdef A\nint a;\n#endif\nint b;\n#endif\n"),
+            None
+        );
+        // An include guard's own name is not one the arms around `a` test.
+        assert!(taken(&format!(
+            "#ifndef H\n#define H\n{decl}{access}#endif\n"
+        )));
+        // A change no build runs changes nothing.
+        assert!(taken(&format!("{decl}#if 0\n#undef A\n#endif\n{access}")));
+        // A name the arms around the declaration do not test changes nothing.
+        assert!(taken(&format!("{decl}#define Q\n{access}")));
+    }
+
+    #[test]
+    fn a_guard_s_own_definition_settles_its_name_for_both_sides() {
+        let guarded = |body: &str| format!("#ifndef H\n#define H\n{body}#endif\n");
+        assert!(taken(&guarded(
+            "#ifdef H\nint a;\n#else\nint x;\n#endif\n#if defined(H) && defined(H)\nint b;\n#endif\n"
+        )));
+        assert!(never_reached(&guarded(
+            "#ifdef H\nint x;\n#else\nint a;\n#endif\n#if defined(H) && defined(H)\nint b;\n#endif\n"
+        )));
+        assert!(taken(&guarded(
+            "#if defined(H) && defined(W)\nint a;\n#else\nint x;\n#endif\n#if defined(W)\nint b;\n#endif\n"
+        )));
+        // A change inside an arm only one side is in settles nothing.
+        assert_eq!(
+            reach(&guarded(
+                "#ifdef Q\n#undef H\n#endif\n#ifdef H\nint a;\n#endif\n#ifdef H\nint b;\n#endif\n"
+            )),
+            None
+        );
+        // The #undef inside the access's own arm, ahead of the struct.
+        assert!(never_reached(
+            "#ifdef A\n#undef A\n#ifdef A\nint a;\n#endif\nint b;\n#endif\n"
+        ));
+    }
+
+    #[test]
+    fn a_zero_in_any_base_is_never_true() {
+        for zero in ["0", "0x0", "0b0", "00", "0UL"] {
+            assert_eq!(
+                reach(&format!(
+                    "#if {zero}\nint x;\n#elif defined(B)\nint a;\n#endif\n#ifdef B\nint b;\n#endif\n"
+                )),
+                Some(0),
+                "{zero}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_no_build_runs_vouches_for_nothing() {
+        let decl = "#ifdef A\nint a;\n#endif\n";
+        let use_u = "#ifdef U\nint b;\n#endif\n";
+        assert!(!taken(&format!("#if 0\n#define U\n#endif\n{decl}{use_u}")));
+        assert!(!taken(&format!(
+            "#if 0\n#ifdef A\n#define U\n#endif\n#endif\n{decl}{use_u}"
+        )));
+        assert!(taken(&format!(
+            "#ifdef A\n#define U\n#endif\n{decl}{use_u}"
+        )));
+    }
+
+    #[test]
+    fn an_arm_is_taken_where_its_test_is_required() {
+        let decl = "#if defined(A) || defined(B)\nint a;\n#endif\n";
+        assert!(taken(&format!("{decl}#ifdef A\nint b;\n#endif\n")));
+        assert!(taken(&format!(
+            "{decl}#if defined(B) && C\nint b;\n#endif\n"
+        )));
+        assert!(!taken(&format!("{decl}#ifdef C\nint b;\n#endif\n")));
+        assert!(!taken(&format!("{decl}int b;\n")));
+        assert!(!taken(&format!("{decl}#if A || C\nint b;\n#endif\n")));
+        // A bare name is tested by its value, not by its being defined.
+        assert!(!taken("#if A\nint a;\n#endif\n#ifdef A\nint b;\n#endif\n"));
+        assert!(taken(
+            "#ifndef A\nint a;\n#endif\n#if !defined(A)\nint b;\n#endif\n"
+        ));
+        assert!(!taken(
+            "#ifdef A\nint x;\n#else\nint a;\n#endif\n#ifdef A\nint b;\n#endif\n"
+        ));
+    }
+
+    #[test]
+    fn a_later_arm_is_taken_only_where_every_earlier_arm_is_false() {
+        let chain = "#if defined(A)\nint x;\n#elif defined(B)\nint a;\n#endif\n";
+        // Under B alone, A may be defined too, and the first arm is taken.
+        assert_eq!(
+            reach(&format!("{chain}#ifdef B\nint b;\n#endif\n")),
+            Some(1)
+        );
+        assert_eq!(
+            reach(&format!(
+                "{chain}#if defined(B) && !defined(A)\nint b;\n#endif\n"
+            )),
+            Some(0)
+        );
+        assert_eq!(
+            reach("#if 0\nint x;\n#elif defined(B)\nint a;\n#endif\n#ifdef B\nint b;\n#endif\n"),
+            Some(0)
+        );
+        // An `#else` is taken where every earlier test is false.
+        assert_eq!(
+            reach("#ifndef A\nint x;\n#else\nint a;\n#endif\n#ifdef A\nint b;\n#endif\n"),
+            Some(0)
+        );
+        assert_eq!(
+            reach("#ifndef A\nint x;\n#else\nint a;\n#endif\n#ifdef B\nint b;\n#endif\n"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn every_arm_around_a_declaration_must_be_taken() {
+        let nested = "#ifndef A\nint x;\n#else\n#ifdef B\nint a;\n#endif\n#endif\n";
+        assert_eq!(
+            reach(&format!("{nested}#ifdef B\nint b;\n#endif\n")),
+            Some(1)
+        );
+        assert_eq!(
+            reach(&format!(
+                "{nested}#if defined(A) && defined(B)\nint b;\n#endif\n"
+            )),
+            Some(0)
+        );
+        assert_eq!(reach(&format!("{nested}#ifdef A\nint b;\n#endif\n")), None);
+    }
+
+    #[test]
+    fn an_arm_is_taken_through_a_macro_defined_only_under_its_test() {
+        let decl = "#if defined(A) || defined(B)\nint a;\n#endif\n";
+        let use_u = "#ifdef U\nint b;\n#endif\n";
+        assert!(taken(&format!(
+            "#ifdef A\n#define U\n#endif\n#if defined(B)\n#define U\n#endif\n{decl}{use_u}"
+        )));
+        assert!(taken(&format!(
+            "#if !defined(Z)\n#define A\n#define U\n#endif\n{decl}{use_u}"
+        )));
+        assert!(taken(&format!(
+            "#if defined(A) || defined(B)\n#define U\n#endif\n{decl}{use_u}"
+        )));
+        assert!(!taken(&format!(
+            "#ifdef A\n#define U\n#endif\n#define U\n{decl}{use_u}"
+        )));
+        assert!(!taken(&format!(
+            "#ifdef A\n#define U\n#endif\n#undef U\n{decl}{use_u}"
+        )));
+        assert!(!taken(&format!(
+            "#ifdef C\n#define U\n#endif\n{decl}{use_u}"
+        )));
+        assert!(!taken(&format!("{decl}{use_u}")));
     }
 
     #[test]

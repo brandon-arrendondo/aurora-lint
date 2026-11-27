@@ -3258,6 +3258,26 @@ fn try_evaluate_range_uncached(
                 .child_by_field_name("operator")
                 .or_else(|| node.child(0))?;
             let op_text = op.utf8_text(source.as_bytes()).ok()?;
+            // `!x` is 1 when `x` is 0 and 0 otherwise (C11 6.5.3.3p5), so it
+            // lies in [0, 1] whatever `x` is; a known range of `x` narrows it.
+            // A float truncates to an integer here, so a name holding `0.5f`
+            // reads as 0 while its `!` is 0: only an operand built from
+            // integer constants alone is known to be 0 when it reads as 0. A range
+            // that excludes 0 does exclude it, whatever the operand's type.
+            if op_text == "!" {
+                let r = try_evaluate_range_inner(&arg, source, macros, var_ranges, fmacros, memo);
+                return Some(match r {
+                    Some(r)
+                        if r.min == 0
+                            && r.max == 0
+                            && is_integer_constant_expression(&arg, source) =>
+                    {
+                        ValueRange::exact(1)
+                    }
+                    Some(r) if r.min > 0 || r.max < 0 => ValueRange::exact(0),
+                    _ => ValueRange::new(0, 1),
+                });
+            }
             let r = try_evaluate_range_inner(&arg, source, macros, var_ranges, fmacros, memo)?;
             match op_text {
                 "-" => Some(ValueRange::new(r.max.checked_neg()?, r.min.checked_neg()?)),
@@ -4928,6 +4948,43 @@ fn parse_char_literal(text: &str) -> Option<u8> {
     }
 }
 
+/// The value of an integer constant written as one token: a `number_literal`
+/// that is an integer (decimal, `0x`, `0b` or octal, any suffix) or a
+/// `char_literal`. A floating literal is `None`.
+pub fn integer_literal_value(node: &Node, source: &str) -> Option<i64> {
+    let text = node.utf8_text(source.as_bytes()).ok()?.trim();
+    match node.kind() {
+        "number_literal" => parse_integer_literal(text),
+        "char_literal" => parse_char_literal(text).map(i64::from),
+        _ => None,
+    }
+}
+
+/// Whether `node` is built from integer literals and character constants
+/// alone, through operators and parentheses: no name, call, member, cast or
+/// floating literal, any of which may hold a value that is not an integer.
+fn is_integer_constant_expression(node: &Node, source: &str) -> bool {
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "number_literal" | "char_literal" => {
+                if integer_literal_value(&n, source).is_none() {
+                    return false;
+                }
+            }
+            "parenthesized_expression"
+            | "unary_expression"
+            | "binary_expression"
+            | "conditional_expression" => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The value of a C integer literal's text: decimal, `0x`, `0b` or octal,
 /// with any `u`/`l` suffix, and an optional leading `-`.
 pub(crate) fn parse_integer_literal(text: &str) -> Option<i64> {
@@ -6098,6 +6155,47 @@ int f(unsigned long s) { return LINEBITS(s); }
                 }
             }
         }
+    }
+
+    /// The range of `!` over the initializer of `int x = <expr>;`, with `f`
+    /// read as `f_range`.
+    fn not_range(expr: &str, f_range: Option<ValueRange>) -> Option<ValueRange> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parser::c_language()).unwrap();
+        let code = format!("int x = {expr};\n");
+        let tree = parser.parse(&code, None).unwrap();
+        let mut var_ranges = VarRangeMap::new();
+        if let Some(r) = f_range {
+            var_ranges.insert("f".to_string(), r);
+        }
+        let decl = tree.root_node().child(0).unwrap();
+        let init = decl
+            .child_nodes()
+            .find(|c| c.kind() == "init_declarator")
+            .unwrap();
+        let value = init.child_by_field_name("value").unwrap();
+        try_evaluate_range(&value, &code, &MacroConstantMap::new(), &var_ranges)
+    }
+
+    #[test]
+    fn logical_not_of_an_integer_zero_is_one() {
+        assert_eq!(not_range("!0", None), Some(ValueRange::exact(1)));
+        assert_eq!(not_range("!(0x0 & 'a')", None), Some(ValueRange::exact(1)));
+        assert_eq!(not_range("!3", None), Some(ValueRange::exact(0)));
+    }
+
+    /// A name may hold a float the range replay truncated to 0, as `0.5f`
+    /// is, so its `!` is not known to be 1.
+    #[test]
+    fn logical_not_of_what_may_be_a_float_is_zero_or_one() {
+        let truncated = Some(ValueRange::exact(0));
+        assert_eq!(not_range("!f", truncated), Some(ValueRange::new(0, 1)));
+        assert_eq!(not_range("!f", None), Some(ValueRange::new(0, 1)));
+        // A range without 0 is nonzero whatever was truncated.
+        assert_eq!(
+            not_range("!f", Some(ValueRange::new(1, 4))),
+            Some(ValueRange::exact(0))
+        );
     }
 
     // --- Tests for expression_fits_in_signed/unsigned ---

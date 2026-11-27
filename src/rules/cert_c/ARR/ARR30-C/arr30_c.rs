@@ -91,6 +91,10 @@ use crate::utility::cert_c::nonzero_facts;
 /// A constant store to an index: its byte span and value.
 type StoreValue = (usize, usize, isize);
 
+/// The declarations of one member array name, as each one's byte range,
+/// static size and line.
+type MemberArmSizes = Vec<(std::ops::Range<usize>, usize, usize)>;
+
 /// A constant store to an index, as [`Arr30C::index_read_across_arms`] reads
 /// it.
 struct ArmStore<'t> {
@@ -424,6 +428,14 @@ pub struct Arr30C {
     /// file-scope buffer map: a size for an access through a member only.
     /// Set per file.
     member_array_entries: RefCell<HashSet<(String, usize)>>,
+    /// Each struct or union member array declared under a name more than
+    /// once with a static size, as the declaration's byte range and its size:
+    /// one per `#if` arm, which an access picks among by its own arm. Set per
+    /// file.
+    member_array_arms: RefCell<HashMap<String, MemberArmSizes>>,
+    /// Where the file defines each macro, read once per file for
+    /// `member_size_in_this_arm`.
+    macro_definitions: RefCell<preproc_arms::MacroDefinitions>,
     /// The file-scope declarations of a name, as byte ranges, read once per
     /// name per file: an access to a guarded global asks at every use.
     file_scope_declarations: RefCell<HashMap<String, Rc<ByteRanges>>>,
@@ -716,6 +728,8 @@ impl Arr30C {
             cached_file_constants: RefCell::new(HashMap::new()),
             preproc_conflicted_arrays: RefCell::new(HashSet::new()),
             member_array_entries: RefCell::new(HashSet::new()),
+            member_array_arms: RefCell::new(HashMap::new()),
+            macro_definitions: RefCell::default(),
             file_scope_declarations: RefCell::new(HashMap::new()),
             file_scope_by_identifier: RefCell::new(None),
             local_declarations: RefCell::new(HashMap::new()),
@@ -828,6 +842,8 @@ impl Arr30C {
         };
 
         let root_node = tree.root_node();
+        *self.macro_definitions.borrow_mut() =
+            preproc_arms::MacroDefinitions::collect(&root_node, source);
 
         let macros = self.collect_constants(&root_node, source);
         let typedefs = self.analyze_typedefs(source);
@@ -873,6 +889,7 @@ impl Arr30C {
         macros: &HashMap<String, i64>,
         buffers: &mut HashMap<String, BufferInfo>,
     ) {
+        let mut sized: HashMap<String, MemberArmSizes> = HashMap::new();
         for field in query::find_descendants_of_kind(*root, "field_declaration") {
             if let Some(mut buffer) =
                 self.extract_buffer_from_declaration_with_typedefs(&field, source, typedefs)
@@ -882,9 +899,60 @@ impl Arr30C {
                         buffer.size = BufferSize::Static(value as usize);
                     }
                 }
+                if let BufferSize::Static(size) = buffer.size {
+                    sized.entry(buffer.name.clone()).or_default().push((
+                        field.byte_range(),
+                        size,
+                        buffer.allocation_line,
+                    ));
+                }
+                // A member is known here by its name alone, and the first
+                // declaration of a name sizes it.
                 buffers.entry(buffer.name.clone()).or_insert(buffer);
             }
         }
+        // Where the same name is declared with several sizes, each in an arm
+        // no build compiles with the others (`keycodes[256]` under one `#if`
+        // arm and `keycodes[512]` under another), each build has only its own
+        // arm's (ADR-0010): an access picks its arm's declaration
+        // (`member_size_in_this_arm`), and one no arm decides is held to the
+        // smallest, which some build has. Members of different structs that
+        // share a name are not alternatives, and keep the first.
+        let field_at = |range: &std::ops::Range<usize>| {
+            let mut node = root.descendant_for_byte_range(range.start, range.end)?;
+            while node.byte_range() != *range || node.kind() != "field_declaration" {
+                node = node.parent()?;
+            }
+            Some(node)
+        };
+        sized.retain(|_, declarations| {
+            if declarations
+                .iter()
+                .all(|(_, size, _)| *size == declarations[0].1)
+            {
+                return false;
+            }
+            let nodes: Vec<Node> = declarations
+                .iter()
+                .filter_map(|(range, _, _)| field_at(range))
+                .collect();
+            nodes.len() == declarations.len()
+                && nodes.iter().enumerate().all(|(i, a)| {
+                    nodes[i + 1..]
+                        .iter()
+                        .all(|b| preproc_arms::never_compile_together(a, b, source))
+                })
+        });
+        for (name, declarations) in &sized {
+            if let (Some(entry), Some(&(_, size, line))) = (
+                buffers.get_mut(name),
+                declarations.iter().min_by_key(|(_, size, _)| *size),
+            ) {
+                entry.size = BufferSize::Static(size);
+                entry.allocation_line = line;
+            }
+        }
+        *self.member_array_arms.borrow_mut() = sized;
     }
 
     /// Extract function-like macros from preprocessor directives
@@ -1516,7 +1584,17 @@ impl Arr30C {
     ) -> Option<BufferInfo> {
         let entry = buffers.get(name);
         if occurrence.kind() != "identifier" {
-            return entry.cloned();
+            return match (
+                entry,
+                self.member_size_in_this_arm(name, occurrence, source),
+            ) {
+                (Some(e), Some((size, line))) if self.is_member_entry(e) => Some(BufferInfo {
+                    size: BufferSize::Static(size),
+                    allocation_line: line,
+                    ..e.clone()
+                }),
+                _ => entry.cloned(),
+            };
         }
         let found = resolve_identifier_declarator(occurrence, name, source);
         // Nothing sized under this name: no declaration to look further for.
@@ -1590,6 +1668,96 @@ impl Arr30C {
         }
         let scope_end = scope.end_position().row + 1;
         (e.allocation_line >= decl_line && e.allocation_line <= scope_end).then(|| e.clone())
+    }
+
+    /// Whether `entry` is the file-scope map's struct or union member array.
+    fn is_member_entry(&self, entry: &BufferInfo) -> bool {
+        self.member_array_entries
+            .borrow()
+            .contains(&(entry.name.clone(), entry.allocation_line))
+    }
+
+    /// The size of the member array `name` that an access at `occurrence`
+    /// reaches, where the member is declared with different sizes in
+    /// mutually exclusive `#if` arms (ADR-0010). A declaration in an arm no
+    /// build compiles with the access is not it, nor one behind an earlier
+    /// arm of its chain whose test holds there. Of the rest, one every build
+    /// compiling the access compiles is (`preproc_arms::arms_reaching`). One
+    /// whose own tests hold there, but behind an earlier arm of its chain not
+    /// shown false, is held to the smallest of it and that earlier arm's
+    /// declarations, since a build may take the earlier arm. Where no arm is
+    /// decided the smallest is, since a build may have only that one.
+    fn member_size_in_this_arm(
+        &self,
+        name: &str,
+        occurrence: &Node,
+        source: &str,
+    ) -> Option<(usize, usize)> {
+        let arms = self.member_array_arms.borrow();
+        let declarations = arms.get(name)?;
+        let mut root = *occurrence;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        let nodes: Vec<(Node, (usize, usize))> = declarations
+            .iter()
+            .filter_map(|(range, size, line)| {
+                let mut node = root.descendant_for_byte_range(range.start, range.end)?;
+                while node.byte_range() != *range || node.kind() != "field_declaration" {
+                    node = node.parent()?;
+                }
+                Some((node, (*size, *line)))
+            })
+            .filter(|(node, _)| !preproc_arms::never_compile_together(node, occurrence, source))
+            .collect();
+        let definitions = self.macro_definitions.borrow();
+        let reaches: Vec<preproc_arms::Reach> = nodes
+            .iter()
+            .map(|(node, _)| preproc_arms::arms_reaching(node, occurrence, source, &definitions))
+            .collect();
+        let nodes: Vec<(Node, (usize, usize))> = nodes
+            .into_iter()
+            .zip(&reaches)
+            .filter(|(_, reach)| !matches!(reach, preproc_arms::Reach::Never))
+            .map(|(node, _)| node)
+            .collect();
+        let reached: Vec<(usize, &[preproc_arms::EnclosingArm])> = reaches
+            .iter()
+            .filter(|reach| !matches!(reach, preproc_arms::Reach::Never))
+            .enumerate()
+            .filter_map(|(i, reach)| match reach {
+                preproc_arms::Reach::Through(open) => Some((i, open.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let proven: Vec<(usize, usize)> = reached
+            .iter()
+            .filter(|(_, open)| open.is_empty())
+            .map(|(i, _)| nodes[*i].1)
+            .collect();
+        if !proven.is_empty() {
+            return proven.into_iter().min();
+        }
+        let in_open_arm = |node: &Node, open: &[preproc_arms::EnclosingArm]| {
+            preproc_arms::enclosing_arms(node).iter().any(|arm| {
+                open.iter()
+                    .any(|o| o.head.id() == arm.head.id() && o.index == arm.index)
+            })
+        };
+        let behind_earlier: Vec<(usize, usize)> = reached
+            .iter()
+            .flat_map(|(i, open)| {
+                nodes
+                    .iter()
+                    .enumerate()
+                    .filter(move |(j, (node, _))| j == i || in_open_arm(node, open))
+                    .map(|(_, (_, sized))| *sized)
+            })
+            .collect();
+        if !behind_earlier.is_empty() {
+            return behind_earlier.into_iter().min();
+        }
+        nodes.iter().map(|(_, sized)| *sized).min()
     }
 
     /// The declaration `name` binds to at `occurrence`, given what the scope
@@ -1797,7 +1965,15 @@ impl Arr30C {
         }
         let index_text = &source[index_node.start_byte()..index_node.end_byte()];
 
-        // Try to parse as simple constant (now supports negative indices)
+        // An integer literal in any base or with a suffix, or a character
+        // constant (`'='`). It is read before the decimal parse below, which
+        // would take an octal `017` for seventeen.
+        if let Some(value) = const_eval::integer_literal_value(&index_node, source)
+            .and_then(|v| isize::try_from(v).ok())
+        {
+            return Some(IndexValue::Constant(value));
+        }
+        // A negative constant (`-1`) is not one token.
         if let Ok(const_val) = index_text.trim().parse::<isize>() {
             return Some(IndexValue::Constant(const_val));
         }
@@ -4198,6 +4374,9 @@ impl Arr30C {
                 return true;
             }
         }
+        if self.bounded_by_enclosing_counter_loop(node, source, buffer_size, macro_constants) {
+            return true;
+        }
 
         // Check conditional bounds checking. A condition that names the
         // index's spelling as another declaration tests that one: an outer
@@ -4211,6 +4390,252 @@ impl Arr30C {
         }
 
         false
+    }
+
+    /// Whether an enclosing `for` whose counter is the subscript's index
+    /// bounds it, when other loops lie between them: in `for (i = 0; i < 3;
+    /// i++) for (k = 0; k < 4; k++) mat[i][k]` the `i < 3` loop bounds `i`.
+    /// The nearest loop that steps the index's spelling is the one that
+    /// counts it, and its body may not write the counter otherwise.
+    fn bounded_by_enclosing_counter_loop(
+        &self,
+        node: &Node,
+        source: &str,
+        buffer_size: usize,
+        macro_constants: &HashMap<String, i64>,
+    ) -> bool {
+        let Some(index) = node
+            .child_by_field_name("index")
+            .map(crate::analyze::name_writes::strip_parens)
+            .filter(|i| i.kind() == "identifier")
+        else {
+            return false;
+        };
+        let var = get_node_text(&index, source);
+        let innermost = find_containing_for_loop(node);
+        let mut current = innermost;
+        while let Some(loop_node) = current {
+            if self
+                .extract_loop_index_variable(&loop_node, source)
+                .as_deref()
+                == Some(var)
+            {
+                let in_body = loop_node.child_by_field_name("body").is_some_and(|b| {
+                    b.start_byte() <= node.start_byte() && node.end_byte() <= b.end_byte()
+                });
+                return innermost.is_some_and(|i| i.id() != loop_node.id())
+                    && in_body
+                    && loop_node
+                        .child_by_field_name("body")
+                        .is_some_and(|b| !subtree_assigns_identifier(b, source, var))
+                    && !Self::counter_may_be_written_elsewhere(&loop_node, &index, var, source)
+                    && self.counter_loop_proves_bound(
+                        &loop_node,
+                        source,
+                        var,
+                        buffer_size,
+                        macro_constants,
+                    );
+            }
+            current = loop_node.parent().and_then(|p| {
+                if p.kind() == "for_statement" {
+                    Some(p)
+                } else {
+                    find_containing_for_loop(&p)
+                }
+            });
+        }
+        false
+    }
+
+    /// Whether the counter `var` of `loop_node` may be written by something
+    /// other than a statement of the loop that names it: the function takes
+    /// its address (`&i`, then `(*p)++` or `setp(&i)`), or the counter is
+    /// not a local and the loop's body makes a call, which may write it.
+    fn counter_may_be_written_elsewhere(
+        loop_node: &Node,
+        index: &Node,
+        var: &str,
+        source: &str,
+    ) -> bool {
+        let scope = find_containing_function(loop_node).unwrap_or_else(|| tree_root(loop_node));
+        let address_taken = query::find_first_descendant(scope, |n| {
+            n.kind() == "pointer_expression"
+                && n.child_by_field_name("operator")
+                    .is_some_and(|o| get_node_text(&o, source) == "&")
+                && n.child_by_field_name("argument")
+                    .map(crate::analyze::name_writes::strip_parens)
+                    .is_some_and(|a| a.kind() == "identifier" && get_node_text(&a, source) == var)
+        })
+        .is_some();
+        if address_taken {
+            return true;
+        }
+        let local = resolve_identifier_declarator(index, var, source)
+            .is_some_and(|(decl, _)| find_containing_function(&decl).is_some());
+        !local
+            && loop_node.child_by_field_name("body").is_some_and(|b| {
+                query::find_first_descendant(b, |n| n.kind() == "call_expression").is_some()
+            })
+    }
+
+    /// Whether the loop `for (i = A; i < B; i++)` keeps its counter `var`
+    /// in `[0, size)` as the tool can prove it: `A` is at least 0, the
+    /// update only steps `var` up, and the condition bounds it by a value
+    /// const_eval or VRA resolves to at most `size` (`<`) or below it (`<=`),
+    /// or by an element-count macro over a declared array (`ARRAY_SIZE(a)`).
+    /// A bound it cannot resolve, such as `i < n` for an unknown `n`, proves
+    /// nothing.
+    fn counter_loop_proves_bound(
+        &self,
+        loop_node: &Node,
+        source: &str,
+        var: &str,
+        size: usize,
+        macro_constants: &HashMap<String, i64>,
+    ) -> bool {
+        let Some(condition) = loop_node.child_by_field_name("condition") else {
+            return false;
+        };
+        let ranges = self
+            .vra_var_ranges_at(&condition, source, macro_constants)
+            .unwrap_or_default();
+        // `ARRAY_SIZE(tbl)` is the count `tbl` declares where every
+        // definition of the macro in force is the element-count idiom.
+        let value_range = |n: &Node| {
+            let bare = crate::analyze::name_writes::strip_parens(*n);
+            (bare.kind() == "call_expression")
+                .then(|| self.element_count_macro_bound(&bare, source, macro_constants))
+                .flatten()
+                .map(const_eval::ValueRange::exact)
+                .or_else(|| const_eval::try_evaluate_range(n, source, macro_constants, &ranges))
+        };
+        let starts_non_negative = Self::counter_initial_value(loop_node, source, var)
+            .and_then(|init| value_range(&init))
+            .is_some_and(|r| r.min >= 0);
+        let steps_up = loop_node
+            .child_by_field_name("update")
+            .is_some_and(|u| Self::update_only_steps_up(&u, source, var, &value_range));
+        starts_non_negative
+            && steps_up
+            && Self::condition_bounds_counter(&condition, source, var, size, &value_range)
+    }
+
+    /// The value the initializer of `loop_node` gives its counter `var`:
+    /// `int i = A` or `i = A`.
+    fn counter_initial_value<'t>(
+        loop_node: &Node<'t>,
+        source: &str,
+        var: &str,
+    ) -> Option<Node<'t>> {
+        let init = loop_node.child_by_field_name("initializer")?;
+        let assignment = match init.kind() {
+            "declaration" => init.named_children(&mut init.walk()).find(|d| {
+                d.kind() == "init_declarator"
+                    && d.child_by_field_name("declarator")
+                        .is_some_and(|n| get_node_text(&n, source) == var)
+            })?,
+            "assignment_expression" => init,
+            _ => return None,
+        };
+        let (name, value) = match assignment.kind() {
+            "init_declarator" => ("declarator", "value"),
+            _ => ("left", "right"),
+        };
+        (get_node_text(&assignment.child_by_field_name(name)?, source) == var
+            && assignment
+                .child_by_field_name("operator")
+                .is_none_or(|o| get_node_text(&o, source) == "="))
+        .then(|| assignment.child_by_field_name(value))
+        .flatten()
+    }
+
+    /// Whether the update `update` of a loop only steps `var` up: `i++`,
+    /// `++i` or `i += K` with `K` at least 1, alone or in a comma list.
+    fn update_only_steps_up(
+        update: &Node,
+        source: &str,
+        var: &str,
+        value_range: &dyn Fn(&Node) -> Option<const_eval::ValueRange>,
+    ) -> bool {
+        let update = crate::analyze::name_writes::strip_parens(*update);
+        match update.kind() {
+            "comma_expression" => {
+                let mut stepped = false;
+                for part in update.named_children(&mut update.walk()) {
+                    let part = crate::analyze::name_writes::strip_parens(part);
+                    if Self::update_only_steps_up(&part, source, var, value_range) {
+                        stepped = true;
+                    } else if subtree_assigns_identifier(part, source, var) {
+                        return false;
+                    }
+                }
+                stepped
+            }
+            "update_expression" => {
+                update
+                    .child_by_field_name("argument")
+                    .is_some_and(|a| get_node_text(&a, source) == var)
+                    && get_node_text(&update, source).contains("++")
+            }
+            "assignment_expression" => {
+                update
+                    .child_by_field_name("left")
+                    .is_some_and(|l| get_node_text(&l, source) == var)
+                    && update
+                        .child_by_field_name("operator")
+                        .is_some_and(|o| get_node_text(&o, source) == "+=")
+                    && update
+                        .child_by_field_name("right")
+                        .and_then(|r| value_range(&r))
+                        .is_some_and(|r| r.min >= 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `condition` keeps `var` below `size` while it holds: a
+    /// comparison `var < B` (or `B > var`) with `B` at most `size`, or
+    /// `var <= B` (or `B >= var`) with `B` below it, alone or as one operand
+    /// of `&&`.
+    fn condition_bounds_counter(
+        condition: &Node,
+        source: &str,
+        var: &str,
+        size: usize,
+        value_range: &dyn Fn(&Node) -> Option<const_eval::ValueRange>,
+    ) -> bool {
+        let condition = crate::analyze::name_writes::strip_parens(*condition);
+        if condition.kind() != "binary_expression" {
+            return false;
+        }
+        let (Some(left), Some(op), Some(right)) = (
+            condition.child_by_field_name("left"),
+            condition.child_by_field_name("operator"),
+            condition.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let op = get_node_text(&op, source);
+        if op == "&&" {
+            return Self::condition_bounds_counter(&left, source, var, size, value_range)
+                || Self::condition_bounds_counter(&right, source, var, size, value_range);
+        }
+        let is_var = |n: &Node| {
+            let n = crate::analyze::name_writes::strip_parens(*n);
+            n.kind() == "identifier" && get_node_text(&n, source) == var
+        };
+        let (bound, strict) = match op {
+            "<" if is_var(&left) => (right, true),
+            "<=" if is_var(&left) => (right, false),
+            ">" if is_var(&right) => (left, true),
+            ">=" if is_var(&right) => (left, false),
+            _ => return false,
+        };
+        let Ok(size) = i64::try_from(size) else {
+            return false;
+        };
+        value_range(&bound).is_some_and(|b| if strict { b.max <= size } else { b.max < size })
     }
 
     /// Whether the condition of `if_node` may be read as testing the index
@@ -6728,6 +7153,18 @@ impl Arr30C {
                     },
                 )
             })
+            .or_else(|| {
+                // An index that is no name is bounded by its own operators
+                // where they fix a range: `!x` is 0 or 1 whatever `x` is.
+                let index = node
+                    .child_by_field_name("index")
+                    .map(crate::analyze::name_writes::strip_parens)
+                    .filter(|i| i.kind() != "identifier")?;
+                let ranges = self
+                    .vra_var_ranges_at(node, source, macro_constants)
+                    .unwrap_or_default();
+                const_eval::try_evaluate_range(&index, source, macro_constants, &ranges)
+            })
             .map(|range| range.min >= 0 && (range.max as usize) < effective_size)
             .unwrap_or(false)
     }
@@ -7650,9 +8087,10 @@ impl Arr30C {
     /// over one parameter `X`: the count of elements the argument passed as
     /// `X` declares. That argument is an array name, or one subscripted
     /// (`tbl[k]` counts `tbl`'s second dimension), resolved by its
-    /// declaration at the call, never by its spelling (ADR-0006); a
-    /// parameter or a pointer is `None`, since `sizeof` then measures a
-    /// pointer and the quotient is no count.
+    /// declaration at the call, never by its spelling (ADR-0006); an array
+    /// of pointers (`T *a[2]`) counts its elements; a parameter or a
+    /// pointer, to an array or not, is `None`, since `sizeof` then measures
+    /// a pointer and the quotient is no count.
     fn element_count_macro_bound(
         &self,
         call: &Node,
@@ -7686,6 +8124,12 @@ impl Arr30C {
             return None;
         }
         if declarator.kind() == "init_declarator" {
+            declarator = declarator.child_by_field_name("declarator")?;
+        }
+        // `T *a[2]` is an array of two pointers, which parses as a pointer
+        // declarator around the array; `T (*a)[2]`, one pointer to an
+        // array, keeps its pointer inside parentheses and is no count.
+        while declarator.kind() == "pointer_declarator" {
             declarator = declarator.child_by_field_name("declarator")?;
         }
         // `T a[5][4]` nests as `(a[5])[4]`: the outermost declarator is the
