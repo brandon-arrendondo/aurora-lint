@@ -71,10 +71,10 @@ pub struct Int31C {
     /// include count against the vendor vocabulary. A name's signedness is
     /// what all of its definitions read agree on.
     file_typedef_arms: RefCell<HashMap<String, Vec<String>>>,
-    /// This file's object-like `#define`s, each name with the replacement
-    /// list of every definition in a live arm, an empty string standing
-    /// for one that does not read as a type (`#define BYTE 8`).
-    file_type_macros: RefCell<HashMap<String, Vec<String>>>,
+    /// This file's `#define`s and `#undef`s of object-like macros, in
+    /// order, which say what a type name spelled on a given line stands for
+    /// ([`Int31C::macro_reading`]).
+    macro_timeline: RefCell<crate::analyze::check_macros::ObjectMacroTimeline>,
     project_typedef_arms: RefCell<Arc<HashMap<String, Vec<String>>>>,
     typedef_arms_by_file: RefCell<Arc<TypedefArmsByFile>>,
     /// Both layers of the include graph (`ProjectContext::include_edges` and
@@ -106,7 +106,7 @@ impl Int31C {
             typedef_types: RefCell::new(Arc::new(HashMap::new())),
             macro_definitions: RefCell::default(),
             file_typedef_arms: RefCell::default(),
-            file_type_macros: RefCell::default(),
+            macro_timeline: RefCell::default(),
             project_typedef_arms: RefCell::default(),
             typedef_arms_by_file: RefCell::default(),
             include_edges: RefCell::default(),
@@ -796,72 +796,30 @@ fn spelled_signedness(type_str: &str) -> Option<bool> {
     None
 }
 
-/// The object-like macros `source` defines in a live arm, each with the
-/// replacement list of every such definition, or an empty string for one
-/// that does not read as a type: a type is spelled by identifiers and
-/// keywords alone, so a body holding a number, an operator or a
-/// parenthesis (`8`, `(1 << 3)`) is not one.
-fn file_type_macros(source: &str) -> HashMap<String, Vec<String>> {
-    let reads_as_type = |body: &str| {
-        !body.trim().is_empty()
-            && body.split_whitespace().all(|w| {
-                w.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-    };
-    crate::analyze::check_macros::collect_macro_definitions(source)
-        .into_iter()
-        .filter_map(|(name, definitions)| {
-            let bodies: Vec<String> = definitions
-                .iter()
-                .filter_map(|d| match d {
-                    MacroDefinition::Object { body } => Some(if reads_as_type(body) {
-                        body.clone()
-                    } else {
-                        String::new()
-                    }),
-                    _ => None,
-                })
-                .collect();
-            (!bodies.is_empty()).then_some((name, bodies))
+/// Whether a macro's replacement list reads as a type: a type is spelled by
+/// identifiers and keywords alone, so a body holding a number, an operator
+/// or a parenthesis (`8`, `(1 << 3)`) is not one.
+fn reads_as_type(body: &str) -> bool {
+    !body.trim().is_empty()
+        && body.split_whitespace().all(|w| {
+            w.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
-        .collect()
 }
 
-/// What `spelling`, written at `at`, names once a typedef declared in a
-/// block and in scope there is read (ADR-0006): `DWORD` under a function's
-/// own `typedef unsigned long DWORD;` is `unsigned long`, whatever the
-/// file-scope `typedef int DWORD;` or the vendor vocabulary says. The walk
-/// continues through block-scope typedefs only; a file-scope one, or a
-/// name nothing here declares, is left to the arms and the vocabulary,
-/// which already read the file's definitions in every live arm. A typedef
-/// declaring the name as anything but the type itself or a pointer to it
-/// leaves the spelling as written.
-fn spelling_in_scope(at: &Node, spelling: &str, source: &str) -> String {
-    let mut spelling = spelling.to_string();
-    let mut at = *at;
-    for _ in 0..8 {
-        let core = type_core(&spelling);
-        if core.is_empty() || core.contains(['*', '[', ' ']) {
-            break;
-        }
-        let Some(definition) = ast_utils::typedef_definition_in_scope(&at, &core, source) else {
-            break;
-        };
-        let in_block = std::iter::successors(definition.parent(), Node::parent)
-            .any(|n| n.kind() == "compound_statement");
-        let Some(underlying) = in_block
-            .then(|| typedef_underlying_spelling(&definition, &core, source))
-            .flatten()
-        else {
-            break;
-        };
-        spelling = underlying;
-        at = definition;
-    }
-    spelling
+/// The spelling a type name is read as where the file's definitions of it
+/// in force disagree on its sign ([`Int31C::macro_reading`]): a name nothing
+/// defines, whose sign and width are unknown.
+const DEFINITIONS_DISAGREE: &str = "__aurora_lint_definitions_disagree";
+
+/// What the file's own `#define`s make a type name on one line.
+enum MacroReading {
+    /// No definition of the file's that reads as a type is in force there.
+    None,
+    /// The name is replaced by this spelling.
+    Replaced(String),
 }
 
 /// The type a `type_definition` gives `name`: the specifier and qualifiers
@@ -1041,7 +999,8 @@ impl CertRule for Int31C {
         let mut file_arms = HashMap::new();
         crate::analyze::prescan::collect_typedef_arms(node, source, &mut file_arms);
         *self.file_typedef_arms.borrow_mut() = file_arms;
-        *self.file_type_macros.borrow_mut() = file_type_macros(source);
+        *self.macro_timeline.borrow_mut() =
+            crate::analyze::check_macros::ObjectMacroTimeline::of(source);
         // The in-reach memo reads the file's arms, so it is reset with them.
         self.vocabulary_typedefs.borrow_mut().clear();
         self.check_function(node, source, &mut violations);
@@ -1050,6 +1009,97 @@ impl CertRule for Int31C {
 }
 
 impl Int31C {
+    /// What `spelling`, written at `at`, names once the file's own
+    /// `#define` of it in force on that line ([`Self::macro_reading`]) and a
+    /// typedef declared in a block and in scope there are read (ADR-0006):
+    /// `DWORD` under a function's own `typedef unsigned long DWORD;` is
+    /// `unsigned long`, whatever the file-scope `typedef int DWORD;` or the
+    /// vendor vocabulary says, and after `#define DWORD int` it is `int`.
+    /// The macro is read first, since the preprocessor replaces the name
+    /// before any typedef applies. The walk continues through the macro's
+    /// body and block-scope typedefs only; a file-scope typedef, or a name
+    /// nothing here declares, is left to the arms and the vocabulary, which
+    /// already read the file's definitions in every live arm. A typedef
+    /// declaring the name as anything but the type itself or a pointer to it
+    /// leaves the spelling as written.
+    fn spelling_in_scope(&self, at: &Node, spelling: &str, source: &str) -> String {
+        let line = at.start_position().row + 1;
+        let mut spelling = spelling.to_string();
+        let mut at = *at;
+        for _ in 0..8 {
+            let core = type_core(&spelling);
+            if core.is_empty() || core.contains(['*', '[', ' ']) {
+                break;
+            }
+            if let MacroReading::Replaced(body) = self.macro_reading(&core, line) {
+                spelling = spelling.replacen(&core, &body, 1);
+                continue;
+            }
+            let Some(definition) = ast_utils::typedef_definition_in_scope(&at, &core, source)
+            else {
+                break;
+            };
+            let in_block = std::iter::successors(definition.parent(), Node::parent)
+                .any(|n| n.kind() == "compound_statement");
+            let Some(underlying) = in_block
+                .then(|| typedef_underlying_spelling(&definition, &core, source))
+                .flatten()
+            else {
+                break;
+            };
+            spelling = underlying;
+            at = definition;
+        }
+        spelling
+    }
+
+    /// What the file's own object-like `#define`s of the type name `name`
+    /// make it on `line` ([`ObjectMacroTimeline::in_force`]): nothing before
+    /// the first definition, after an `#undef`, or where every definition in
+    /// force is something other than a type (`#define BYTE 8`); the body,
+    /// where exactly one definition is in force and no build reaches the
+    /// line without it. Where several are, or a build may reach the line
+    /// with the name as it was before the file defined it (`#ifdef X` /
+    /// `#define DWORD int` / `#endif`), each is one alternative, the name's
+    /// reading without the file's definitions one more, and they have to
+    /// agree on the sign (ADR-0010 D1): the name is read as before where
+    /// they do, and is unknown where they do not.
+    ///
+    /// [`ObjectMacroTimeline::in_force`]: crate::analyze::check_macros::ObjectMacroTimeline::in_force
+    fn macro_reading(&self, name: &str, line: usize) -> MacroReading {
+        if is_reserved_type_name(name) {
+            return MacroReading::None;
+        }
+        let in_force = self.macro_timeline.borrow().in_force(name, line);
+        let bodies: Vec<Option<String>> = in_force
+            .bodies
+            .iter()
+            .map(|b| reads_as_type(b).then(|| b.trim().to_string()))
+            .collect();
+        if bodies.iter().all(Option::is_none) {
+            return MacroReading::None;
+        }
+        if let ([Some(body)], false) = (bodies.as_slice(), in_force.inherits) {
+            return MacroReading::Replaced(body.clone());
+        }
+        let mut signs = bodies
+            .iter()
+            .map(|b| b.as_deref().and_then(|b| self.integer_signedness(b)))
+            .collect::<Vec<_>>();
+        if in_force.inherits {
+            signs.push(self.integer_signedness(name));
+        }
+        match signs.first() {
+            Some(Some(sign)) if signs.iter().all(|s| s == &Some(*sign)) => {
+                match (in_force.inherits, bodies.first()) {
+                    (false, Some(Some(body))) => MacroReading::Replaced(body.clone()),
+                    _ => MacroReading::None,
+                }
+            }
+            _ => MacroReading::Replaced(DEFINITIONS_DISAGREE.to_string()),
+        }
+    }
+
     fn check_function(&self, node: &Node, source: &str, violations: &mut Vec<RuleViolation>) {
         // Check for function definitions and analyze their bodies
         for func_node in query::find_descendants_of_kind(*node, "function_definition") {
@@ -1119,8 +1169,10 @@ impl Int31C {
 
             // Also track from parameter_declarations (function parameters)
             if n.kind() == "parameter_declaration" {
-                // For parameters, extract the full type including modifiers
-                let type_text = self.extract_parameter_type(&n, source);
+                // For parameters, extract the full type including modifiers,
+                // read through the file's `#define` in force on its line.
+                let type_text =
+                    self.spelling_in_scope(&n, &self.extract_parameter_type(&n, source), source);
                 if !type_text.is_empty() {
                     if let Some(declarator) = n.child_by_field_name("declarator") {
                         let var_name = Self::extract_var_name(&declarator, source);
@@ -1159,7 +1211,7 @@ impl Int31C {
             if let Some(child) = node.child(i) {
                 let kind = child.kind();
                 if kind == "type_identifier" {
-                    return Some(spelling_in_scope(
+                    return Some(self.spelling_in_scope(
                         &child,
                         get_node_text(&child, source),
                         source,
@@ -1726,7 +1778,8 @@ impl Int31C {
         for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 if child.kind() == "type_descriptor" {
-                    target_type = spelling_in_scope(&child, get_node_text(&child, source), source);
+                    target_type =
+                        self.spelling_in_scope(&child, get_node_text(&child, source), source);
                     break;
                 }
             }
@@ -2201,7 +2254,7 @@ impl Int31C {
         if let Some(value) = self.constant_value(&operand, source) {
             return value >= 0 && !self.constant_changes_value(value, target);
         }
-        let Some(spelling) = operand_type_spelling(&operand, source) else {
+        let Some(spelling) = self.operand_type_spelling(&operand, source) else {
             return false;
         };
         if !self.is_unsigned_type(&spelling) {
@@ -2236,7 +2289,7 @@ impl Int31C {
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
                         if child.kind() == "type_descriptor" {
-                            let type_text = spelling_in_scope(
+                            let type_text = self.spelling_in_scope(
                                 &child,
                                 get_node_text(&child, source)
                                     .replace("(", "")
@@ -2407,7 +2460,7 @@ impl Int31C {
             for i in 0..check.child_count() {
                 if let Some(child) = check.child(i) {
                     if child.kind() == "type_descriptor" {
-                        let type_text = spelling_in_scope(
+                        let type_text = self.spelling_in_scope(
                             &child,
                             get_node_text(&child, source)
                                 .replace("(", "")
@@ -2522,23 +2575,7 @@ impl Int31C {
         // name (`size_t`, `int32_t`, `__int64`) keeps the sign the standard
         // gives it, which a library header usually spells through builtins
         // no scan reads (`typedef __SIZE_TYPE__ size_t;`).
-        // The file's own object-like `#define` of the name replaces it
-        // before any typedef or vocabulary reading applies: after `#define
-        // DWORD int`, `DWORD` is `int`. A name every definition of which is
-        // something other than a type (`#define BYTE 8`) defines no type,
-        // and the readings below answer.
-        let own_macro = if single_name && !is_reserved_type_name(&core) {
-            self.file_type_macros
-                .borrow()
-                .get(&core)
-                .filter(|bodies| bodies.iter().any(|b| !b.is_empty()))
-                .cloned()
-        } else {
-            None
-        };
-        let project_arms = if own_macro.is_some() {
-            own_macro
-        } else if single_name && is_vendor_vocabulary_name(&core) {
+        let project_arms = if single_name && is_vendor_vocabulary_name(&core) {
             self.project_typedefs_in_reach(&core)
         } else {
             None
@@ -2951,7 +2988,7 @@ impl Int31C {
     /// (an unsigned variable, a bound not known to be unsigned, or one that
     /// promotes to `int`), and `None` when the data model leaves it open.
     fn compared_as_unsigned(&self, occurrence: &Node, bound: &Node, source: &str) -> Option<bool> {
-        let Some(var_type) = operand_type_spelling(occurrence, source) else {
+        let Some(var_type) = self.operand_type_spelling(occurrence, source) else {
             return Some(false);
         };
         if !self.is_signed_type(&var_type) {
@@ -2962,7 +2999,7 @@ impl Int31C {
             // unsigned constant (`#define ZERO 0u`).
             let named = unwrap_parenthesized(*bound);
             let macro_bound = named.kind() == "identifier"
-                && operand_type_spelling(&named, source).is_none()
+                && self.operand_type_spelling(&named, source).is_none()
                 && self
                     .macro_definitions
                     .borrow()
@@ -2990,7 +3027,7 @@ impl Int31C {
 
     /// The type of a comparison's bound, as spelled: a limit macro's type,
     /// an integer constant's type (an unsigned suffix, or a hexadecimal
-    /// value past `int`), or what [`operand_type_spelling`] reads.
+    /// value past `int`), or what [`Self::operand_type_spelling`] reads.
     fn bound_type_spelling(&self, bound: &Node, source: &str) -> Option<String> {
         let bound = unwrap_parenthesized(*bound);
         let text = get_node_text(&bound, source).trim();
@@ -3000,7 +3037,7 @@ impl Int31C {
         // A name declared where it is used is that object, whatever a macro
         // elsewhere in the project spells the same (ADR-0006).
         if bound.kind() == "identifier" {
-            if let Some(ty) = operand_type_spelling(&bound, source) {
+            if let Some(ty) = self.operand_type_spelling(&bound, source) {
                 return Some(ty);
             }
             if let Some(ty) = self.macro_constant_type(text, 0) {
@@ -3010,7 +3047,7 @@ impl Int31C {
         if bound.kind() == "number_literal" {
             return self.literal_type_spelling(text);
         }
-        operand_type_spelling(&bound, source)
+        self.operand_type_spelling(&bound, source)
     }
 
     /// The type of an integer constant's spelling (`0u` is `unsigned int`).
@@ -3182,32 +3219,34 @@ fn unwrap_parenthesized(mut node: Node) -> Node {
     node
 }
 
-/// The type `operand` has before any promotion, as spelled: the type the
-/// declaration an identifier resolves to gives it there (ADR-0006), a cast's
-/// type, or the type POSIX fixes for a byte-order call's result.
-fn operand_type_spelling(operand: &Node, source: &str) -> Option<String> {
-    let operand = unwrap_parenthesized(*operand);
-    match operand.kind() {
-        "identifier" => {
-            let name = get_node_text(&operand, source).trim();
-            let spelled = ast_utils::resolve_identifier_declared_type(&operand, name, source)?;
-            let at = ast_utils::resolve_identifier_declarator(&operand, name, source)
-                .map_or(operand, |(declaration, _)| declaration);
-            Some(spelling_in_scope(&at, &spelled, source))
+impl Int31C {
+    /// The type `operand` has before any promotion, as spelled: the type the
+    /// declaration an identifier resolves to gives it there (ADR-0006), a cast's
+    /// type, or the type POSIX fixes for a byte-order call's result.
+    fn operand_type_spelling(&self, operand: &Node, source: &str) -> Option<String> {
+        let operand = unwrap_parenthesized(*operand);
+        match operand.kind() {
+            "identifier" => {
+                let name = get_node_text(&operand, source).trim();
+                let spelled = ast_utils::resolve_identifier_declared_type(&operand, name, source)?;
+                let at = ast_utils::resolve_identifier_declarator(&operand, name, source)
+                    .map_or(operand, |(declaration, _)| declaration);
+                Some(self.spelling_in_scope(&at, &spelled, source))
+            }
+            "cast_expression" => operand
+                .child_by_field_name("type")
+                .map(|t| self.spelling_in_scope(&t, get_node_text(&t, source), source)),
+            "call_expression" => {
+                let callee = operand.child_by_field_name("function")?;
+                (callee.kind() == "identifier")
+                    .then(|| {
+                        std_functions::byte_order_return_type(get_node_text(&callee, source).trim())
+                    })
+                    .flatten()
+                    .map(str::to_string)
+            }
+            _ => None,
         }
-        "cast_expression" => operand
-            .child_by_field_name("type")
-            .map(|t| spelling_in_scope(&t, get_node_text(&t, source), source)),
-        "call_expression" => {
-            let callee = operand.child_by_field_name("function")?;
-            (callee.kind() == "identifier")
-                .then(|| {
-                    std_functions::byte_order_return_type(get_node_text(&callee, source).trim())
-                })
-                .flatten()
-                .map(str::to_string)
-        }
-        _ => None,
     }
 }
 

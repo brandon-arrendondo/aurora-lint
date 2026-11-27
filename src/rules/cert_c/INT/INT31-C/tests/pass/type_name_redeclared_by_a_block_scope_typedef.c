@@ -9,13 +9,15 @@
  * `typedef int DWORD;` reported it as a narrowing to `DWORD`. The same
  * holds the other way round in `widen`. Outside the blocks the file-scope
  * typedefs answer, and `same` stores an int into an int. A block's
- * pointer typedef names a pointer: `p += n` advances it.
+ * pointer typedef names a pointer: `p += n` advances it, where the
+ * file-scope `typedef unsigned char PB;` read it as a narrowing of `n`.
  */
 
 #include <sys/types.h>
 
 typedef int DWORD;
 typedef unsigned char BYTE2;
+typedef unsigned char PB;
 
 unsigned long keep(unsigned long x)
 {
