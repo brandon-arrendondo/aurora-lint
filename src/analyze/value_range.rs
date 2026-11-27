@@ -74,6 +74,10 @@ pub type RangeMap = HashMap<String, TypedRange>;
 /// Result of value-range analysis for one function.
 #[derive(Clone)]
 pub struct RangeAnalysisResult {
+    /// The type of each constant name the analysis read as an operand
+    /// ([`ConstantTypes`]), for the intra-block replays, which have no
+    /// [`LibraryCalls`], to read it the same way.
+    constant_types: Arc<HashMap<String, Option<VarType>>>,
     /// Entry ranges for each block (after joining predecessors + edge refinement).
     pub block_entry_ranges: HashMap<BlockId, RangeMap>,
     /// Exit ranges for each block (after transfer function).
@@ -395,6 +399,7 @@ fn apply_range_transfer(
     macros: &MacroConstantMap,
     summaries: &(impl SummaryLookup + ?Sized),
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     aliases: &AddressTakenLocals,
     file_scope: &FileScopeWrites,
     names: &ShadowedNames,
@@ -415,6 +420,7 @@ fn apply_range_transfer(
             summaries,
             &mut state,
             local_types,
+            constants,
             aliases,
             file_scope,
             names,
@@ -431,6 +437,7 @@ fn process_statement_for_ranges(
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     aliases: &AddressTakenLocals,
     file_scope: &FileScopeWrites,
     names: &ShadowedNames,
@@ -449,7 +456,16 @@ fn process_statement_for_ranges(
     }
     match node.kind() {
         "declaration" => {
-            process_declaration_range(node, source, macros, summaries, state, names);
+            process_declaration_range(
+                node,
+                source,
+                macros,
+                summaries,
+                state,
+                local_types,
+                constants,
+                names,
+            );
         }
         "expression_statement" => {
             if let Some(expr) = node.child(0) {
@@ -460,6 +476,7 @@ fn process_statement_for_ranges(
                     summaries,
                     state,
                     local_types,
+                    constants,
                     names,
                 );
             }
@@ -468,7 +485,16 @@ fn process_statement_for_ranges(
             // The CFG lowers a switch to a single opaque statement, so its
             // internal control flow is unmodeled: any contained modification
             // may or may not execute on a given path.
-            process_opaque_region(node, source, macros, summaries, state, local_types, names);
+            process_opaque_region(
+                node,
+                source,
+                macros,
+                summaries,
+                state,
+                local_types,
+                constants,
+                names,
+            );
         }
         // A `for` clause is stored in the CFG as a bare expression node, not
         // wrapped in an `expression_statement`: `process_for` records the
@@ -482,7 +508,16 @@ fn process_statement_for_ranges(
         // `for (int i = 0; i <= 5; i++)` reported `i == [0, 0]` at the
         // subscript instead of `[0, 5]`.
         "assignment_expression" | "update_expression" => {
-            process_expression_range(node, source, macros, summaries, state, local_types, names);
+            process_expression_range(
+                node,
+                source,
+                macros,
+                summaries,
+                state,
+                local_types,
+                constants,
+                names,
+            );
         }
         _ => {
             // Recurse for nested assignments
@@ -498,6 +533,7 @@ fn process_statement_for_ranges(
                             summaries,
                             state,
                             local_types,
+                            constants,
                             names,
                         );
                     }
@@ -519,6 +555,7 @@ fn process_opaque_region(
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     names: &ShadowedNames,
 ) {
     let widen = |state: &mut RangeMap, var_name: String| {
@@ -581,13 +618,31 @@ fn process_opaque_region(
         }
         "call_expression" => {
             // Reuse the `&var` argument widening from the exact transfer.
-            process_expression_range(node, source, macros, summaries, state, local_types, names);
+            process_expression_range(
+                node,
+                source,
+                macros,
+                summaries,
+                state,
+                local_types,
+                constants,
+                names,
+            );
         }
         _ => {}
     }
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            process_opaque_region(&child, source, macros, summaries, state, local_types, names);
+            process_opaque_region(
+                &child,
+                source,
+                macros,
+                summaries,
+                state,
+                local_types,
+                constants,
+                names,
+            );
         }
     }
 }
@@ -674,11 +729,14 @@ fn convert_to_type_range(range: ValueRange, vt: &VarType) -> ValueRange {
 
 /// The type in which `expr`'s arithmetic is performed (C11 6.3.1.1p2,
 /// 6.3.1.8), as far as the scan knows its operands' types: a local's or a
-/// parameter's declared type, the target of a cast that keeps every value of
-/// its operand's type, an unsuffixed constant `int`
-/// holds, each promoted, and each binary `+ - * / %` brought to the common
-/// type of its sides. `None` where an operand's type is unknown, a constant
-/// carries a suffix, or a width is left open.
+/// parameter's declared type, an enumerator's or a constant macro's type
+/// (`type_of`, [`typed_operand`]), the target of a cast that keeps every
+/// value of its operand's type, an unsuffixed constant `int` holds, each
+/// promoted, and each binary `+ - * / %` brought to the common type of its
+/// sides. `None` where a width is left open, or an operand's type is not
+/// one of those: a suffixed literal, a file-scope object, a call, a member
+/// or element access, and the operands of `<<`, `>>`, the bitwise
+/// operators and `?:`, which are not typed here.
 ///
 /// A signed target whose right-hand side is computed in that same type leaves
 /// the type's range only by overflowing (undefined, C11 6.5p5, and reported as
@@ -697,16 +755,7 @@ fn arithmetic_type(
     if int_bits == 0 {
         return None;
     }
-    let promote = |t: VarType| -> Option<VarType> {
-        match t.bit_width {
-            0 => None,
-            w if w < int_bits => Some(VarType {
-                is_signed: true,
-                bit_width: int_bits,
-            }),
-            _ => Some(t),
-        }
-    };
+    let promote = |t: VarType| promoted(t, int_bits);
     let recurse = |n: &Node| arithmetic_type(n, source, macros, type_of);
     match expr.kind() {
         "parenthesized_expression" => recurse(&expr.named_child(0)?),
@@ -780,6 +829,90 @@ fn arithmetic_type(
     }
 }
 
+/// `t` after the integer promotions (C11 6.3.1.1p2), for an `int` of
+/// `int_bits`: a narrower type becomes `int`. `None` for an open width.
+fn promoted(t: VarType, int_bits: u32) -> Option<VarType> {
+    match t.bit_width {
+        0 => None,
+        w if w < int_bits => Some(VarType {
+            is_signed: true,
+            bit_width: int_bits,
+        }),
+        _ => Some(t),
+    }
+}
+
+/// The type of the constant the identifier `ident` names, as an operand
+/// ([`LibraryCalls::constant_var_type`]).
+trait ConstantTypes {
+    fn constant_type_of(
+        &self,
+        ident: &Node,
+        source: &str,
+        macros: &MacroConstantMap,
+    ) -> Option<VarType>;
+}
+
+/// The file's constant reader, recording each name's answer for the
+/// replays ([`RangeAnalysisResult::constant_types`]).
+struct RecordingConstants<'l, 'a> {
+    library: &'l LibraryCalls<'a>,
+    seen: std::cell::RefCell<HashMap<String, Option<VarType>>>,
+}
+
+impl ConstantTypes for RecordingConstants<'_, '_> {
+    fn constant_type_of(
+        &self,
+        ident: &Node,
+        source: &str,
+        macros: &MacroConstantMap,
+    ) -> Option<VarType> {
+        let name = get_text(ident, source);
+        if let Some(known) = self.seen.borrow().get(name.as_str()) {
+            return known.clone();
+        }
+        let ty = self.library.constant_var_type(ident, macros);
+        self.seen.borrow_mut().insert(name.to_string(), ty.clone());
+        ty
+    }
+}
+
+/// The answers the analysis recorded, by name: what a replay reads.
+impl ConstantTypes for HashMap<String, Option<VarType>> {
+    fn constant_type_of(
+        &self,
+        ident: &Node,
+        source: &str,
+        _macros: &MacroConstantMap,
+    ) -> Option<VarType> {
+        self.get(get_text(ident, source).as_str())
+            .cloned()
+            .flatten()
+    }
+}
+
+/// The type of the identifier `ident` as an operand: a local's or a
+/// parameter's declared type, or, for an enumerator or an object-like macro
+/// that names a constant, the constant's type
+/// ([`LibraryCalls::constant_var_type`]). `None` for anything else, such as
+/// a file-scope object, whose type VRA does not record.
+fn typed_operand(
+    ident: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    state: &RangeMap,
+    local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
+    names: &ShadowedNames,
+) -> Option<VarType> {
+    let key = names.key(ident, &get_text(ident, source)).into_owned();
+    state
+        .get(&key)
+        .and_then(|t| t.var_type.clone())
+        .or_else(|| local_types.get(&key).cloned())
+        .or_else(|| constants.constant_type_of(ident, source, macros))
+}
+
 /// The common type of two promoted integer operands (C11 6.3.1.8p1), for
 /// types known by signedness and width alone.
 fn common_type(a: VarType, b: VarType) -> VarType {
@@ -807,18 +940,13 @@ fn stored_range(
     macros: &MacroConstantMap,
     state: &RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     names: &ShadowedNames,
 ) -> ValueRange {
     let Some(vt) = var_type else {
         return raw;
     };
-    let type_of = |ident: &Node| {
-        let key = names.key(ident, &get_text(ident, source)).into_owned();
-        state
-            .get(&key)
-            .and_then(|t| t.var_type.clone())
-            .or_else(|| local_types.get(&key).cloned())
-    };
+    let type_of = |n: &Node| typed_operand(n, source, macros, state, local_types, constants, names);
     if vt.is_signed
         && vt.bit_width != 0
         && arithmetic_type(value, source, macros, &type_of)
@@ -837,6 +965,8 @@ fn process_declaration_range(
     macros: &MacroConstantMap,
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
+    local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     names: &ShadowedNames,
 ) {
     let var_type = extract_var_type_from_declaration(node, source, macros);
@@ -869,7 +999,8 @@ fn process_declaration_range(
                                 source,
                                 macros,
                                 state,
-                                &HashMap::new(),
+                                local_types,
+                                constants,
                                 names,
                             );
                             state.insert(
@@ -960,12 +1091,20 @@ fn process_expression_range(
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     names: &ShadowedNames,
 ) {
     match node.kind() {
-        "assignment_expression" => {
-            process_assignment_range(node, source, macros, summaries, state, local_types, names)
-        }
+        "assignment_expression" => process_assignment_range(
+            node,
+            source,
+            macros,
+            summaries,
+            state,
+            local_types,
+            constants,
+            names,
+        ),
         "update_expression" => process_update_range(node, source, state, names),
         "call_expression" => process_call_arg_widening_range(node, source, state, names),
         _ => {}
@@ -982,6 +1121,7 @@ fn process_assignment_range(
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     names: &ShadowedNames,
 ) {
     let (Some(left), Some(right)) = (
@@ -1006,6 +1146,7 @@ fn process_assignment_range(
             summaries,
             state,
             local_types,
+            constants,
             &var_ranges,
             names,
         ),
@@ -1016,7 +1157,10 @@ fn process_assignment_range(
             source,
             macros,
             state,
+            local_types,
+            constants,
             &var_ranges,
+            names,
         ),
         _ => {}
     }
@@ -1033,6 +1177,7 @@ fn process_simple_assignment_range(
     summaries: &(impl SummaryLookup + ?Sized),
     state: &mut RangeMap,
     local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     var_ranges: &VarRangeMap,
     names: &ShadowedNames,
 ) {
@@ -1046,6 +1191,7 @@ fn process_simple_assignment_range(
             macros,
             state,
             local_types,
+            constants,
             names,
         );
         state.insert(var_name.to_string(), TypedRange { range, var_type });
@@ -1080,6 +1226,7 @@ fn process_simple_assignment_range(
 /// has a range and the RHS evaluates; an RHS that does not, any other
 /// operator, or a result past what i64 holds widens the variable to its
 /// type.
+#[allow(clippy::too_many_arguments)]
 fn process_compound_assignment_range(
     var_name: &str,
     op: &str,
@@ -1087,7 +1234,10 @@ fn process_compound_assignment_range(
     source: &str,
     macros: &MacroConstantMap,
     state: &mut RangeMap,
+    local_types: &HashMap<String, VarType>,
+    constants: &dyn ConstantTypes,
     var_ranges: &VarRangeMap,
+    names: &ShadowedNames,
 ) {
     let Some(cur) = state.get(var_name) else {
         return;
@@ -1107,7 +1257,33 @@ fn process_compound_assignment_range(
     let var_type = cur.var_type.clone();
     match new_range {
         Some(range) => {
-            let range = clamp_to_type_range(range, &var_type);
+            // `x OP= e` is `x = x OP e` with `x` evaluated once (C11
+            // 6.5.16.2p3): computed in the common type of `x` and `e`, and
+            // stored back into `x`'s type, so it saturates only where that
+            // type is `x`'s own ([`stored_range`]).
+            let computed_in = var_type.clone().and_then(|vt| {
+                let int_bits = declared_width("int", macros);
+                let x = promoted(vt, int_bits)?;
+                if op == "<<=" {
+                    return Some(x);
+                }
+                let e = arithmetic_type(right, source, macros, &|n| {
+                    typed_operand(n, source, macros, state, local_types, constants, names)
+                })?;
+                Some(common_type(x, e))
+            });
+            let range = match &var_type {
+                Some(vt)
+                    if vt.is_signed
+                        && vt.bit_width != 0
+                        && computed_in
+                            .is_some_and(|t| t.is_signed && t.bit_width == vt.bit_width) =>
+                {
+                    clamp_to_type_range(range, &var_type)
+                }
+                Some(vt) => convert_to_type_range(apply_unsigned_wrapping(range, vt), vt),
+                None => range,
+            };
             state.insert(var_name.to_string(), TypedRange { range, var_type });
         }
         // Past what i64 holds, or an operator not modelled (`/=`, `&=`,
@@ -1926,6 +2102,38 @@ impl<'a> ConstantReader<'a> {
 }
 
 impl<'a> LibraryCalls<'a> {
+    /// The type of the integer constant `node` names, an enumerator or an
+    /// object-like macro ([`ConstantReader::constant_type`]), as signedness
+    /// and width: an enumerator is an `int` (C11 6.7.2.2p3), and a macro has
+    /// its replacement's type, `10u` unsigned. `None` where no constant
+    /// reader was built or the width is open.
+    fn constant_var_type(&self, node: &Node, macros: &MacroConstantMap) -> Option<VarType> {
+        use crate::utility::cert_c::data_model::Rank;
+        use crate::utility::cert_c::expr_type::{CType, Sign};
+        let ty = self.constants.as_ref()?.constant_type(node, self.facts)?;
+        let (is_signed, bit_width) = match ty {
+            CType::Enum => (true, declared_width("int", macros)),
+            CType::Int { sign, rank } => {
+                let spelling = match rank {
+                    Rank::Long => "long",
+                    Rank::LongLong => "long long",
+                    _ => "int",
+                };
+                (sign == Sign::Signed, declared_width(spelling, macros))
+            }
+            CType::IntOfWidth {
+                sign,
+                max_bits: Some(bits),
+                ..
+            } => (sign == Sign::Signed, bits),
+            _ => return None,
+        };
+        (bit_width != 0).then_some(VarType {
+            is_signed,
+            bit_width,
+        })
+    }
+
     /// Whether the comparison `comparison` converts the signed variable
     /// `var` to an unsigned type before comparing it
     /// ([`absolute_value::compares_in_signed_type`]): `x >= 0u` holds for
@@ -2652,6 +2860,12 @@ fn analyze_value_ranges_capped(
     max_iterations: usize,
     library: &LibraryCalls<'_>,
 ) -> RangeAnalysisResult {
+    // The types of the constants the transfer reads, recorded for the
+    // replays to read the same way.
+    let recording = RecordingConstants {
+        library,
+        seen: std::cell::RefCell::default(),
+    };
     // Skip VRA for very large functions to bound worst-case runtime.
     if cfg.blocks.len() > VRA_BLOCK_LIMIT {
         return empty_range_result();
@@ -2693,6 +2907,7 @@ fn analyze_value_ranges_capped(
         macros,
         summaries,
         &local_types,
+        &recording,
         &aliases,
         &file_scope,
         &names,
@@ -2807,6 +3022,7 @@ fn analyze_value_ranges_capped(
             macros,
             summaries,
             &local_types,
+            &recording,
             &aliases,
             &file_scope,
             &names,
@@ -2843,6 +3059,7 @@ fn analyze_value_ranges_capped(
             source,
             macros,
             replay,
+            &recording,
             &aliases,
             &file_scope,
             &names,
@@ -2855,6 +3072,7 @@ fn analyze_value_ranges_capped(
     statement_index.sort_by_key(|&(start, _, _)| start);
 
     RangeAnalysisResult {
+        constant_types: Arc::new(recording.seen.into_inner()),
         block_entry_ranges: entry_ranges,
         block_exit_ranges: exit_ranges,
         replay_summaries: Arc::clone(replay),
@@ -2869,6 +3087,7 @@ fn analyze_value_ranges_capped(
 /// An empty range-analysis result (used for skipped/bodyless functions).
 fn empty_range_result() -> RangeAnalysisResult {
     RangeAnalysisResult {
+        constant_types: Arc::default(),
         block_entry_ranges: HashMap::new(),
         block_exit_ranges: HashMap::new(),
         replay_summaries: Arc::default(),
@@ -3057,6 +3276,7 @@ pub fn get_var_range_at(
                 replay_summaries,
                 &mut state,
                 &empty_types,
+                &*result.constant_types,
                 &result.aliases,
                 &result.file_scope,
                 &result.names,
@@ -3099,6 +3319,7 @@ pub fn eval_expr_range_at(
                 replay_summaries,
                 &mut state,
                 &empty_types,
+                &*result.constant_types,
                 &result.aliases,
                 &result.file_scope,
                 &result.names,
@@ -3246,6 +3467,7 @@ fn build_block_checkpoints(
     source: &str,
     macros: &MacroConstantMap,
     replay_summaries: &HashMap<String, FunctionSummary>,
+    constants: &dyn ConstantTypes,
     aliases: &AddressTakenLocals,
     file_scope: &FileScopeWrites,
     names: &ShadowedNames,
@@ -3269,6 +3491,7 @@ fn build_block_checkpoints(
                 replay_summaries,
                 &mut state,
                 &empty_types,
+                constants,
                 aliases,
                 file_scope,
                 names,
@@ -4667,6 +4890,7 @@ void f(int x) {
                     &*result.replay_summaries,
                     &mut state,
                     &empty_types,
+                    &*result.constant_types,
                     &result.aliases,
                     &result.file_scope,
                     &result.names,
