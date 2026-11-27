@@ -71,6 +71,10 @@ pub struct Int31C {
     /// include count against the vendor vocabulary. A name's signedness is
     /// what all of its definitions read agree on.
     file_typedef_arms: RefCell<HashMap<String, Vec<String>>>,
+    /// This file's object-like `#define`s, each name with the replacement
+    /// list of every definition in a live arm, an empty string standing
+    /// for one that does not read as a type (`#define BYTE 8`).
+    file_type_macros: RefCell<HashMap<String, Vec<String>>>,
     project_typedef_arms: RefCell<Arc<HashMap<String, Vec<String>>>>,
     typedef_arms_by_file: RefCell<Arc<TypedefArmsByFile>>,
     /// Both layers of the include graph (`ProjectContext::include_edges` and
@@ -102,6 +106,7 @@ impl Int31C {
             typedef_types: RefCell::new(Arc::new(HashMap::new())),
             macro_definitions: RefCell::default(),
             file_typedef_arms: RefCell::default(),
+            file_type_macros: RefCell::default(),
             project_typedef_arms: RefCell::default(),
             typedef_arms_by_file: RefCell::default(),
             include_edges: RefCell::default(),
@@ -791,6 +796,106 @@ fn spelled_signedness(type_str: &str) -> Option<bool> {
     None
 }
 
+/// The object-like macros `source` defines in a live arm, each with the
+/// replacement list of every such definition, or an empty string for one
+/// that does not read as a type: a type is spelled by identifiers and
+/// keywords alone, so a body holding a number, an operator or a
+/// parenthesis (`8`, `(1 << 3)`) is not one.
+fn file_type_macros(source: &str) -> HashMap<String, Vec<String>> {
+    let reads_as_type = |body: &str| {
+        !body.trim().is_empty()
+            && body.split_whitespace().all(|w| {
+                w.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    crate::analyze::check_macros::collect_macro_definitions(source)
+        .into_iter()
+        .filter_map(|(name, definitions)| {
+            let bodies: Vec<String> = definitions
+                .iter()
+                .filter_map(|d| match d {
+                    MacroDefinition::Object { body } => Some(if reads_as_type(body) {
+                        body.clone()
+                    } else {
+                        String::new()
+                    }),
+                    _ => None,
+                })
+                .collect();
+            (!bodies.is_empty()).then_some((name, bodies))
+        })
+        .collect()
+}
+
+/// What `spelling`, written at `at`, names once a typedef declared in a
+/// block and in scope there is read (ADR-0006): `DWORD` under a function's
+/// own `typedef unsigned long DWORD;` is `unsigned long`, whatever the
+/// file-scope `typedef int DWORD;` or the vendor vocabulary says. The walk
+/// continues through block-scope typedefs only; a file-scope one, or a
+/// name nothing here declares, is left to the arms and the vocabulary,
+/// which already read the file's definitions in every live arm. A typedef
+/// declaring the name as anything but the type itself or a pointer to it
+/// leaves the spelling as written.
+fn spelling_in_scope(at: &Node, spelling: &str, source: &str) -> String {
+    let mut spelling = spelling.to_string();
+    let mut at = *at;
+    for _ in 0..8 {
+        let core = type_core(&spelling);
+        if core.is_empty() || core.contains(['*', '[', ' ']) {
+            break;
+        }
+        let Some(definition) = ast_utils::typedef_definition_in_scope(&at, &core, source) else {
+            break;
+        };
+        let in_block = std::iter::successors(definition.parent(), Node::parent)
+            .any(|n| n.kind() == "compound_statement");
+        let Some(underlying) = in_block
+            .then(|| typedef_underlying_spelling(&definition, &core, source))
+            .flatten()
+        else {
+            break;
+        };
+        spelling = underlying;
+        at = definition;
+    }
+    spelling
+}
+
+/// The type a `type_definition` gives `name`: the specifier and qualifiers
+/// it is declared with, and a trailing `*` when `name` is declared a
+/// pointer. `None` when `name` is declared some other way (an array or a
+/// function type) or not at all.
+fn typedef_underlying_spelling(definition: &Node, name: &str, source: &str) -> Option<String> {
+    let mut cursor = definition.walk();
+    let declarators: Vec<Node> = definition
+        .children_by_field_name("declarator", &mut cursor)
+        .collect();
+    let first = declarators.first()?;
+    let declarator = declarators.iter().find(|d| {
+        let leaf = std::iter::successors(Some(**d), |n| n.child_by_field_name("declarator"))
+            .last()
+            .unwrap_or(**d);
+        get_node_text(&leaf, source) == name
+    })?;
+    let start = (0..definition.child_count())
+        .filter_map(|i| definition.child(i))
+        .find(|c| c.kind() == "typedef")
+        .map_or(definition.start_byte(), |k| k.end_byte());
+    let base = source
+        .get(start..first.start_byte())?
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+    match declarator.kind() {
+        "type_identifier" | "identifier" => Some(base.to_string()),
+        "pointer_declarator" => Some(format!("{base} *")),
+        _ => None,
+    }
+}
+
 /// Whether a type name is one the alias vocabulary knows (a Win32 SDK or
 /// POSIX typedef name such as `DWORD`, `LONG` or `off_t`) and a project may
 /// define otherwise: not a reserved one, which keeps its standard sign.
@@ -936,6 +1041,7 @@ impl CertRule for Int31C {
         let mut file_arms = HashMap::new();
         crate::analyze::prescan::collect_typedef_arms(node, source, &mut file_arms);
         *self.file_typedef_arms.borrow_mut() = file_arms;
+        *self.file_type_macros.borrow_mut() = file_type_macros(source);
         // The in-reach memo reads the file's arms, so it is reset with them.
         self.vocabulary_typedefs.borrow_mut().clear();
         self.check_function(node, source, &mut violations);
@@ -1052,10 +1158,14 @@ impl Int31C {
         for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 let kind = child.kind();
-                if kind == "primitive_type"
-                    || kind == "type_identifier"
-                    || kind == "sized_type_specifier"
-                {
+                if kind == "type_identifier" {
+                    return Some(spelling_in_scope(
+                        &child,
+                        get_node_text(&child, source),
+                        source,
+                    ));
+                }
+                if kind == "primitive_type" || kind == "sized_type_specifier" {
                     return Some(get_node_text(&child, source).to_string());
                 }
                 // Also collect type qualifiers and specifiers
@@ -1616,7 +1726,7 @@ impl Int31C {
         for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 if child.kind() == "type_descriptor" {
-                    target_type = get_node_text(&child, source).to_string();
+                    target_type = spelling_in_scope(&child, get_node_text(&child, source), source);
                     break;
                 }
             }
@@ -2126,11 +2236,14 @@ impl Int31C {
                 for i in 0..node.child_count() {
                     if let Some(child) = node.child(i) {
                         if child.kind() == "type_descriptor" {
-                            let type_text = get_node_text(&child, source)
-                                .replace("(", "")
-                                .replace(")", "")
-                                .trim()
-                                .to_string();
+                            let type_text = spelling_in_scope(
+                                &child,
+                                get_node_text(&child, source)
+                                    .replace("(", "")
+                                    .replace(")", "")
+                                    .trim(),
+                                source,
+                            );
                             return self.get_type_width_resolved(&type_text);
                         }
                     }
@@ -2294,11 +2407,14 @@ impl Int31C {
             for i in 0..check.child_count() {
                 if let Some(child) = check.child(i) {
                     if child.kind() == "type_descriptor" {
-                        let type_text = get_node_text(&child, source)
-                            .replace("(", "")
-                            .replace(")", "")
-                            .trim()
-                            .to_string();
+                        let type_text = spelling_in_scope(
+                            &child,
+                            get_node_text(&child, source)
+                                .replace("(", "")
+                                .replace(")", "")
+                                .trim(),
+                            source,
+                        );
                         if let Some(cast_width) = self.get_type_width_resolved(&type_text) {
                             return !may_be_narrower(lhs_width, cast_width);
                         }
@@ -2406,7 +2522,23 @@ impl Int31C {
         // name (`size_t`, `int32_t`, `__int64`) keeps the sign the standard
         // gives it, which a library header usually spells through builtins
         // no scan reads (`typedef __SIZE_TYPE__ size_t;`).
-        let project_arms = if single_name && is_vendor_vocabulary_name(&core) {
+        // The file's own object-like `#define` of the name replaces it
+        // before any typedef or vocabulary reading applies: after `#define
+        // DWORD int`, `DWORD` is `int`. A name every definition of which is
+        // something other than a type (`#define BYTE 8`) defines no type,
+        // and the readings below answer.
+        let own_macro = if single_name && !is_reserved_type_name(&core) {
+            self.file_type_macros
+                .borrow()
+                .get(&core)
+                .filter(|bodies| bodies.iter().any(|b| !b.is_empty()))
+                .cloned()
+        } else {
+            None
+        };
+        let project_arms = if own_macro.is_some() {
+            own_macro
+        } else if single_name && is_vendor_vocabulary_name(&core) {
             self.project_typedefs_in_reach(&core)
         } else {
             None
@@ -3056,14 +3188,16 @@ fn unwrap_parenthesized(mut node: Node) -> Node {
 fn operand_type_spelling(operand: &Node, source: &str) -> Option<String> {
     let operand = unwrap_parenthesized(*operand);
     match operand.kind() {
-        "identifier" => ast_utils::resolve_identifier_declared_type(
-            &operand,
-            get_node_text(&operand, source).trim(),
-            source,
-        ),
+        "identifier" => {
+            let name = get_node_text(&operand, source).trim();
+            let spelled = ast_utils::resolve_identifier_declared_type(&operand, name, source)?;
+            let at = ast_utils::resolve_identifier_declarator(&operand, name, source)
+                .map_or(operand, |(declaration, _)| declaration);
+            Some(spelling_in_scope(&at, &spelled, source))
+        }
         "cast_expression" => operand
             .child_by_field_name("type")
-            .map(|t| get_node_text(&t, source).to_string()),
+            .map(|t| spelling_in_scope(&t, get_node_text(&t, source), source)),
         "call_expression" => {
             let callee = operand.child_by_field_name("function")?;
             (callee.kind() == "identifier")
