@@ -95,6 +95,8 @@ impl CertRule for Arr39C {
             macros: OnceCell::new(),
             defined_records: OnceCell::new(),
             variable_types: RefCell::new(HashMap::new()),
+            byte_counts: RefCell::new(HashMap::new()),
+            element_steps: RefCell::new(HashMap::new()),
         };
         self.check_node(node, source, &types, violations);
     }
@@ -118,6 +120,10 @@ struct OperandTypes<'a> {
     macros: OnceCell<HashMap<String, Vec<usize>>>,
     /// The tags of the structs and unions this file defines with a body.
     defined_records: OnceCell<HashSet<String>>,
+    /// [`Arr39C::is_byte_count`]'s answers, by node id and hop depth.
+    byte_counts: RefCell<HashMap<(usize, usize), bool>>,
+    /// [`Self::steps_by_elements`]' answers, by node id.
+    element_steps: RefCell<HashMap<usize, bool>>,
     /// Each function's `{name -> declared type}` map, by the function's
     /// node id.
     variable_types: RefCell<HashMap<usize, Arc<HashMap<String, String>>>>,
@@ -255,6 +261,16 @@ impl<'a> OperandTypes<'a> {
     /// definition the file does not see, as when its header is missing. A `wchar_t` element steps by
     /// `sizeof(wchar_t)`, which only a declared `wchar_t_bits` fixes.
     fn steps_by_elements(&self, operand: &Node) -> bool {
+        if let Some(&known) = self.element_steps.borrow().get(&operand.id()) {
+            return known;
+        }
+        let answer = self.steps_by_wide_elements(operand);
+        self.element_steps.borrow_mut().insert(operand.id(), answer);
+        answer
+    }
+
+    /// [`Self::steps_by_elements`], unremembered.
+    fn steps_by_wide_elements(&self, operand: &Node) -> bool {
         if !self.is_pointer(operand) {
             return false;
         }
@@ -393,7 +409,7 @@ impl Arr39C {
         source: &str,
         types: &OperandTypes,
     ) -> bool {
-        self.is_byte_count(offset, source, 0) && types.steps_by_elements(pointer)
+        self.is_byte_count(offset, source, types, 0) && types.steps_by_elements(pointer)
     }
 
     /// Whether `left operator right` adds a byte count to a pointer that
@@ -536,7 +552,7 @@ impl Arr39C {
         };
         // `for (i = 0; i < sizeof(data); i++) { ptr[i] ... }`: the counter
         // runs to a byte count and steps a pointer by elements.
-        if let Some(counter) = self.counter_bounded_by_byte_count(&condition, source) {
+        if let Some(counter) = self.counter_bounded_by_byte_count(&condition, source, types) {
             if let Some(body) = self.find_loop_body(node) {
                 if self.steps_by_counter(&body, &counter, source, types) {
                     let start_point = condition.start_position();
@@ -590,6 +606,7 @@ impl Arr39C {
         &self,
         condition: &Node<'t>,
         source: &str,
+        types: &OperandTypes,
     ) -> Option<Node<'t>> {
         let condition = Self::unparenthesized(*condition);
         if condition.kind() != "binary_expression" {
@@ -607,7 +624,8 @@ impl Arr39C {
             ">" | ">=" => (right, left),
             _ => return None,
         };
-        (counter.kind() == "identifier" && self.is_byte_count(&bound, source, 0)).then_some(counter)
+        (counter.kind() == "identifier" && self.is_byte_count(&bound, source, types, 0))
+            .then_some(counter)
     }
 
     /// Whether `body` steps a pointer of elements wider than a byte by the
@@ -697,17 +715,39 @@ impl Arr39C {
     /// when its dividend is, or when it is taken by a `sizeof` or
     /// `offsetof`: `len % sizeof(int)` is the bytes left over. `depth`
     /// bounds the walk through locals' initializers.
-    fn is_byte_count(&self, node: &Node, source: &str, depth: usize) -> bool {
+    ///
+    /// Each answer is kept for the file by node and `depth`, so a sum nested
+    /// thousands of terms deep, whose every level asks about the operand
+    /// below it, decides each operand once.
+    fn is_byte_count(&self, node: &Node, source: &str, types: &OperandTypes, depth: usize) -> bool {
         let node = Self::unparenthesized(*node);
+        let key = (node.id(), depth);
+        if let Some(&known) = types.byte_counts.borrow().get(&key) {
+            return known;
+        }
+        let answer = self.byte_count_by_structure(&node, source, types, depth);
+        types.byte_counts.borrow_mut().insert(key, answer);
+        answer
+    }
+
+    /// [`Self::is_byte_count`] for an unparenthesized `node`, unremembered.
+    fn byte_count_by_structure(
+        &self,
+        node: &Node,
+        source: &str,
+        types: &OperandTypes,
+        depth: usize,
+    ) -> bool {
+        let node = *node;
         match node.kind() {
             "sizeof_expression" | "offsetof_expression" => true,
             "call_expression" => Self::is_size_operator(&node, source),
             "cast_expression" => node
                 .child_by_field_name("value")
-                .is_some_and(|v| self.is_byte_count(&v, source, depth)),
+                .is_some_and(|v| self.is_byte_count(&v, source, types, depth)),
             "conditional_expression" => ["consequence", "alternative"].iter().any(|field| {
                 node.child_by_field_name(field)
-                    .is_some_and(|o| self.is_byte_count(&o, source, depth))
+                    .is_some_and(|o| self.is_byte_count(&o, source, types, depth))
             }),
             "binary_expression" => {
                 let operator = node
@@ -715,7 +755,7 @@ impl Arr39C {
                     .map(|o| ast_utils::get_node_text(&o, source));
                 let side = |field| {
                     node.child_by_field_name(field)
-                        .is_some_and(|o| self.is_byte_count(&o, source, depth))
+                        .is_some_and(|o| self.is_byte_count(&o, source, types, depth))
                 };
                 match operator {
                     Some("/") => side("left") && !side("right"),
@@ -730,7 +770,7 @@ impl Arr39C {
                 }
             }
             "identifier" if depth < 4 => Self::sole_initializer(&node, source)
-                .is_some_and(|value| self.is_byte_count(&value, source, depth + 1)),
+                .is_some_and(|value| self.is_byte_count(&value, source, types, depth + 1)),
             _ => false,
         }
     }
