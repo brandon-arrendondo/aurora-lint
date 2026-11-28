@@ -172,7 +172,11 @@ those unit tests. A ``.rs`` change that is comments only runs the build,
 doctests and clippy. A rule manifest change that touches only its text
 fields (title, description, wiki link) runs everything except the
 generated fixture tests. Anything else, including anything the script
-cannot classify, runs the full suite. The script's docstring lists the
+cannot classify, runs the full suite, and with it the release robustness
+suite that CI's Robustness job runs (``tests/robustness.rs`` with its
+ignored cases and a larger mutant pass). Both run that suite from one
+definition in the script (``--suite robustness``), so they cannot drift
+apart. The script's docstring lists the
 exact rules, such as why a prose file that a test reads counts as code.
 The git hooks run on every commit regardless.
 
