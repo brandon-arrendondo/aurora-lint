@@ -14,7 +14,8 @@
  * of a comma. A store
  * through a pointer sum covers its element, writes at constant offsets
  * that cover the whole allocation cover the buffer, and a variable index
- * whose values stay among the elements written reads only those.
+ * whose values stay among the elements written reads only those, as one
+ * a guard in its own signed type keeps there does.
  */
 
 struct holder {
@@ -386,4 +387,17 @@ int the_value_of_a_comma(void) {
     q = (0, d);
     q[3] = 7;
     return d[3];
+}
+
+int index_guarded_in_its_own_type(int i) {
+    int *d = malloc(4 * sizeof *d);
+    if (d == NULL) {
+        return 0;
+    }
+    d[1] = 1;
+    d[2] = 2;
+    if (i >= 1 && i <= 2) {
+        return d[i];
+    }
+    return 0;
 }

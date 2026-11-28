@@ -2265,6 +2265,41 @@ impl<'a> LibraryCalls<'a> {
         iec_60559_sqrt: bool,
         file_path: Option<&std::path::Path>,
     ) -> Self {
+        Self::of_file_with(
+            root,
+            source,
+            summaries,
+            &project
+                .map(absolute_value::ProjectLibraryMacros::of)
+                .unwrap_or_default(),
+            project,
+            visible,
+            constant_tables,
+            facts,
+            iec_60559_sqrt,
+            file_path,
+        )
+    }
+
+    /// [`Self::of_file`] with the project's library macros given: for a
+    /// caller that kept them, and the constant tables (`constant_tables`
+    /// already set), from a context it no longer holds, so `project` is
+    /// `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn of_file_with(
+        root: &Node<'a>,
+        source: &'a str,
+        summaries: &(impl SummaryLookup + ?Sized),
+        library_macros: &absolute_value::ProjectLibraryMacros,
+        project: Option<&'a crate::analyze::context::ProjectContext>,
+        visible: &'a crate::analyze::context::VisibleTypes,
+        constant_tables: &'a std::cell::OnceCell<
+            crate::utility::cert_c::constant_expression::ProjectTables,
+        >,
+        facts: crate::settings::IntFacts,
+        iec_60559_sqrt: bool,
+        file_path: Option<&std::path::Path>,
+    ) -> Self {
         let names = absolute_value::LibraryNames::of(
             root,
             source,
@@ -2274,9 +2309,7 @@ impl<'a> LibraryCalls<'a> {
                     .get(name)
                     .is_some_and(|summary| !summary.has_internal_linkage)
             },
-            &project
-                .map(absolute_value::ProjectLibraryMacros::of)
-                .unwrap_or_default(),
+            library_macros,
             file_path,
         );
         Self {

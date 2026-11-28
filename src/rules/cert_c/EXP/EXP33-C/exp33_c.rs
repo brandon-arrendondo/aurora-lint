@@ -9,9 +9,9 @@
 
 use super::super::{CertRule, RuleViolation};
 use crate::analyze::cfg::{self as cfg_mod, FunctionCfg};
-use crate::analyze::context::ProjectContext;
 use crate::analyze::context::ScopedTable;
 use crate::analyze::context::SummaryLookup;
+use crate::analyze::context::{ProjectContext, VisibleTypes};
 use crate::analyze::dataflow::StatementLookup;
 use crate::analyze::function_summary::FunctionSummary;
 use crate::analyze::init_state::{self, InitAnalysisResult, InitState, InitStateMap};
@@ -19,7 +19,9 @@ use crate::analyze::value_range::{self, RangeAnalysisResult};
 use crate::analyze::{const_eval, vra_access};
 use crate::manifest::Severity;
 use crate::settings::AnalysisSettings;
+use crate::utility::cert_c::absolute_value::ProjectLibraryMacros;
 use crate::utility::cert_c::ast_utils::{self, get_identifier_from_declarator, get_node_text};
+use crate::utility::cert_c::constant_expression::ProjectTables;
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::node_index::NodeIndex;
 use lang_parsing_substrate::query;
@@ -78,6 +80,14 @@ pub struct Exp33C {
     /// `closure_dependent_constants`): withheld from folding otherwise, in
     /// this file's own constant functions as well as the project's.
     closure_dependent_constants: RefCell<Arc<HashSet<String>>>,
+    /// The types the file sees, its path, and the project's macros and
+    /// constant tables: what the scan reads library calls and types through
+    /// in value ranges ([`value_range::LibraryCalls`]), kept for the ranges
+    /// analyzed here when the scan computed none.
+    visible_types: RefCell<VisibleTypes>,
+    file_path: RefCell<Option<std::path::PathBuf>>,
+    library_macros: RefCell<ProjectLibraryMacros>,
+    constant_tables: RefCell<ProjectTables>,
 }
 
 impl Exp33C {
@@ -125,6 +135,10 @@ impl Exp33C {
             file_function_macros: RefCell::default(),
             settings: RefCell::default(),
             closure_dependent_constants: RefCell::default(),
+            visible_types: RefCell::default(),
+            file_path: RefCell::default(),
+            library_macros: RefCell::default(),
+            constant_tables: RefCell::default(),
         }
     }
 
@@ -402,6 +416,16 @@ impl CertRule for Exp33C {
         *self.conditional_macro_names.borrow_mut() = context.conditional_macro_names.clone();
         *self.project_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.project_alias_alternatives.borrow_mut() = context.macro_alias_alternatives.clone();
+        *self.library_macros.borrow_mut() = ProjectLibraryMacros::of(context);
+        *self.constant_tables.borrow_mut() = ProjectTables::from_context(context);
+    }
+
+    fn set_visible_types(&self, types: &VisibleTypes) {
+        *self.visible_types.borrow_mut() = types.clone();
+    }
+
+    fn set_file_path(&self, path: &std::path::Path) {
+        *self.file_path.borrow_mut() = Some(path.to_path_buf());
     }
 
     fn set_function_cfgs(&self, cfgs: &Arc<HashMap<usize, FunctionCfg>>) {
@@ -425,6 +449,39 @@ impl CertRule for Exp33C {
         // Built at the file's first function: every read of every function
         // steps to its parents and resolves its identifier through it.
         let mut file_index: Option<Rc<ast_utils::ScopeIndex>> = None;
+        // What the value ranges analyzed here read library calls and types
+        // through, as the scan's do: built at the first range asked for.
+        let visible_types = self.visible_types.borrow();
+        let library_macros = self.library_macros.borrow();
+        let constant_tables = std::cell::OnceCell::from(self.constant_tables.borrow().clone());
+        let summaries = self.cross_file_summaries.borrow().clone();
+        let file_path = self.file_path.borrow().clone();
+        let settings = Arc::clone(&self.settings.borrow());
+        let library = FileLibrary {
+            summaries: &summaries,
+            build: Box::new(|| FileRangeContext {
+                calls: value_range::LibraryCalls::of_file_with(
+                    &root,
+                    source,
+                    &summaries,
+                    &library_macros,
+                    None,
+                    &visible_types,
+                    &constant_tables,
+                    settings.facts,
+                    settings.flag("iec_60559_sqrt"),
+                    file_path.as_deref(),
+                ),
+                replay: value_range::replay_summaries_of(&summaries),
+                macros: const_eval::merged_macro_constants(
+                    &self.file_scope_constants.borrow().macros,
+                    &root,
+                    source,
+                    settings.facts,
+                ),
+            }),
+            built: std::cell::OnceCell::new(),
+        };
         for n in
             query::find_descendants_of_kinds(*node, &["translation_unit", "function_definition"])
         {
@@ -547,7 +604,7 @@ impl CertRule for Exp33C {
                             cfgs: Arc::clone(&cfgs),
                             vra: Arc::clone(&self.vra_results.borrow()),
                             macros: Arc::clone(&self.file_scope_constants.borrow().macros),
-                            summaries: self.cross_file_summaries.borrow().clone(),
+                            lazy: &library,
                             computed: RefCell::default(),
                         },
                     );
@@ -609,27 +666,80 @@ impl CertRule for Exp33C {
 /// function of every file, which on a 9 MB amalgamation outlasts the time
 /// a file's analysis is given, for the few reads that need it.
 ///
-/// That analysis has fewer facts than the scan's: the prescan's function
-/// summaries alone, without the ones the scan derives for this file (the
-/// ranges its own calls pass each parameter), and no library calls, so no
-/// guard read through `abs` or `sqrt`. Each missing fact is a bound it does
-/// not apply: a parameter keeps its type's whole range, a call's result is
-/// bounded only by a summary's return range, and a guard through a library
-/// call narrows nothing. Its ranges can only be wider than the scan's, so a
-/// read it finds in bounds the scan would find in bounds too. Sharing the
-/// scan's setup would mean building, inside a rule, the file context only
-/// the scan holds.
-struct IndexRanges {
+/// That analysis reads library calls and types as the scan's does, from
+/// the same tables ([`value_range::LibraryCalls`]): which `abs` and `sqrt`
+/// a guard may be read through, and which comparisons convert a signed
+/// operand to an unsigned type (`x >= 0u`), which narrow nothing. Without
+/// the types it would narrow on those, and find in bounds a read the scan
+/// does not. What it lacks are the summaries the scan derives for this
+/// file (the ranges its own calls pass each parameter) and the file's own
+/// `#define` constants. Each is a bound it does not apply: a parameter
+/// keeps its type's whole range, and a guard against a constant only this
+/// file defines narrows nothing. Its ranges can only be wider than the
+/// scan's, so a read it finds in bounds the scan would find in bounds too.
+struct IndexRanges<'l> {
     cfgs: Arc<HashMap<usize, FunctionCfg>>,
     vra: Arc<HashMap<usize, RangeAnalysisResult>>,
     macros: Arc<HashMap<String, i64>>,
-    summaries: ScopedTable<FunctionSummary>,
+    /// What a function is analyzed with when the scan computed no ranges.
+    lazy: &'l dyn LazyRanges,
     /// The functions analyzed here, by start byte, when the scan computed
     /// none.
     computed: RefCell<HashMap<usize, Option<RangeAnalysisResult>>>,
 }
 
-impl IndexRanges {
+/// What [`IndexRanges`] analyzes a function with when the scan computed no
+/// ranges ([`FileLibrary`]).
+trait LazyRanges {
+    /// The value ranges of `func`, whose CFG is `cfg`.
+    fn analyze(&self, cfg: &FunctionCfg, func: &Node, source: &str) -> RangeAnalysisResult;
+    /// The macro constants they were analyzed with.
+    fn macros(&self) -> &HashMap<String, i64>;
+}
+
+/// What the scan analyzes a file's functions with, less the summaries it
+/// derives for the file: its library calls and types, the replay summaries,
+/// and the file's own `#define` constants over the project's.
+struct FileRangeContext<'a> {
+    calls: value_range::LibraryCalls<'a>,
+    replay: Arc<HashMap<String, FunctionSummary>>,
+    macros: HashMap<String, i64>,
+}
+
+/// A file's [`FileRangeContext`], built the first time a range is asked
+/// for: most files have no read that needs one.
+struct FileLibrary<'a> {
+    summaries: &'a ScopedTable<FunctionSummary>,
+    build: Box<dyn Fn() -> FileRangeContext<'a> + 'a>,
+    built: std::cell::OnceCell<FileRangeContext<'a>>,
+}
+
+impl<'a> FileLibrary<'a> {
+    fn context(&self) -> &FileRangeContext<'a> {
+        self.built.get_or_init(|| (self.build)())
+    }
+}
+
+impl LazyRanges for FileLibrary<'_> {
+    fn analyze(&self, cfg: &FunctionCfg, func: &Node, source: &str) -> RangeAnalysisResult {
+        let context = self.context();
+        value_range::analyze_value_ranges_with_replay(
+            cfg,
+            func,
+            source,
+            &context.macros,
+            self.summaries,
+            &context.replay,
+            &context.calls,
+        )
+    }
+
+    fn macros(&self) -> &HashMap<String, i64> {
+        &self.context().macros
+    }
+}
+
+impl IndexRanges<'_> {
     /// The inclusive range of the offset expression `index` where it
     /// stands, when value-range analysis bounds it.
     fn of(&self, index: &Node, source: &str) -> Option<(i64, i64)> {
@@ -638,24 +748,21 @@ impl IndexRanges {
             let start = func.start_byte();
             let cfg = self.cfgs.get(&start)?;
             let mut computed = self.computed.borrow_mut();
-            let result = computed.entry(start).or_insert_with(|| {
-                Some(value_range::analyze_value_ranges(
-                    cfg,
-                    &func,
-                    source,
-                    &self.macros,
-                    &self.summaries,
-                ))
-            });
+            let result = computed
+                .entry(start)
+                .or_insert_with(|| Some(self.lazy.analyze(cfg, &func, source)));
             let body = func.child_by_field_name("body")?;
-            value_range::get_all_var_ranges_at(
+            let macros = self.lazy.macros();
+            let ranges = value_range::get_all_var_ranges_at(
                 result.as_ref()?,
                 cfg,
                 &body,
                 source,
-                &self.macros,
+                macros,
                 index.start_byte(),
-            )?
+            )?;
+            return const_eval::try_evaluate_range(index, source, macros, &ranges)
+                .map(|range| (range.min, range.max));
         } else {
             vra_access::var_ranges_replay_in(
                 &self.cfgs,
@@ -676,21 +783,21 @@ impl IndexRanges {
 /// function: its statements by byte range and each block's declarations.
 /// Built again at each read, each was a pass over the body, so checking
 /// the reads of a long function cost the square of its length.
-struct FunctionLookups<'t> {
+struct FunctionLookups<'t, 'l> {
     statements: StatementLookup<'t>,
     /// Bounds on a variable index, for [`init_state::reads_unwritten_element`].
-    index_ranges: IndexRanges,
+    index_ranges: IndexRanges<'l>,
     declarations: ast_utils::ScopeDeclarations<'t>,
     /// The file's index, which resolves each read's identifier and gives
     /// the parents the read predicates step through.
     file: Rc<ast_utils::ScopeIndex<'t>>,
 }
 
-impl<'t> FunctionLookups<'t> {
+impl<'t, 'l> FunctionLookups<'t, 'l> {
     fn new(
         body: &Node<'t>,
         file: &Rc<ast_utils::ScopeIndex<'t>>,
-        index_ranges: IndexRanges,
+        index_ranges: IndexRanges<'l>,
     ) -> Self {
         Self {
             statements: StatementLookup::new(body),
@@ -735,7 +842,7 @@ fn check_reads<'t>(
     analysis: &InitAnalysisResult,
     cfg: &FunctionCfg,
     body: &Node,
-    lookups: &FunctionLookups<'t>,
+    lookups: &FunctionLookups<'t, '_>,
     violations: &mut Vec<RuleViolation>,
     reported: &mut HashSet<String>,
     config: &init_state::InitAnalysisConfig,
@@ -1192,7 +1299,7 @@ fn check_identifier_read<'t>(
     analysis: &InitAnalysisResult,
     cfg: &FunctionCfg,
     body: &Node,
-    lookups: &FunctionLookups<'t>,
+    lookups: &FunctionLookups<'t, '_>,
     violations: &mut Vec<RuleViolation>,
     reported: &mut HashSet<String>,
     config: &init_state::InitAnalysisConfig,
@@ -1550,7 +1657,7 @@ fn check_deref_read<'t>(
     source: &str,
     analysis: &InitAnalysisResult,
     cfg: &FunctionCfg,
-    lookups: &FunctionLookups<'t>,
+    lookups: &FunctionLookups<'t, '_>,
     violations: &mut Vec<RuleViolation>,
     reported: &mut HashSet<String>,
     config: &init_state::InitAnalysisConfig,
@@ -1684,7 +1791,7 @@ fn check_subscript_read<'t>(
     source: &str,
     analysis: &InitAnalysisResult,
     cfg: &FunctionCfg,
-    lookups: &FunctionLookups<'t>,
+    lookups: &FunctionLookups<'t, '_>,
     violations: &mut Vec<RuleViolation>,
     reported: &mut HashSet<String>,
     config: &init_state::InitAnalysisConfig,

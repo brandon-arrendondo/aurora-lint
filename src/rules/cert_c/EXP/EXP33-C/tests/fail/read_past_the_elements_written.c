@@ -2,7 +2,7 @@
  * Rule: EXP33-C
  * Source: aurora-lint
  * Status: FAIL - reads an element of a malloc'd buffer no write covered
- * Expect: count=13
+ * Expect: count=14
  *
  * A write at a constant index covers that element and no other. Reading
  * one it did not cover reads indeterminate memory, whether the write is in
@@ -12,7 +12,9 @@
  * buffer writes none of it. A read through a pointer sum takes its element
  * as a subscript does, a store through one covers only its own, an
  * element of a struct array is one element, and a variable index reports
- * when its values may leave the elements written or are not known.
+ * when its values may leave the elements written or are not known. A
+ * guard that compares a signed index with an unsigned constant converts
+ * the index first, so `i >= 1u` lets every negative `i` through.
  */
 
 struct pair {
@@ -163,4 +165,17 @@ int index_known_to_be_unwritten(void) {
     d[1] = 1;
     int i = 2;
     return d[i]; /* Expect: here */
+}
+
+int index_compared_in_an_unsigned_type(int i) {
+    int *d = malloc(4 * sizeof *d);
+    if (d == NULL) {
+        return 0;
+    }
+    d[1] = 1;
+    d[2] = 2;
+    if (i >= 1u && i <= 2) {
+        return d[i]; /* Expect: here */
+    }
+    return 0;
 }
