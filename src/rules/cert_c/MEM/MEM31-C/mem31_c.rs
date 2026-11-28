@@ -530,6 +530,28 @@ struct MemoryLeakAnalyzer<'a> {
     // re-credited by the end-of-function leak sweep. See
     // `visit_labeled_statement`.
     discarded_label_frees: HashMap<String, (usize, usize)>,
+    // The allocation site each visited `goto L` saw every name holding, one
+    // map per `goto`. See `visit_labeled_statement`.
+    goto_alias_sites: HashMap<String, Vec<GotoWay>>,
+    // Where each name was given each block it held, as `(line, column)`
+    // (the allocation, or the copy from another name), with that block's
+    // allocation site. Read where a `goto` sits in a loop (`ways_into`).
+    record_points: HashMap<String, Vec<RecordPoint>>,
+    // Below a label, the other names a name's block goes by on the ways in:
+    // each name that, on every way in where it holds a block, holds the same
+    // one as this name. A name rebound before the label (`certs = NULL` after
+    // the fall-through path's free) still frees, at the label, what every
+    // `goto` left in it and in its aliases. A name assigned below the label
+    // leaves the map. See `block_aliases_of`.
+    label_entry_aliases: HashMap<String, ((usize, usize), Vec<String>)>,
+    // Below a label only `goto` reaches, the names that held no block on any
+    // way in: the walk recorded their blocks on the path the label does not
+    // continue, so a return below it does not leak them. A name given a block
+    // below the label leaves the set.
+    empty_on_entry: HashSet<String>,
+    // The name each allocation site's block was first stored into: the one a
+    // leak of the block is reported under, whatever other names hold it.
+    allocation_roots: HashMap<(usize, usize), String>,
     // Track realloc relationships: result_var -> old_ptr
     realloc_relations: HashMap<String, String>,
     // Track if signal() has been called in this function
@@ -670,6 +692,20 @@ struct AllocInfo {
     /// (see `held_by_static`). A copy made by `q = p` resolves `q`'s own
     /// declaration, so it is `None` only when that store does not resolve.
     static_holder: Option<bool>,
+}
+
+/// The allocation site each tracked name holds, at one point of the walk.
+type NameSites = HashMap<String, (usize, usize)>;
+
+/// Where a name was given a block, and the block's allocation site, each as
+/// `(line, column)`.
+type RecordPoint = ((usize, usize), (usize, usize));
+
+/// What one `goto` saw: the allocation site each name held there, and the
+/// loops around the `goto`, as (start, end) `(line, column)` pairs.
+struct GotoWay {
+    sites: NameSites,
+    loops: Vec<((usize, usize), (usize, usize))>,
 }
 
 /// The subset of `MemoryLeakAnalyzer`'s fields that are forked/reset/merged
@@ -1060,6 +1096,21 @@ fn goto_target(goto: &Node, source: &str) -> Option<String> {
         .map(|label| ast_utils::get_node_text_owned(&label, source))
 }
 
+/// How many `goto` statements in the function around `node` jump to `label`.
+fn gotos_to(node: &Node, label: &str, source: &str) -> usize {
+    let mut function = *node;
+    while function.kind() != "function_definition" {
+        match function.parent() {
+            Some(parent) => function = parent,
+            None => break,
+        }
+    }
+    query::find_descendants_of_kind(function, "goto_statement")
+        .iter()
+        .filter(|goto| goto_target(goto, source).as_deref() == Some(label))
+        .count()
+}
+
 fn push_children<'a>(stack: &mut Vec<Frame<'a>>, node: &Node<'a>) {
     let count = node.child_count();
     for i in (0..count).rev() {
@@ -1100,6 +1151,11 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             goto_unaccusable: HashMap::new(),
             maybe_freed: HashMap::new(),
             discarded_label_frees: HashMap::new(),
+            goto_alias_sites: HashMap::new(),
+            record_points: HashMap::new(),
+            label_entry_aliases: HashMap::new(),
+            empty_on_entry: HashSet::new(),
+            allocation_roots: HashMap::new(),
             realloc_relations: HashMap::new(),
             signal_registered: false,
             loop_array_patterns: HashMap::new(),
@@ -1942,8 +1998,47 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         if value_only_target && self.is_name_heuristic_allocator(&info.alloc_type) {
             return false;
         }
+        self.allocation_roots
+            .entry((info.line, info.column))
+            .or_insert_with(|| var_name.clone());
+        self.empty_on_entry.remove(&var_name);
+        self.record_points
+            .entry(var_name.clone())
+            .or_default()
+            .push(((info.line, info.column), (info.line, info.column)));
         self.allocated_memory.insert(var_name, info);
         true
+    }
+
+    /// The names among `candidates` a leak is reported under: one per block.
+    /// Names that hold one allocation site's block are one leak, so a block
+    /// walked through `pos = buf; pos++` is reported once, under the name it
+    /// was allocated into where that name is among them, and otherwise under
+    /// a name the code spells (not a re-filed `name@line:column`), the first
+    /// by spelling.
+    fn one_name_per_block<'m>(
+        &self,
+        candidates: Vec<(&'m String, &'m AllocInfo)>,
+    ) -> Vec<(&'m String, &'m AllocInfo)> {
+        let mut by_site: HashMap<(usize, usize), (&'m String, &'m AllocInfo)> = HashMap::new();
+        for (name, info) in candidates {
+            let site = (info.line, info.column);
+            let root = self.allocation_roots.get(&site);
+            match by_site.get(&site) {
+                None => {
+                    by_site.insert(site, (name, info));
+                }
+                Some((kept, _)) => {
+                    let rank = |n: &String| (root != Some(n), n.contains('@'), n.clone());
+                    if rank(name) < rank(kept) {
+                        by_site.insert(site, (name, info));
+                    }
+                }
+            }
+        }
+        let mut kept: Vec<(&'m String, &'m AllocInfo)> = by_site.into_values().collect();
+        kept.sort_by(|a, b| a.0.cmp(b.0));
+        kept
     }
 
     /// Pre-analyze function to find what variables are freed at each labeled
@@ -2490,6 +2585,26 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         if let Some(label) = n.child(0).filter(|c| c.kind() == "statement_identifier") {
             let name = ast_utils::get_node_text_owned(&label, source);
             let goto_only = !self.fall_through_reaches(&n, source);
+            // A `goto` below the label (a jump back) is reached after it, so
+            // its way in is not recorded yet and nothing is known of it.
+            let every_way_seen =
+                self.goto_alias_sites.get(&name).map_or(0, Vec::len) >= gotos_to(&n, &name, source);
+            self.label_entry_aliases = if every_way_seen {
+                self.aliases_on_the_ways_into(&name, goto_only)
+            } else {
+                HashMap::new()
+            };
+            self.empty_on_entry =
+                if every_way_seen && goto_only && self.goto_alias_sites.contains_key(&name) {
+                    let ways = self.ways_into(&name, true);
+                    self.allocated_memory
+                        .keys()
+                        .filter(|var| ways.iter().all(|way| !way.contains_key(*var)))
+                        .cloned()
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
             if goto_only {
                 if let Some(entry_state) = self.goto_freed_states.get(&name).cloned() {
                     for (var, pos) in std::mem::replace(&mut self.freed_memory, entry_state) {
@@ -2521,12 +2636,129 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         push_children(stack, &n);
     }
 
+    /// For each name holding one block on the ways into the label `name` (at
+    /// each `goto` to it, and on the fall-through unless the label is
+    /// `goto_only`), the other names that hold that block only where it does:
+    /// on every way in where one of them holds the block, the name holds it
+    /// too. Freeing the name at the label then releases the block wherever
+    /// they hold it. A name holding two blocks on two ways in is left out.
+    fn aliases_on_the_ways_into(
+        &self,
+        name: &str,
+        goto_only: bool,
+    ) -> HashMap<String, ((usize, usize), Vec<String>)> {
+        let ways = self.ways_into(name, goto_only);
+        let mut site_of: HashMap<&String, Option<(usize, usize)>> = HashMap::new();
+        for way in &ways {
+            for (var, site) in way.iter() {
+                let entry = site_of.entry(var).or_insert(Some(*site));
+                if *entry != Some(*site) {
+                    *entry = None;
+                }
+            }
+        }
+        let mut holders: HashMap<(usize, usize), Vec<&String>> = HashMap::new();
+        for (var, site) in &site_of {
+            if let Some(site) = site {
+                holders.entry(*site).or_default().push(var);
+            }
+        }
+        let mut aliases = HashMap::new();
+        for (site, names) in &holders {
+            for var in names {
+                let covered: Vec<String> = names
+                    .iter()
+                    .filter(|other| *other != var)
+                    .filter(|other| {
+                        ways.iter().all(|way| {
+                            way.get(**other) != Some(site) || way.get(*var) == Some(site)
+                        })
+                    })
+                    .map(|other| (*other).clone())
+                    .collect();
+                if !covered.is_empty() {
+                    aliases.insert((*var).clone(), (*site, covered));
+                }
+            }
+        }
+        aliases
+    }
+
+    /// The allocation site each name holds on each way into the label
+    /// `name`: one map per `goto` to it, and the current one unless the label
+    /// is `goto_only`.
+    ///
+    /// The walk reads a loop once, so a `goto` inside a loop is seen as its
+    /// first pass sees it. A name given its block further down that loop's
+    /// body holds that block when a later pass takes the `goto`, so it counts
+    /// as holding the block the loop last gave it on that way in, whatever
+    /// it holds by the label.
+    fn ways_into(&self, name: &str, goto_only: bool) -> Vec<NameSites> {
+        let within = |point: &(usize, usize), (start, end): &((usize, usize), (usize, usize))| {
+            start <= point && point <= end
+        };
+        let mut ways: Vec<NameSites> = Vec::new();
+        for way in self.goto_alias_sites.get(name).into_iter().flatten() {
+            let mut sites = way.sites.clone();
+            if !way.loops.is_empty() {
+                for (var, points) in &self.record_points {
+                    if sites.contains_key(var) {
+                        continue;
+                    }
+                    let given_in_loop = points
+                        .iter()
+                        .rev()
+                        .find(|(point, _)| way.loops.iter().any(|range| within(point, range)));
+                    if let Some((_, site)) = given_in_loop {
+                        sites.insert(var.clone(), *site);
+                    }
+                }
+            }
+            ways.push(sites);
+        }
+        if !goto_only {
+            ways.push(self.alias_sites());
+        }
+        ways
+    }
+
+    /// The allocation site each tracked name holds now.
+    fn alias_sites(&self) -> HashMap<String, (usize, usize)> {
+        self.allocated_memory
+            .iter()
+            .map(|(var, info)| (var.clone(), (info.line, info.column)))
+            .collect()
+    }
+
     /// Fold the current `freed_memory` into the recorded entry states for
     /// `target_label`: the intersection (`goto_freed_states`, what every
     /// `goto` agrees is freed) and the union (`goto_maybe_freed`, what any
     /// of them freed), with the marks among them that cannot accuse
     /// (`goto_unaccusable`).
-    fn record_goto_entry_state(&mut self, target_label: &str) {
+    fn record_goto_entry_state(&mut self, target_label: &str, goto: &Node) {
+        let sites = self.alias_sites();
+        let mut loops = Vec::new();
+        let mut at = goto.parent();
+        while let Some(node) = at {
+            if node.kind() == "function_definition" {
+                break;
+            }
+            if matches!(
+                node.kind(),
+                "for_statement" | "while_statement" | "do_statement"
+            ) {
+                let (start, end) = (node.start_position(), node.end_position());
+                loops.push((
+                    (start.row + 1, start.column + 1),
+                    (end.row + 1, end.column + 1),
+                ));
+            }
+            at = node.parent();
+        }
+        self.goto_alias_sites
+            .entry(target_label.to_string())
+            .or_default()
+            .push(GotoWay { sites, loops });
         match self.goto_freed_states.get_mut(target_label) {
             Some(state) => state.retain(|var, _| self.freed_memory.contains_key(var)),
             None => {
@@ -3520,7 +3752,7 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         // First, find the target label
         let target_label = goto_target(node, source).unwrap_or_default();
 
-        self.record_goto_entry_state(&target_label);
+        self.record_goto_entry_state(&target_label, node);
 
         // Get what variables are freed at the target label
         let label_freed_vars = self
@@ -3528,11 +3760,13 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             .cloned();
 
         let goto_pos = node.start_position();
+        let mut leaking = Vec::new();
         for (var_name, alloc_info) in &self.allocated_memory {
             if self.escaped_memory.contains(var_name)
                 || self.freed_memory.contains_key(var_name)
                 || self.null_variables.contains(var_name)
                 || self.held_by_static(var_name, alloc_info)
+                || self.empty_on_entry.contains(var_name)
                 || var_name.contains('@')
             {
                 continue;
@@ -3560,7 +3794,9 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             if is_freed_at_label {
                 continue; // This variable is properly cleaned up at the label
             }
-
+            leaking.push((var_name, alloc_info));
+        }
+        for (var_name, alloc_info) in self.one_name_per_block(leaking) {
             self.leak_violations.push(RuleViolation {
                 rule_id: "MEM31-C".to_string(),
                 severity: Severity::High,
@@ -3893,6 +4129,11 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                 return;
             };
 
+            // Whatever the name held on the way into the label above, it
+            // holds this value now.
+            self.label_entry_aliases.remove(&var_name);
+            self.empty_on_entry.remove(&var_name);
+
             // Check if this variable was previously allocated
             let was_allocated = self.allocated_memory.contains_key(&var_name);
 
@@ -3986,6 +4227,14 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                             static_holder: Self::static_holder_of(&var_name, &right, source),
                             ..alloc_info
                         };
+                        let at = node.start_position();
+                        self.record_points
+                            .entry(var_name.clone())
+                            .or_default()
+                            .push((
+                                (at.row + 1, at.column + 1),
+                                (alloc_info.line, alloc_info.column),
+                            ));
                         self.allocated_memory.insert(var_name, alloc_info);
                         // The original variable still holds the allocation until freed
                     }
@@ -4787,6 +5036,15 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             } else {
                 self.unaccusable_frees.insert(var_name.clone());
             }
+            // The block is released under every name that holds it, as a
+            // direct `free` releases it (`mark_freed_with_aliases`):
+            // `x509_certificate_chain_free(certs)` frees the list `signer`
+            // walks. Those marks only clear a leak, never accuse.
+            for alias in self.block_aliases_of(&var_name) {
+                self.freed_memory
+                    .insert(alias.clone(), (free_pos.row + 1, free_pos.column + 1));
+                self.unaccusable_frees.insert(alias);
+            }
 
             self.credit_callee_freed_fields(
                 func_name,
@@ -4928,17 +5186,43 @@ impl<'a> MemoryLeakAnalyzer<'a> {
     /// it was freed, it escaped, the cleanup label releases it — is true
     /// through every one of these spellings, and crediting only the spelling
     /// that happens to be written reports the others as leaked.
+    ///
+    /// Below a label, the names that held `var_name`'s block only where it
+    /// did on the ways in count too (`label_entry_aliases`):
+    /// `free(certs); certs = NULL;` on the fall-through path leaves `certs`
+    /// holding nothing by the time the walk reaches `fail: free(certs);`,
+    /// though each `goto fail` left it holding the block its `last` and
+    /// `signer` walk wherever they walk it.
+    ///
+    /// One allocation site is read as one block. In a loop that is not so:
+    /// `prev` may hold the block an earlier pass allocated while `cur` holds
+    /// this pass's, both from the same call, and freeing one is then credited
+    /// to the other. A direct `free` has always been read the same way; a
+    /// free inside a callee now is too.
     fn block_aliases_of(&self, var_name: &str) -> Vec<String> {
-        let Some(original) = self.allocated_memory.get(var_name) else {
-            return Vec::new();
+        let mut aliases: Vec<String> = match self.allocated_memory.get(var_name) {
+            Some(original) => self
+                .allocated_memory
+                .iter()
+                .filter(|(k, v)| {
+                    k.as_str() != var_name && v.line == original.line && v.column == original.column
+                })
+                .map(|(k, _)| k.clone())
+                .collect(),
+            None => Vec::new(),
         };
-        self.allocated_memory
-            .iter()
-            .filter(|(k, v)| {
-                k.as_str() != var_name && v.line == original.line && v.column == original.column
-            })
-            .map(|(k, _)| k.clone())
-            .collect()
+        if let Some((site, names)) = self.label_entry_aliases.get(var_name) {
+            for name in names {
+                let holds_it = self
+                    .allocated_memory
+                    .get(name)
+                    .is_some_and(|info| (info.line, info.column) == *site);
+                if holds_it && !aliases.contains(name) {
+                    aliases.push(name.clone());
+                }
+            }
+        }
+        aliases
     }
 
     /// Mark `var_name` freed, and with it every other name holding the block.
@@ -5192,17 +5476,20 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         self.process_nested_calls(node, source);
 
         // Check for leaks at this return point
-        for (var_name, alloc_info) in &self.allocated_memory {
+        let leaking: Vec<(&String, &AllocInfo)> = self
+            .allocated_memory
+            .iter()
             // Skip variables that are escaped, freed, null, static, or contain @ (leaked marker)
-            if self.escaped_memory.contains(var_name)
-                || self.freed_memory.contains_key(var_name)
-                || self.null_variables.contains(var_name)
-                || self.held_by_static(var_name, alloc_info)
-                || var_name.contains('@')
-            {
-                continue;
-            }
-
+            .filter(|(var_name, alloc_info)| {
+                !(self.escaped_memory.contains(*var_name)
+                    || self.freed_memory.contains_key(*var_name)
+                    || self.null_variables.contains(*var_name)
+                    || self.held_by_static(var_name, alloc_info)
+                    || self.empty_on_entry.contains(*var_name)
+                    || var_name.contains('@'))
+            })
+            .collect();
+        for (var_name, alloc_info) in self.one_name_per_block(leaking) {
             // Memory allocated but not freed at this return point - leak!
             self.leak_violations.push(RuleViolation {
                 rule_id: "MEM31-C".to_string(),
@@ -5833,10 +6120,16 @@ impl<'a> MemoryLeakAnalyzer<'a> {
     }
 
     fn detect_leaks(&self, violations: &mut Vec<RuleViolation>) {
-        for (var_name, alloc_info) in &self.allocated_memory {
-            if !self.freed_memory.contains_key(var_name)
-                && !self.escaped_memory.contains(var_name)
-                && !self.held_by_static(var_name, alloc_info)
+        let leaking: Vec<(&String, &AllocInfo)> = self
+            .allocated_memory
+            .iter()
+            .filter(|(var_name, alloc_info)| {
+                !self.freed_memory.contains_key(*var_name)
+                    && !self.escaped_memory.contains(*var_name)
+                    && !self.held_by_static(var_name, alloc_info)
+            })
+            .collect();
+        for (var_name, alloc_info) in self.one_name_per_block(leaking) {
             {
                 violations.push(RuleViolation {
                     rule_id: "MEM31-C".to_string(),

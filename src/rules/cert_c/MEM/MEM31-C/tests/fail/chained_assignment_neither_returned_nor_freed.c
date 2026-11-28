@@ -2,11 +2,12 @@
  * Rule: MEM31-C
  * Source: synthetic
  * Status: FAIL - A block shared by a chained assignment is never freed
- * Expect: count=3
+ * Expect: count=1
  *
  * `first = last = key` gives the block to both names, but nothing frees
- * or returns it under any of them. It is reported under each name that
- * holds it, as `last = key; first = last;` is.
+ * or returns it under any of them. It is one block, so it is reported
+ * once, under `key`, the name it was allocated into, as
+ * `last = key; first = last;` is.
  */
 #include <stdlib.h>
 

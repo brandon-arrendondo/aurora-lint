@@ -5,8 +5,9 @@
  * Description: One block declares `static char *q`; a sibling block copies
  * its own allocation into an automatic `q` and drops `p`. The copy is
  * judged by the `q` it stores into, which is automatic, so the block leaks
- * at the return. The other block's `static q` does not hold it.
- * Expect: count=3
+ * at the return. The other block's `static q` does not hold it. `p` and
+ * `q` hold one block, so it is reported once at its allocation.
+ * Expect: count=2
  */
 #include <stdlib.h>
 #include <string.h>
