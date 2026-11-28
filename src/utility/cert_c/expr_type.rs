@@ -862,9 +862,21 @@ pub fn declared_type(ident: &Node, source: &str, env: &TypeEnv) -> Option<CType>
         }
         (None, None) => ast_utils::resolve_identifier_declarator(ident, name, source)?,
     };
-    // A declarator with no pointer, array or function level leaves the
-    // specifier type; an unknown specifier leaves it unknown.
-    apply_declarator(classify_specifiers(&decl, source, env), &declarator)
+    declaration_type(&decl, &declarator, source, env)
+}
+
+/// The type `declaration` gives the name `declarator` declares, for a caller
+/// that has already resolved an identifier to them
+/// ([`ast_utils::resolve_identifier_declarator`]). A declarator with no
+/// pointer, array or function level leaves the specifier type; an unknown
+/// specifier leaves it unknown.
+pub fn declaration_type(
+    declaration: &Node,
+    declarator: &Node,
+    source: &str,
+    env: &TypeEnv,
+) -> Option<CType> {
+    apply_declarator(classify_specifiers(declaration, source, env), declarator)
 }
 
 /// The type of the function this file DEFINES under the callee's name, for a

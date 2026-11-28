@@ -2079,6 +2079,10 @@ pub(crate) struct LibraryCalls<'a> {
     /// The integer constant expression test for the file, built on first
     /// use from `constant_tables`.
     constants: Option<ConstantReader<'a>>,
+    /// The file's scopes, which resolve an identifier to its declaration
+    /// through an index of the tree built on the first resolution
+    /// ([`Self::file_scope_object_type`]); `None` where no tree was given.
+    scopes: Option<crate::utility::cert_c::ast_utils::ScopeDeclarations<'a>>,
 }
 
 /// What a `sqrt` operand's integer constant expression test is built
@@ -2179,15 +2183,23 @@ impl<'a> LibraryCalls<'a> {
         source: &str,
         macros: &MacroConstantMap,
     ) -> Option<VarType> {
+        use crate::utility::cert_c::ast_utils;
         let env = self.types.as_ref()?;
         let name = get_text(ident, source);
-        let (decl, _) =
-            crate::utility::cert_c::ast_utils::resolve_identifier_declarator(ident, &name, source)?;
-        if decl.kind() != "declaration" || !crate::utility::cert_c::ast_utils::at_file_scope(&decl)
+        // Resolved once, through the file's index where `ident` is in it.
+        let (decl, declarator) = match self
+            .scopes
+            .as_ref()
+            .and_then(|s| s.resolve_identifier_declarator_indexed(ident, &name, source))
         {
+            Some(resolved) => resolved?,
+            None => ast_utils::resolve_identifier_declarator(ident, &name, source)?,
+        };
+        if decl.kind() != "declaration" || !ast_utils::at_file_scope(&decl) {
             return None;
         }
-        let ty = crate::utility::cert_c::expr_type::declared_type(ident, source, env)?;
+        let ty =
+            crate::utility::cert_c::expr_type::declaration_type(&decl, &declarator, source, env)?;
         operand_var_type(&ty, macros)
     }
 
@@ -2274,6 +2286,10 @@ impl<'a> LibraryCalls<'a> {
             types: Some(crate::utility::cert_c::expr_type::TypeEnv::visible(
                 visible, facts,
             )),
+            scopes: root
+                .parent()
+                .is_none()
+                .then(|| crate::utility::cert_c::ast_utils::ScopeDeclarations::indexed(*root)),
             constants: Some(ConstantReader {
                 root: *root,
                 source,
@@ -2292,6 +2308,7 @@ impl<'a> LibraryCalls<'a> {
             facts,
             types: None,
             constants: None,
+            scopes: None,
         }
     }
 
