@@ -2,6 +2,7 @@
  * Rule: INT31-C
  * Source: synthetic
  * Status: PASS - A Win32 type name has the sign the file's own #define gives it
+ * Settings: data_model=lp64
  *
  * After `#define DWORD int` a `DWORD` is an int, so `(int)v` converts an
  * int to an int; reading the SDK's unsigned `DWORD` reported it as an
@@ -9,12 +10,13 @@
  * widening it to `unsigned long long` keeps its sign. A macro whose body
  * is a number (`#define WORD 16`) defines no type and is not read as one.
  *
- * Where more than one reading of a name is in force, every one has to agree
- * on its sign. Under `#ifdef` / `#else` arms that define `HANDLE_T` as
- * `int` in one and `unsigned int` in the other, and under an `#ifdef` with
- * no `#else` that defines `ULONG` as `int` while a build without the flag
- * keeps the SDK's unsigned `ULONG`, the sign is not known, and neither
- * conversion is reported.
+ * Where more than one reading of a name is in force, each is a build, and
+ * a conversion is silent only where every build that compiles it keeps the
+ * sign. `UINT_T` is unsigned in both arms of its `#ifdef` / `#else`, so
+ * widening it to `size_t` keeps its sign in either build. `ULONG` is `int`
+ * only under `#ifdef SIGNED_ULONG`, and its use sits under
+ * `#ifndef SIGNED_ULONG`: every build that compiles the use keeps the
+ * SDK's unsigned `ULONG`, so widening it keeps its sign too.
  */
 
 #include <stddef.h>
@@ -38,22 +40,24 @@ int width(void)
     return WORD;
 }
 
-#ifdef SIGNED_HANDLES
-#define HANDLE_T int
+#ifdef NARROW_UINT
+#define UINT_T unsigned int
 #else
-#define HANDLE_T unsigned int
+#define UINT_T unsigned long
 #endif
 
-int either_handle(HANDLE_T v)
+size_t either_width(UINT_T v)
 {
-    return (int)v;
+    return (size_t)v;
 }
 
 #ifdef SIGNED_ULONG
 #define ULONG int
 #endif
 
-size_t maybe_signed(ULONG v)
+#ifndef SIGNED_ULONG
+size_t never_signed(ULONG v)
 {
     return (size_t)v;
 }
+#endif
