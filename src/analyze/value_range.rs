@@ -77,7 +77,7 @@ pub struct RangeAnalysisResult {
     /// The type of each constant name the analysis read as an operand
     /// ([`ConstantTypes`]), for the intra-block replays, which have no
     /// [`LibraryCalls`], to read it the same way.
-    constant_types: Arc<HashMap<String, Option<VarType>>>,
+    constant_types: Arc<OperandTypes>,
     /// Entry ranges for each block (after joining predecessors + edge refinement).
     pub block_entry_ranges: HashMap<BlockId, RangeMap>,
     /// Exit ranges for each block (after transfer function).
@@ -729,14 +729,15 @@ fn convert_to_type_range(range: ValueRange, vt: &VarType) -> ValueRange {
 
 /// The type in which `expr`'s arithmetic is performed (C11 6.3.1.1p2,
 /// 6.3.1.8), as far as the scan knows its operands' types: a local's or a
-/// parameter's declared type, an enumerator's or a constant macro's type
-/// (`type_of`, [`typed_operand`]), the target of a cast that keeps every
-/// value of its operand's type, an unsuffixed constant `int` holds, each
-/// promoted, and each binary `+ - * / %` brought to the common type of its
-/// sides. `None` where a width is left open, or an operand's type is not
-/// one of those: a suffixed literal, a file-scope object, a call, a member
-/// or element access, and the operands of `<<`, `>>`, the bitwise
-/// operators and `?:`, which are not typed here.
+/// parameter's declared type, an enumerator's, a constant macro's or a
+/// file-scope object's type (`type_of`, [`typed_operand`]), the target of a
+/// cast that keeps every value of its operand's type, an unsuffixed
+/// constant `int` holds, each promoted; each binary `+ - * / % & | ^`
+/// brought to the common type of its sides, a shift to its left operand's
+/// type, and a comparison, `&&`, `||` or `!` an `int`. `None` where a width
+/// is left open, or an operand's type is not one of those: a suffixed
+/// literal, a call, a member or element access, a `?:`, and a name declared
+/// in the function whose type the analysis does not record.
 ///
 /// A signed target whose right-hand side is computed in that same type leaves
 /// the type's range only by overflowing (undefined, C11 6.5p5, and reported as
@@ -755,6 +756,10 @@ fn arithmetic_type(
     if int_bits == 0 {
         return None;
     }
+    let int = VarType {
+        is_signed: true,
+        bit_width: int_bits,
+    };
     let promote = |t: VarType| promoted(t, int_bits);
     let recurse = |n: &Node| arithmetic_type(n, source, macros, type_of);
     match expr.kind() {
@@ -769,18 +774,11 @@ fn arithmetic_type(
             {
                 return None;
             }
-            let int = VarType {
-                is_signed: true,
-                bit_width: int_bits,
-            };
             let value = const_eval::try_evaluate_range(expr, source, macros, &VarRangeMap::new())?;
             let bounds = int.full_range();
             (value.min >= bounds.min && value.max <= bounds.max).then_some(int)
         }
-        "char_literal" => Some(VarType {
-            is_signed: true,
-            bit_width: int_bits,
-        }),
+        "char_literal" => Some(int),
         "cast_expression" => {
             let target = expr.child_by_field_name("type")?;
             if target.child_by_field_name("declarator").is_some() {
@@ -805,26 +803,25 @@ fn arithmetic_type(
                 None
             }
         }
-        "unary_expression" => {
-            if !matches!(
-                expr.child_by_field_name("operator").map(|o| o.kind()),
-                Some("-" | "+")
-            ) {
-                return None;
+        "unary_expression" => match expr.child_by_field_name("operator")?.kind() {
+            // `!e` is an `int` 0 or 1 (C11 6.5.3.3p5).
+            "!" => Some(int),
+            "-" | "+" | "~" => recurse(&expr.child_by_field_name("argument")?),
+            _ => None,
+        },
+        "binary_expression" => match expr.child_by_field_name("operator")?.kind() {
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+                let left = recurse(&expr.child_by_field_name("left")?)?;
+                let right = recurse(&expr.child_by_field_name("right")?)?;
+                Some(common_type(left, right))
             }
-            recurse(&expr.child_by_field_name("argument")?)
-        }
-        "binary_expression" => {
-            if !matches!(
-                expr.child_by_field_name("operator").map(|o| o.kind()),
-                Some("+" | "-" | "*" | "/" | "%")
-            ) {
-                return None;
-            }
-            let left = recurse(&expr.child_by_field_name("left")?)?;
-            let right = recurse(&expr.child_by_field_name("right")?)?;
-            Some(common_type(left, right))
-        }
+            // A shift has its promoted left operand's type (6.5.7p3).
+            "<<" | ">>" => recurse(&expr.child_by_field_name("left")?),
+            // A comparison or a logical operator is an `int` 0 or 1
+            // (6.5.8p6, 6.5.9p3, 6.5.13p3, 6.5.14p3).
+            "<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||" => Some(int),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -842,6 +839,38 @@ fn promoted(t: VarType, int_bits: u32) -> Option<VarType> {
     }
 }
 
+/// An integer operand's type `ty` as signedness and width, promoted (C11
+/// 6.3.1.1p2): a type of lower rank than `int` is an `int`, and an
+/// enumeration is one too (6.7.2.2p3). `None` for any other type, and
+/// where a width is open.
+fn operand_var_type(
+    ty: &crate::utility::cert_c::expr_type::CType,
+    macros: &MacroConstantMap,
+) -> Option<VarType> {
+    use crate::utility::cert_c::data_model::Rank;
+    use crate::utility::cert_c::expr_type::{CType, Sign};
+    let int = (true, declared_width("int", macros));
+    let (is_signed, bit_width) = match ty {
+        CType::Enum => int,
+        CType::Int { sign, rank } => match rank {
+            Rank::Bool | Rank::Char | Rank::Short => int,
+            Rank::Int => (*sign == Sign::Signed, declared_width("int", macros)),
+            Rank::Long => (*sign == Sign::Signed, declared_width("long", macros)),
+            Rank::LongLong => (*sign == Sign::Signed, declared_width("long long", macros)),
+        },
+        CType::IntOfWidth {
+            sign,
+            max_bits: Some(bits),
+            ..
+        } => (*sign == Sign::Signed, *bits),
+        _ => return None,
+    };
+    (bit_width != 0).then_some(VarType {
+        is_signed,
+        bit_width,
+    })
+}
+
 /// The type of the constant the identifier `ident` names, as an operand
 /// ([`LibraryCalls::constant_var_type`]).
 trait ConstantTypes {
@@ -853,11 +882,21 @@ trait ConstantTypes {
     ) -> Option<VarType>;
 }
 
-/// The file's constant reader, recording each name's answer for the
-/// replays ([`RangeAnalysisResult::constant_types`]).
+/// The operand types the analysis read beyond the function's own
+/// variables ([`ConstantTypes`]): a constant's by its name, and a
+/// file-scope object's by the occurrence it was read at, since a name
+/// another function declares again resolves elsewhere.
+#[derive(Default)]
+struct OperandTypes {
+    by_name: HashMap<String, Option<VarType>>,
+    by_site: HashMap<usize, Option<VarType>>,
+}
+
+/// The file's constant reader, recording each answer for the replays
+/// ([`RangeAnalysisResult::constant_types`]).
 struct RecordingConstants<'l, 'a> {
     library: &'l LibraryCalls<'a>,
-    seen: std::cell::RefCell<HashMap<String, Option<VarType>>>,
+    seen: std::cell::RefCell<OperandTypes>,
 }
 
 impl ConstantTypes for RecordingConstants<'_, '_> {
@@ -868,34 +907,51 @@ impl ConstantTypes for RecordingConstants<'_, '_> {
         macros: &MacroConstantMap,
     ) -> Option<VarType> {
         let name = get_text(ident, source);
-        if let Some(known) = self.seen.borrow().get(name.as_str()) {
+        let cached = self.seen.borrow().by_name.get(name.as_str()).cloned();
+        let constant = cached.unwrap_or_else(|| {
+            let ty = self.library.constant_var_type(ident, macros);
+            self.seen
+                .borrow_mut()
+                .by_name
+                .insert(name.to_string(), ty.clone());
+            ty
+        });
+        if constant.is_some() {
+            return constant;
+        }
+        let site = ident.start_byte();
+        if let Some(known) = self.seen.borrow().by_site.get(&site) {
             return known.clone();
         }
-        let ty = self.library.constant_var_type(ident, macros);
-        self.seen.borrow_mut().insert(name.to_string(), ty.clone());
+        let ty = self.library.file_scope_object_type(ident, source, macros);
+        self.seen.borrow_mut().by_site.insert(site, ty.clone());
         ty
     }
 }
 
-/// The answers the analysis recorded, by name: what a replay reads.
-impl ConstantTypes for HashMap<String, Option<VarType>> {
+/// The answers the analysis recorded: what a replay reads.
+impl ConstantTypes for OperandTypes {
     fn constant_type_of(
         &self,
         ident: &Node,
         source: &str,
         _macros: &MacroConstantMap,
     ) -> Option<VarType> {
-        self.get(get_text(ident, source).as_str())
+        self.by_name
+            .get(get_text(ident, source).as_str())
             .cloned()
             .flatten()
+            .or_else(|| self.by_site.get(&ident.start_byte()).cloned().flatten())
     }
 }
 
 /// The type of the identifier `ident` as an operand: a local's or a
-/// parameter's declared type, or, for an enumerator or an object-like macro
+/// parameter's declared type; for an enumerator or an object-like macro
 /// that names a constant, the constant's type
-/// ([`LibraryCalls::constant_var_type`]). `None` for anything else, such as
-/// a file-scope object, whose type VRA does not record.
+/// ([`LibraryCalls::constant_var_type`]); or a file-scope object's declared
+/// type ([`LibraryCalls::file_scope_object_type`]). `None` for anything
+/// else, such as a name declared in the function whose type VRA does not
+/// record.
 fn typed_operand(
     ident: &Node,
     source: &str,
@@ -2104,34 +2160,35 @@ impl<'a> ConstantReader<'a> {
 impl<'a> LibraryCalls<'a> {
     /// The type of the integer constant `node` names, an enumerator or an
     /// object-like macro ([`ConstantReader::constant_type`]), as signedness
-    /// and width: an enumerator is an `int` (C11 6.7.2.2p3), and a macro has
-    /// its replacement's type, `10u` unsigned. `None` where no constant
-    /// reader was built or the width is open.
+    /// and width ([`operand_var_type`]): an enumerator is an `int` (C11
+    /// 6.7.2.2p3), and a macro has its replacement's type, `10u` unsigned.
+    /// `None` where no constant reader was built or the width is open.
     fn constant_var_type(&self, node: &Node, macros: &MacroConstantMap) -> Option<VarType> {
-        use crate::utility::cert_c::data_model::Rank;
-        use crate::utility::cert_c::expr_type::{CType, Sign};
         let ty = self.constants.as_ref()?.constant_type(node, self.facts)?;
-        let (is_signed, bit_width) = match ty {
-            CType::Enum => (true, declared_width("int", macros)),
-            CType::Int { sign, rank } => {
-                let spelling = match rank {
-                    Rank::Long => "long",
-                    Rank::LongLong => "long long",
-                    _ => "int",
-                };
-                (sign == Sign::Signed, declared_width(spelling, macros))
-            }
-            CType::IntOfWidth {
-                sign,
-                max_bits: Some(bits),
-                ..
-            } => (sign == Sign::Signed, bits),
-            _ => return None,
-        };
-        (bit_width != 0).then_some(VarType {
-            is_signed,
-            bit_width,
-        })
+        operand_var_type(&ty, macros)
+    }
+
+    /// The type of the object the identifier `ident` names, where its
+    /// declaration is at file scope (`static const int K = 4;`), as
+    /// [`operand_var_type`] reads it. `None` for a name declared in a
+    /// function, whose type the function's own analysis records or leaves
+    /// out, and where no type environment was built.
+    fn file_scope_object_type(
+        &self,
+        ident: &Node,
+        source: &str,
+        macros: &MacroConstantMap,
+    ) -> Option<VarType> {
+        let env = self.types.as_ref()?;
+        let name = get_text(ident, source);
+        let (decl, _) =
+            crate::utility::cert_c::ast_utils::resolve_identifier_declarator(ident, &name, source)?;
+        if decl.kind() != "declaration" || !crate::utility::cert_c::ast_utils::at_file_scope(&decl)
+        {
+            return None;
+        }
+        let ty = crate::utility::cert_c::expr_type::declared_type(ident, source, env)?;
+        operand_var_type(&ty, macros)
     }
 
     /// Whether the comparison `comparison` converts the signed variable

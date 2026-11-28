@@ -1249,14 +1249,21 @@ actually consumes:
   range of `e` when `x`'s type holds it, and otherwise the type's whole
   range: a conversion past a signed type's bounds is implementation-defined
   and an unsigned one wraps, so saturating at the bound would read `x = u`
-  for an unsigned `u` as non-negative. Arithmetic on the variable still
-  saturates, which keeps loops a fixed point, and so does storing into a
-  signed variable an `e` computed in that same type (`arithmetic_type`,
-  the promoted and usually converted type of `e`'s operands, as far as
-  VRA knows them): `y = -y` after `y < 0` overflows only at `INT_MIN`,
-  which is undefined, so `y` stays non-negative, while `x = a * 2` for a
+  for an unsigned `u` as non-negative. Storing into a signed variable an
+  `e` computed in that same type saturates instead (`arithmetic_type`, the
+  promoted and usually converted type of `e`'s operands, as far as VRA
+  knows them): `y = -y` after `y < 0` overflows only at `INT_MIN`, which
+  is undefined, so `y` stays non-negative, while `x = a * 2` for a
   `long a`, `x = u * 2u`, and a `short` sum stored back in a `short` are
-  conversions.
+  conversions. A compound assignment `x OP= e` is read as `x = x OP e`,
+  computed in the common type of `x` and `e`: `x += 1` saturates and
+  `x += u` converts. An operand's type is a local's or a parameter's, a
+  named constant's (an enumerator is an `int`, a macro has its
+  replacement's type, `10u` unsigned) or a file-scope object's; the
+  bitwise operators take the common type of their sides, a shift its left
+  operand's, and a comparison or `!` is an `int`. An operand of unknown
+  type (a call, a member, a `?:`) leaves `e`'s type unknown, which reads
+  as a conversion.
 - A file-scope object's range does not survive what may write it unseen
   (`nonzero_facts::FileScopeFacts`): a call to a function that is not a
   library function widens it (a `static` one only when another function

@@ -1861,7 +1861,7 @@ pub fn names_enumerator_in_scope<'a>(
 /// `}`), so a stranded `get(*ctx)(1);` would read as declaring `ctx`. That
 /// takes the exact `f(*p)(x)` call shape as well, and a real file-scope
 /// `declaration` of the name still wins ([`file_scope_binder`]).
-fn at_file_scope(stmt: &Node) -> bool {
+pub(crate) fn at_file_scope(stmt: &Node) -> bool {
     let mut node = *stmt;
     while let Some(parent) = node.parent() {
         match parent.kind() {
