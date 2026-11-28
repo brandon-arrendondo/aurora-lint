@@ -6,6 +6,7 @@ use crate::analyze::context::{ProjectContext, VisibleTypes};
 use crate::manifest::Severity;
 use crate::settings::{AnalysisSettings, IntFacts};
 use crate::utility::cert_c::ast_utils;
+use crate::utility::cert_c::declarator_utils;
 use crate::utility::cert_c::expr_type::{self, CType, Rank, TypeEnv};
 use crate::utility::cert_c::overflow_helpers;
 use crate::utility::cert_c::pointer_typing::{self, PointerFacts};
@@ -93,7 +94,6 @@ impl CertRule for Arr39C {
             facts: OnceCell::new(),
             env: OnceCell::new(),
             macros: OnceCell::new(),
-            defined_records: OnceCell::new(),
             variable_types: RefCell::new(HashMap::new()),
             byte_counts: RefCell::new(HashMap::new()),
             element_steps: RefCell::new(HashMap::new()),
@@ -118,8 +118,6 @@ struct OperandTypes<'a> {
     env: OnceCell<TypeEnv<'a>>,
     /// The file's object-like macros, with the offset of each `#define`.
     macros: OnceCell<HashMap<String, Vec<usize>>>,
-    /// The tags of the structs and unions this file defines with a body.
-    defined_records: OnceCell<HashSet<String>>,
     /// [`Arr39C::is_byte_count`]'s answers, by node id and hop depth.
     byte_counts: RefCell<HashMap<(usize, usize), bool>>,
     /// [`Self::steps_by_elements`]' answers, by node id.
@@ -291,31 +289,35 @@ impl<'a> OperandTypes<'a> {
                 max_bits: None,
                 ..
             }) => min_bits > 8,
-            Some(CType::Record(Some(tag))) => self.defines_record(&tag),
+            Some(CType::Record(Some(tag))) => self.defines_record(operand, &tag),
             Some(_) => true,
         }
     }
 
-    /// Whether a definition of the struct or union `tag` is visible: one the
-    /// project's field tables file (a struct, from this file or a header),
-    /// or a `struct`/`union` specifier with a body in this file.
-    fn defines_record(&self, tag: &str) -> bool {
-        self.visible.struct_field_shapes.contains_key(tag)
+    /// Whether a definition of the struct or union `tag` that `operand`'s
+    /// element type names is visible where that type is written (ADR-0006):
+    /// at `operand`'s declaration when it names an object, else at
+    /// `operand` itself. One in this file is found by scope
+    /// ([`declarator_utils::record_definitions_in_scope`]), so a same-named
+    /// tag defined inside another function's block does not complete it;
+    /// one only a header defines is found in the project's field tables,
+    /// which file every file-scope struct and union.
+    fn defines_record(&self, operand: &Node, tag: &str) -> bool {
+        let operand = Arr39C::unparenthesized(*operand);
+        let site = if operand.kind() == "identifier" {
+            ast_utils::resolve_identifier_declarator(
+                &operand,
+                ast_utils::get_node_text(&operand, self.source),
+                self.source,
+            )
+            .map_or(operand, |(declaration, _)| declaration)
+        } else {
+            operand
+        };
+        ["struct_specifier", "union_specifier"].iter().any(|kind| {
+            !declarator_utils::record_definitions_in_scope(&site, kind, tag, self.source).is_empty()
+        }) || self.visible.struct_field_shapes.contains_key(tag)
             || self.visible.struct_field_types.contains_key(tag)
-            || self
-                .defined_records
-                .get_or_init(|| {
-                    query::find_descendants_of_kinds(
-                        self.root,
-                        &["struct_specifier", "union_specifier"],
-                    )
-                    .into_iter()
-                    .filter(|s| s.child_by_field_name("body").is_some())
-                    .filter_map(|s| s.child_by_field_name("name"))
-                    .map(|n| ast_utils::get_node_text(&n, self.source).to_string())
-                    .collect()
-                })
-                .contains(tag)
     }
 
     /// Whether `operand` names an object its declaration gives `wchar_t`

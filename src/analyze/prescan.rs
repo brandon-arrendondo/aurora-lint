@@ -8035,7 +8035,7 @@ type FieldTable = HashMap<String, HashMap<String, String>>;
 
 /// Collect struct field types from struct definitions and typedefs.
 ///
-/// Handles three patterns:
+/// Handles three patterns, each also spelled with `union`:
 /// 1. `struct Name { type field; ... };`
 /// 2. `typedef struct { type field; ... } Name;`
 /// 3. `typedef struct Name { type field; ... } Name;` (or alias)
@@ -8066,7 +8066,7 @@ pub(crate) fn collect_struct_tables(
 ) {
     for child in node.child_nodes() {
         match child.kind() {
-            "struct_specifier" => {
+            "struct_specifier" | "union_specifier" => {
                 // Pattern 1: `struct Name { ... };` (top-level or inside declaration)
                 collect_from_struct_specifier(&child, source, struct_field_types, shapes);
             }
@@ -8078,7 +8078,7 @@ pub(crate) fn collect_struct_tables(
                 // Struct definitions can appear inside declarations:
                 // `struct Name { ... } var;`
                 for gc in child.child_nodes() {
-                    if gc.kind() == "struct_specifier" {
+                    if matches!(gc.kind(), "struct_specifier" | "union_specifier") {
                         collect_from_struct_specifier(&gc, source, struct_field_types, shapes);
                     }
                 }
@@ -8118,6 +8118,7 @@ fn collect_from_struct_specifier(
         // none of that one's members can answer for this one.
         shapes.insert(name.clone(), field_shapes);
         file_guarded_and_nested_member_shapes(&body, source, &name, shapes);
+        mark_union_members(node, &name, shapes);
     }
 }
 
@@ -8222,6 +8223,19 @@ fn member_declarations<'t>(body: &Node<'t>) -> Vec<Node<'t>> {
     out
 }
 
+/// A union's members all share its storage: its shape table files
+/// [`ANONYMOUS_UNION_KEY`] at the top level, as a struct's does for an
+/// anonymous union member, so a reader that assumes distinct members can
+/// tell they are not.
+fn mark_union_members(specifier: &Node, owner: &str, shapes: &mut FieldTable) {
+    if specifier.kind() == "union_specifier" {
+        shapes
+            .entry(owner.to_string())
+            .or_default()
+            .insert(ANONYMOUS_UNION_KEY.to_string(), "?".to_string());
+    }
+}
+
 /// Extract fields from a `type_definition` containing a struct specifier.
 /// Handles: `typedef struct [Name] { ... } Alias;`
 fn collect_from_typedef(
@@ -8234,7 +8248,7 @@ fn collect_from_typedef(
     let mut typedef_name = None;
 
     for child in node.child_nodes() {
-        if child.kind() == "struct_specifier" {
+        if matches!(child.kind(), "struct_specifier" | "union_specifier") {
             struct_spec = Some(child);
         }
         // The typedef alias is a type_identifier at the end
@@ -8269,6 +8283,7 @@ fn collect_from_typedef(
                     }
                     shapes.insert(alias.clone(), field_shapes);
                     file_guarded_and_nested_member_shapes(&body, source, &alias, shapes);
+                    mark_union_members(&spec, &alias, shapes);
                 }
             }
         }
