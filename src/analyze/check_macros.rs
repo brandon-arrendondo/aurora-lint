@@ -483,6 +483,7 @@ impl NameTimeline {
                     while let Some(i) =
                         top.filter(|&i| timeline.alternatives[i].arms.starts_with(&arms))
                     {
+                        count_timeline_step();
                         top = timeline.alternatives[i].below;
                     }
                     // An `#undef` in an arm leaves the name undefined in the
@@ -503,12 +504,14 @@ impl NameTimeline {
                     let mut kept = Vec::new();
                     let mut top = head;
                     while let Some(i) = top.filter(|&i| in_group(&timeline.alternatives[i])) {
+                        count_timeline_step();
                         kept.push(i);
                         top = timeline.alternatives[i].below;
                     }
                     while let Some(i) =
                         top.filter(|&i| timeline.alternatives[i].arms.starts_with(&arms))
                     {
+                        count_timeline_step();
                         top = timeline.alternatives[i].below;
                     }
                     for i in kept.into_iter().rev() {
@@ -811,6 +814,7 @@ impl ObjectMacroTimeline {
         let mut bodies = Vec::new();
         let mut raw = Vec::new();
         while let Some(i) = top {
+            count_timeline_step();
             let alternative = &timeline.alternatives[i];
             match &alternative.body {
                 Some(body) => {
@@ -1463,6 +1467,20 @@ thread_local! {
 pub(crate) fn take_in_force_walks() -> usize {
     IN_FORCE_WALKS.with(|n| n.replace(0))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// How many alternatives this thread's timelines visited, building a
+    /// name's stack and walking it in [`ObjectMacroTimeline::in_force`].
+    static TIMELINE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one alternative visited, in a test build; nothing otherwise.
+#[inline(always)]
+fn count_timeline_step() {
+    #[cfg(test)]
+    TIMELINE_STEPS.with(|n| n.set(n.get() + 1));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1803,14 +1821,14 @@ mod tests {
     }
 
     #[test]
-    fn many_conditional_definitions_are_read_in_bounded_time() {
+    fn many_conditional_definitions_are_read_in_bounded_work() {
         let mut src = String::new();
         for i in 0..20_000 {
             src.push_str(&format!(
                 "#ifdef Z{i}\n#define M K{i}\n#endif\nvoid g{i}(void) {{ f(M); }}\n"
             ));
         }
-        let start = std::time::Instant::now();
+        TIMELINE_STEPS.with(|n| n.set(0));
         let timeline = ObjectMacroTimeline::of(&src);
         let mut total = 0;
         for i in (0..20_000).step_by(1000) {
@@ -1820,11 +1838,11 @@ mod tests {
             total,
             (0..20_000).step_by(1000).map(|i| i + 1).sum::<usize>()
         );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
-            "{:?}",
-            start.elapsed()
-        );
+        // Building the stack pops nothing here (each arm is its own build),
+        // and a lookup visits what it returns plus the definition from
+        // before the file: no more than that, however many arms came before.
+        let lookups = (0..20_000).step_by(1000).count();
+        assert_eq!(TIMELINE_STEPS.with(|n| n.get()), total + lookups);
     }
 
     #[test]

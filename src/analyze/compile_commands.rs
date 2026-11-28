@@ -1135,6 +1135,8 @@ pub(crate) fn expand_response_files(argv: Vec<String>, base: &Path, msvc: bool) 
 /// UTF-8: a byte-order mark says which, and without one, NUL bytes in the
 /// odd positions give away UTF-16LE (no command-line text contains a NUL).
 fn read_response_file(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    RESPONSE_FILE_READS.with(|n| n.set(n.get() + 1));
     let bytes = std::fs::read(path).ok()?;
     let utf16 = |data: &[u8], from: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = data.chunks_exact(2).map(|c| from([c[0], c[1]])).collect();
@@ -1152,6 +1154,12 @@ fn read_response_file(path: &Path) -> Option<String> {
     }
     let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     String::from_utf8(rest.to_vec()).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many response files [`read_response_file`] read on this thread.
+    static RESPONSE_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -2104,14 +2112,16 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("a.rsp"), "/DA @b.rsp").unwrap();
         std::fs::write(dir.path().join("b.rsp"), "/DB @a.rsp").unwrap();
-        let started = std::time::Instant::now();
+        RESPONSE_FILE_READS.with(|n| n.set(0));
         let expanded = expand_response_files(
             argv(&["cl", "@self.rsp", "@a.rsp", "@self.rsp"]),
             dir.path(),
             true,
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(expanded, argv(&["cl", "/DSELF", "/DA", "/DB", "/DSELF"]));
+        // One read per argument on the command line, plus b.rsp: every
+        // reference to a file already open is cut before it is read.
+        assert_eq!(RESPONSE_FILE_READS.with(|n| n.get()), 4);
     }
 
     #[test]
