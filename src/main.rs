@@ -1188,6 +1188,7 @@ fn run() -> Result<i32> {
     let macro_gap_report = results.macro_gaps;
     let abandoned_rules = results.abandoned_rules;
     let not_converged = results.not_converged;
+    let bounds_reached = results.bounds_reached;
     let header_dependence = results.header_dependence;
     let coverage = results.coverage;
     let empty_selection = coverage.empty_selection(matches.get_flag("allow_empty"));
@@ -1285,6 +1286,7 @@ fn run() -> Result<i32> {
                 failures: &failures,
                 abandoned_rules: &abandoned_rules,
                 not_converged: &not_converged,
+                bounds_reached: &bounds_reached,
             },
             export::Headers {
                 report: Some(&include_report),
@@ -1363,6 +1365,10 @@ fn run() -> Result<i32> {
             "Warning: {what} did not converge {n} time(s); results there may be incomplete \
              (a known issue, see docs/error-handling.rst)"
         );
+    }
+
+    for message in &bounds_reached {
+        eprintln!("Warning: {message}");
     }
 
     // Scanning nothing shows nothing about the code, so it does not read as a

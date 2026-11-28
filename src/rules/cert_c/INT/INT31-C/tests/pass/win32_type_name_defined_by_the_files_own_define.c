@@ -16,7 +16,15 @@
  * widening it to `size_t` keeps its sign in either build. `ULONG` is `int`
  * only under `#ifdef SIGNED_ULONG`, and its use sits under
  * `#ifndef SIGNED_ULONG`: every build that compiles the use keeps the
- * SDK's unsigned `ULONG`, so widening it keeps its sign too.
+ * SDK's unsigned `ULONG`, so widening it keeps its sign too. So does a
+ * use under `#ifndef SIGNED_ULONG` inside a function declared outside any
+ * conditional: the build the declaration reads `ULONG` as `int` in never
+ * compiles the conversion.
+ *
+ * Two arms of one conditional are never compiled together, whatever the
+ * condition tests, so a `#define` in one arm makes nothing in another:
+ * `#if VER > 2` and its `#else`, an `||` or an `&&` condition and its
+ * `#else`, and an `#ifdef` and its `#elif`.
  */
 
 #include <stddef.h>
@@ -57,6 +65,51 @@ size_t either_width(UINT_T v)
 
 #ifndef SIGNED_ULONG
 size_t never_signed(ULONG v)
+{
+    return (size_t)v;
+}
+#endif
+
+size_t declared_outside_the_build(ULONG v)
+{
+#ifndef SIGNED_ULONG
+    return (size_t)v;
+#else
+    return 0;
+#endif
+}
+
+#if VER > 2
+#define DWORD_T int
+#else
+size_t in_the_else_arm(DWORD_T v)
+{
+    return (size_t)v;
+}
+#endif
+
+#if defined(WIDE_A) || defined(WIDE_B)
+#define WORD_T int
+#else
+size_t after_an_or(WORD_T v)
+{
+    return (size_t)v;
+}
+#endif
+
+#if defined(WIDE_A) && defined(WIDE_B)
+#define UINT int
+#else
+size_t after_an_and(UINT v)
+{
+    return (size_t)v;
+}
+#endif
+
+#ifdef WIDE_A
+#define USHORT int
+#elif defined(WIDE_B)
+size_t in_the_elif_arm(USHORT v)
 {
     return (size_t)v;
 }

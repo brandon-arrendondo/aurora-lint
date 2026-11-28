@@ -204,6 +204,13 @@ findings:
   past its time limit; hand-written operands nest a few levels, so 32 leaves
   ample room.
 
+INT31-C `MAX_CONFIGURATION_RUNS` = 16 is reported, not silent: it checks a
+function once per build of each type name whose `#define`s differ in the
+sign they give it (ADR-0010 D1), and a function with more builds than that
+is checked in the first 16 only. The scan names the file and the type names
+left out as a warning (`containment::bound_reached`), and the findings it
+made stand.
+
 Two rules slice text by byte offset and can panic on non-ASCII source:
 FIO17-C's 200-character window and ARR00-C's 50-character lookback. Under
 ADR-0017 that is now a reported rule failure, and each is a bug to fix.

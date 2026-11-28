@@ -12703,7 +12703,62 @@ fn int31_type_name_defined_by_an_included_header() {
     assert!(
         conditional[0]
             .1
-            .contains("in a build where an included header `#define`s `QWORD` as `int`"),
+            .contains("in a build where `cond.h`, included at line 2, `#define`s `QWORD` as `int`"),
         "{conditional:?}"
+    );
+
+    // A header included only under `#ifdef SIGNED_ULONG` makes nothing in a
+    // use under `#ifndef SIGNED_ULONG`, and is one more build where neither
+    // arm is taken.
+    let lines = |found: &[(u64, String)]| found.iter().map(|f| f.0).collect::<Vec<_>>();
+    let included_under = findings("cond_include.c");
+    assert_eq!(lines(&included_under), [16, 22], "{included_under:?}");
+    assert!(
+        included_under[0]
+            .1
+            .contains("`signed_ulong.h`, included at line 3, `#define`s `ULONG` as `int`"),
+        "{included_under:?}"
+    );
+
+    // A header takes effect from the line that includes it.
+    let below = findings("include_below.c");
+    assert_eq!(lines(&below), [12], "{below:?}");
+}
+
+/// One function converting more type names that differ between builds than
+/// INT31-C checks builds of in one function reports the builds it checked,
+/// and names, on stderr and in SARIF, the file and the names left out.
+#[test]
+fn int31_names_the_builds_past_its_cap() {
+    let project = fixtures().join("int31_build_cap");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.sarif");
+    let (code, _, stderr) = run_aurora_lint(&[
+        project.join("cap.c").to_str().unwrap(),
+        "--rules",
+        "INT31-C",
+        "--data-model",
+        "lp64",
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let warning = "INT31-C checked at most 16 builds per function in";
+    assert!(
+        stderr.contains(warning) && stderr.contains("conversions of T9 were not checked"),
+        "{stderr}"
+    );
+    let sarif: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let run = &sarif["runs"][0];
+    assert_eq!(run["results"].as_array().unwrap().len(), 8, "{run}");
+    let notes = run["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    assert!(
+        notes.iter().any(|n| n["level"] == "warning"
+            && n["descriptor"]["id"] == "aurora-lint/bound-reached"
+            && n["message"]["text"].as_str().unwrap().contains(warning)),
+        "{notes:?}"
     );
 }

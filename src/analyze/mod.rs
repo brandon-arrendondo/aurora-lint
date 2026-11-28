@@ -139,6 +139,10 @@ pub struct AnalysisResults {
     /// this scan, with how often ([`containment::not_converged`]): reported
     /// as warnings, not as an incomplete scan.
     pub not_converged: Vec<(String, u64)>,
+    /// What analyses left unchecked at a bound, one message each
+    /// ([`containment::bound_reached`]): reported as warnings, not as an
+    /// incomplete scan.
+    pub bounds_reached: Vec<String>,
     /// What `#include` resolution could and could not see
     /// ([`context::IncludeReport`]): reported, never a finding.
     pub include_report: std::sync::Arc<context::IncludeReport>,
@@ -350,6 +354,7 @@ pub fn analyze_project(
 
     // A fresh count of analyses that stop short (`containment::not_converged`).
     let _ = containment::take_not_converged();
+    let _ = containment::take_bounds_reached();
     let _ = containment::take_skipped();
 
     // Build-generated headers, recognised from what the user and the
@@ -660,6 +665,7 @@ pub fn analyze_project(
             failures,
             abandoned_rules,
             not_converged: containment::take_not_converged(),
+            bounds_reached: containment::take_bounds_reached(),
             include_report: include_report_split(&context, &context_for, &c_files),
             header_dependence,
             coverage,
@@ -780,6 +786,7 @@ pub fn analyze_project(
         failures,
         abandoned_rules,
         not_converged: containment::take_not_converged(),
+        bounds_reached: containment::take_bounds_reached(),
         include_report: include_report_split(&context, &context_for, &c_files),
         header_dependence,
         coverage,
@@ -2713,6 +2720,7 @@ mod tests {
             failures: vec![],
             abandoned_rules: vec![],
             not_converged: vec![],
+            bounds_reached: vec![],
             include_report: Default::default(),
             header_dependence: Default::default(),
             coverage: Default::default(),

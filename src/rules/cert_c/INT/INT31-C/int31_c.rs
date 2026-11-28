@@ -17,6 +17,7 @@ use crate::analyze::const_eval::{self, MacroConstantMap};
 use crate::analyze::context::SummaryLookup;
 use crate::analyze::context::{typedef_arms_in_reach, IncludeClosure, ProjectContext, ScopedTable};
 use crate::analyze::function_summary::{self, FunctionSummary};
+use crate::analyze::preproc_arms::PreprocArms;
 use crate::analyze::value_range::RangeAnalysisResult;
 use crate::analyze::vra_access;
 use crate::manifest::Severity;
@@ -76,18 +77,34 @@ pub struct Int31C {
     /// ([`Int31C::macro_reading`]).
     macro_timeline: RefCell<crate::analyze::check_macros::ObjectMacroTimeline>,
     /// Each object-like `#define` of the file, by name: its replacement
-    /// list, its line and the macro states its enclosing arms fix, which
-    /// say whether it can compile with a given line (ADR-0010 D4).
+    /// list and where it sits among the conditionals, which say whether it
+    /// can compile with a given line (ADR-0010 D4).
     define_sites: RefCell<HashMap<String, Vec<DefineSite>>>,
+    /// The file's own `#include` lines: the spelling each names, and where
+    /// it sits.
+    include_sites: RefCell<Vec<(String, Placement)>>,
+    /// What each header the file reaches leaves a type name `#define`d as,
+    /// by name, and through which of the file's `#include` lines: built
+    /// once per file, at the first name that asks ([`Self::header_defines`]).
+    header_defines: RefCell<Option<Arc<HeaderDefines>>>,
+    /// The file's conditionals' arms, which say when two lines are in
+    /// arms no build compiles together.
+    preproc_arms: RefCell<PreprocArms>,
+    /// The byte offset each line of the file starts at.
+    line_starts: RefCell<Vec<usize>>,
+    /// The lines each set of macro states rules out, per file.
+    dead_under: RefCell<HashMap<Vec<(String, bool)>, crate::analyze::dead_regions::DeadRegions>>,
     /// The build a configuration run reads ([`Self::macro_reading`]): a
     /// type name, and the definition of it the run takes, `None` for the
     /// build where none of its `#define`s applies.
     configuration: RefCell<Option<(String, Option<String>)>>,
-    /// The type names whose definitions disagree on their sign somewhere in
-    /// the file, with each definition a build may compile a use with: what
-    /// the configuration runs take, one at a time.
-    disagreeing:
-        RefCell<std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>>>,
+    /// The function being checked, by start byte.
+    current_function: Cell<Option<usize>>,
+    /// Per function (by start byte), the type names whose definitions
+    /// disagree on their sign at a use in it, with each definition a build
+    /// may compile the use with: what the configuration runs take, one at
+    /// a time.
+    disagreeing: RefCell<std::collections::BTreeMap<Option<usize>, Builds>>,
     /// The type names each file's `#define`s leave in force at its end,
     /// read for a name this file inherits from the headers it includes.
     type_macros_by_file: RefCell<
@@ -126,7 +143,13 @@ impl Int31C {
             file_typedef_arms: RefCell::default(),
             macro_timeline: RefCell::default(),
             define_sites: RefCell::default(),
+            include_sites: RefCell::default(),
+            header_defines: RefCell::default(),
+            preproc_arms: RefCell::default(),
+            line_starts: RefCell::default(),
+            dead_under: RefCell::default(),
             configuration: RefCell::default(),
+            current_function: Cell::new(None),
             disagreeing: RefCell::default(),
             type_macros_by_file: RefCell::default(),
             project_typedef_arms: RefCell::default(),
@@ -820,21 +843,69 @@ fn spelled_signedness(type_str: &str) -> Option<bool> {
 
 /// The spelling a type name is read as where the file's definitions of it
 /// in force disagree on its sign ([`Int31C::macro_reading`]): a name nothing
-/// defines, whose sign and width are unknown.
+/// defines, whose sign and width are unknown. A finding whose message names
+/// it was read through no build, and is dropped ([`Int31C::check`]).
 const DEFINITIONS_DISAGREE: &str = "__aurora_lint_definitions_disagree";
 
-/// The most configuration runs one file gets ([`Int31C::check_configurations`]).
+/// The most configuration runs one function gets
+/// ([`Int31C::check_configurations`]); the builds past it are named in a
+/// warning (ADR-0017).
 const MAX_CONFIGURATION_RUNS: usize = 16;
+
+/// Where a directive sits among the file's conditionals: its line, its
+/// byte offset, and the macro states its enclosing arms fix
+/// ([`crate::analyze::dead_regions::arm_assumptions`]).
+#[derive(Clone, Debug)]
+struct Placement {
+    /// Its line, from 1; 0 for a definition that applies from the top of
+    /// the file in every build (a forced include's).
+    line: usize,
+    byte: usize,
+    arms: Vec<(String, bool)>,
+    /// Whether some build skips it ([`crate::analyze::dead_regions::under_a_conditional`]).
+    conditional: bool,
+}
+
+impl Placement {
+    fn of(node: &Node, source: &str) -> Self {
+        Self {
+            line: node.start_position().row + 1,
+            byte: node.start_byte(),
+            arms: crate::analyze::dead_regions::arm_assumptions(node, source),
+            conditional: crate::analyze::dead_regions::under_a_conditional(node, source),
+        }
+    }
+
+    /// Applies from the top of the file in every build.
+    fn everywhere() -> Self {
+        Self {
+            line: 0,
+            byte: 0,
+            arms: Vec::new(),
+            conditional: false,
+        }
+    }
+}
+
+/// How a directive above a line stands with it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// Another arm of a conditional that holds the line: no build compiles
+    /// both ([`PreprocArms::exclusive`]).
+    Exclusive,
+    /// The macro states the directive's arms fix rule the line out
+    /// ([`crate::analyze::dead_regions::line_compiles_under`]), which reads
+    /// arms that test the same macro in two conditionals, and can misread.
+    ArmsDisagree,
+    /// Some build compiles both.
+    Compiles,
+}
 
 /// One object-like `#define` of the file ([`define_sites`]).
 struct DefineSite {
     /// The replacement list, trimmed.
     body: String,
-    /// Its line, from 1.
-    line: usize,
-    /// The macro states its enclosing arms fix
-    /// ([`crate::analyze::dead_regions::arm_assumptions`]).
-    arms: Vec<(String, bool)>,
+    at: Placement,
 }
 
 /// Every object-like `#define` under `root`, by name.
@@ -852,11 +923,56 @@ fn define_sites(root: &Node, source: &str) -> HashMap<String, Vec<DefineSite>> {
             .or_default()
             .push(DefineSite {
                 body: get_node_text(&value, source).trim().to_string(),
-                line: def.start_position().row + 1,
-                arms: crate::analyze::dead_regions::arm_assumptions(&def, source),
+                at: Placement::of(&def, source),
             });
     }
     sites
+}
+
+/// What one header leaves a type name `#define`d as, and where the file
+/// takes it in ([`Int31C::header_defines`]).
+struct HeaderDefine {
+    /// The header, a real path.
+    header: String,
+    left: crate::analyze::check_macros::MacroLeftInForce,
+    /// The file's own `#include` lines that reach the header: directly, or
+    /// through the headers those include. [`Placement::everywhere`] where it
+    /// is a forced include's, or reached by no `#include` line the file's
+    /// include edges show.
+    through: Vec<Placement>,
+}
+
+/// Each type name's [`HeaderDefine`]s.
+type HeaderDefines = HashMap<String, Vec<HeaderDefine>>;
+
+/// Type names, each with the builds a configuration run takes: a
+/// definition, or `None` for the build with none.
+type Builds = std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>>;
+
+/// The files `start` reaches through `layers` of the include graph, itself
+/// included.
+fn reached_from(layers: &[&HashMap<String, Vec<String>>], start: &str) -> HashSet<String> {
+    let mut seen: HashSet<String> = HashSet::from([start.to_string()]);
+    let mut stack = vec![start.to_string()];
+    while let Some(file) = stack.pop() {
+        for edges in layers {
+            for next in edges.get(&file).into_iter().flatten() {
+                if seen.insert(next.clone()) {
+                    stack.push(next.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// The byte offset where 1-based `line` starts, in a file whose lines
+/// start at `line_starts`.
+fn line_start(line_starts: &[usize], line: usize) -> usize {
+    line_starts
+        .get(line.saturating_sub(1))
+        .copied()
+        .unwrap_or(usize::MAX)
 }
 
 /// Whether two replacement lists are the same up to white space.
@@ -1053,11 +1169,39 @@ impl CertRule for Int31C {
         *self.macro_timeline.borrow_mut() =
             crate::analyze::check_macros::ObjectMacroTimeline::of(source);
         *self.define_sites.borrow_mut() = define_sites(node, source);
+        // The file's live, literal `#include` lines
+        // ([`ObjectMacroTimeline::includes`]), each where its directive sits.
+        let directives: HashMap<usize, Node> =
+            query::find_descendants_of_kind(*node, "preproc_include")
+                .into_iter()
+                .map(|include| (include.start_position().row + 1, include))
+                .collect();
+        *self.include_sites.borrow_mut() = self
+            .macro_timeline
+            .borrow()
+            .includes()
+            .iter()
+            .filter(|include| !include.computed)
+            .filter_map(|include| {
+                let directive = directives.get(&include.line)?;
+                Some((include.spelling.clone(), Placement::of(directive, source)))
+            })
+            .collect();
+        *self.header_defines.borrow_mut() = None;
+        *self.preproc_arms.borrow_mut() = PreprocArms::collect(node);
+        *self.line_starts.borrow_mut() = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        self.dead_under.borrow_mut().clear();
+        self.current_function.set(None);
         // The in-reach memo reads the file's arms, so it is reset with them.
         self.vocabulary_typedefs.borrow_mut().clear();
         *self.configuration.borrow_mut() = None;
         self.disagreeing.borrow_mut().clear();
         self.check_function(node, source, &mut violations);
+        // A finding read through the name of no build is no build's: the
+        // configuration runs report each build's own.
+        violations.retain(|v| !v.message.contains(DEFINITIONS_DISAGREE));
         self.check_configurations(node, source, &mut violations);
         violations
     }
@@ -1108,90 +1252,232 @@ impl Int31C {
         spelling
     }
 
-    /// What the headers this file's include closure holds leave the type
-    /// name `name` defined as by an object-like `#define`
-    /// ([`crate::analyze::check_macros::type_macros_left_in_force`]): their
-    /// bodies, and whether some build leaves one of them with the name as
-    /// it was before. `None` where no such header defines it, or the
-    /// closure is not known; a header the file does not include defines
-    /// nothing here (ADR-0006).
-    fn header_type_macro(&self, name: &str) -> Option<(Vec<String>, bool)> {
-        let by_file = Arc::clone(&self.type_macros_by_file.borrow());
-        if by_file.is_empty() {
-            return None;
+    /// What each header in this file's include closure leaves a type name
+    /// defined as by an object-like `#define`
+    /// ([`crate::analyze::check_macros::type_macros_left_in_force`]), by
+    /// name, and which of the file's own `#include` lines take it in. A
+    /// header the file does not include defines nothing here (ADR-0006).
+    /// Built once per file.
+    fn header_defines(&self) -> Arc<HeaderDefines> {
+        if let Some(built) = self.header_defines.borrow().as_ref() {
+            return Arc::clone(built);
         }
-        let closure = self.include_closure()?;
+        let built = Arc::new(self.find_header_defines());
+        *self.header_defines.borrow_mut() = Some(Arc::clone(&built));
+        built
+    }
+
+    fn find_header_defines(&self) -> HeaderDefines {
+        let by_file = Arc::clone(&self.type_macros_by_file.borrow());
+        let mut out: HeaderDefines = HashMap::new();
+        if by_file.is_empty() {
+            return out;
+        }
+        let Some(closure) = self.include_closure() else {
+            return out;
+        };
         let own = self
             .file_path
             .borrow()
             .as_deref()
             .map(crate::analyze::compile_commands::real_path);
-        let mut bodies = Vec::new();
-        let mut inherits = false;
-        let mut found = false;
+        let edges = self.include_edges.borrow();
+        let beyond = self.include_edges_beyond.borrow();
+        let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
+        // Each `#include` line of the file, with the files it reaches: the
+        // file's include edge whose path ends in the line's spelling, and
+        // everything that file includes.
+        let direct: Vec<&String> = own
+            .as_deref()
+            .into_iter()
+            .flat_map(|own| layers.iter().filter_map(move |e| e.get(own)))
+            .flatten()
+            .collect();
+        let sites = self.include_sites.borrow();
+        let reached: Vec<(HashSet<String>, &Placement)> = sites
+            .iter()
+            .filter_map(|(spelling, at)| {
+                let suffix = format!("/{spelling}");
+                let target = direct
+                    .iter()
+                    .find(|target| target.ends_with(&suffix) || **target == spelling)?;
+                Some((reached_from(&layers, target), at))
+            })
+            .collect();
         for (file, macros) in by_file.iter() {
             if own.as_deref() == Some(file.as_str()) || !closure.files.contains(file) {
                 continue;
             }
-            if let Some(left) = macros.get(name) {
-                found = true;
-                bodies.extend(left.bodies.iter().cloned());
-                inherits |= left.inherits;
+            let mut through: Vec<Placement> = reached
+                .iter()
+                .filter(|(files, _)| files.contains(file))
+                .map(|(_, at)| (*at).clone())
+                .collect();
+            if through.is_empty() {
+                through.push(Placement::everywhere());
+            }
+            for (name, left) in macros {
+                out.entry(name.clone()).or_default().push(HeaderDefine {
+                    header: file.clone(),
+                    left: left.clone(),
+                    through: through.clone(),
+                });
             }
         }
-        found.then_some((bodies, inherits))
+        out
     }
 
-    /// What the object-like `#define`s of the type name `name` make it on
-    /// `line`, the file's own ([`ObjectMacroTimeline::in_force`]): nothing before
-    /// the first definition, after an `#undef`, or where every definition in
-    /// force is something other than a type (`#define BYTE 8`); the body,
-    /// where exactly one definition is in force and no build reaches the
-    /// line without it. A definition whose arms cannot compile with the line
-    /// (`#ifdef X` / `#define DWORD int` / `#endif`, then a use under
-    /// `#ifndef X`) is not in force there ([`Self::compiles_with`]).
-    ///
-    /// Where several are, or a build may reach the line with the name as it
-    /// was before the file defined it, each is one build's reading, the
-    /// name's reading without the file's definitions one more. What the name
-    /// was before is what the headers its include closure holds leave it
-    /// defined as ([`Self::header_type_macro`]), where one does, and
-    /// otherwise its typedef or vocabulary reading; the closure is the whole
-    /// file's, so a header included below the line answers there too. Where
-    /// those readings agree on the sign, the name is read as before. Where
-    /// they do not, every build that compiles the use counts (ADR-0010 D1):
-    /// the first run reads the name as unknown and records the builds, and
-    /// [`Self::check_configurations`] runs the check again in each, so a
-    /// conversion that changes the sign in any one of them is reported.
+    /// How a directive at `at` stands with `line`, a line below it, in
+    /// the file `source` ([`Reach`]). The lines each set of macro states
+    /// rules out are worked out once per file.
+    fn reach_in(&self, at: &Placement, line: usize, source: &str) -> Reach {
+        let line_byte = line_start(&self.line_starts.borrow(), line);
+        if at.line > 0 && self.preproc_arms.borrow().exclusive(at.byte, line_byte) {
+            return Reach::Exclusive;
+        }
+        if at.arms.is_empty() {
+            return Reach::Compiles;
+        }
+        let mut cache = self.dead_under.borrow_mut();
+        let dead = cache.entry(at.arms.clone()).or_insert_with(|| {
+            let table: lang_parsing_substrate::PlatformAssumptions =
+                at.arms.iter().cloned().collect();
+            crate::analyze::dead_regions::DeadRegions::under(source, &table)
+        });
+        if dead.contains_line(line) {
+            Reach::ArmsDisagree
+        } else {
+            Reach::Compiles
+        }
+    }
+
+    /// What the headers the file has included above `line` leave the type
+    /// name `name` defined as, in builds that compile the line
+    /// ([`Self::header_defines`]): their bodies, and whether some build
+    /// reaches the line with the name as it was before any of them. `None`
+    /// where no such header defines it. A header takes effect from the
+    /// `#include` line that reaches it, in the builds that compile that
+    /// line: one included only under `#ifdef X` does not reach a use under
+    /// `#ifndef X`, and a header that can be left out is one more build
+    /// without its definition.
+    fn header_type_macro(
+        &self,
+        name: &str,
+        line: usize,
+        source: &str,
+    ) -> Option<(Vec<String>, bool)> {
+        let defines = self.header_defines();
+        let mut bodies = Vec::new();
+        let mut covered = false;
+        let mut found = false;
+        for define in defines.get(name).into_iter().flatten() {
+            let mut reaching = define
+                .through
+                .iter()
+                .filter(|at| at.line < line && self.reach_in(at, line, source) == Reach::Compiles)
+                .peekable();
+            if reaching.peek().is_none() {
+                continue;
+            }
+            found = true;
+            bodies.extend(define.left.bodies.iter().cloned());
+            covered |= !define.left.inherits && reaching.any(|at| !at.conditional);
+        }
+        found.then_some((bodies, !covered))
+    }
+
+    /// Every build's reading of the type name `name` on `line`, before the
+    /// readings are compared ([`Self::macro_reading`]): the replacement
+    /// lists in force there that can compile with the line, the file's own
+    /// ([`ObjectMacroTimeline::in_force`], [`Self::compiles_with`]) and,
+    /// where some build reaches the line without one of those, what the
+    /// headers it has included leave in force ([`Self::header_type_macro`]);
+    /// and whether some build reaches it with none of them, so the name
+    /// reads as its typedef or vocabulary type. Each list once, sorted.
     ///
     /// [`ObjectMacroTimeline::in_force`]: crate::analyze::check_macros::ObjectMacroTimeline::in_force
-    fn macro_reading(&self, name: &str, line: usize, source: &str) -> MacroReading {
-        if is_reserved_type_name(name) {
-            return MacroReading::None;
-        }
+    fn definitions_at(&self, name: &str, line: usize, source: &str) -> (Vec<String>, bool) {
         let in_force = self.macro_timeline.borrow().in_force(name, line);
-        let compiling: Vec<String> = in_force
+        let mut inherits = in_force.inherits;
+        let reaches: Vec<(&String, Reach)> = in_force
             .bodies
             .iter()
-            .filter(|b| self.compiles_with(name, b, line, source))
-            .cloned()
+            .map(|b| (b, self.compiles_with(name, b, line, source)))
             .collect();
-        // Where no definition can compile with the line and every build
-        // has one, the arms were misread: keep them all rather than guess.
-        let mut texts = if compiling.is_empty() && !in_force.inherits {
-            in_force.bodies.clone()
-        } else {
-            compiling
-        };
-        let mut inherits = in_force.inherits;
+        let mut texts: Vec<String> = reaches
+            .iter()
+            .filter(|(_, r)| *r == Reach::Compiles)
+            .map(|(b, _)| (*b).clone())
+            .collect();
+        if texts.is_empty() && !reaches.is_empty() {
+            if reaches.iter().any(|(_, r)| *r == Reach::ArmsDisagree) && !inherits {
+                // Every build has a definition and the macro states rule
+                // each one out: the arms were misread, so keep them all
+                // rather than guess.
+                texts = reaches
+                    .iter()
+                    .filter(|(_, r)| *r == Reach::ArmsDisagree)
+                    .map(|(b, _)| (*b).clone())
+                    .collect();
+            } else {
+                // Each sits in another arm of a conditional holding the
+                // line: the builds compiling the line have none of them.
+                inherits = true;
+            }
+        }
         if inherits {
-            if let Some((header_bodies, header_inherits)) = self.header_type_macro(name) {
+            if let Some((header_bodies, header_inherits)) =
+                self.header_type_macro(name, line, source)
+            {
                 texts.extend(header_bodies);
                 inherits = header_inherits;
             }
         }
         texts.sort();
         texts.dedup();
+        (texts, inherits)
+    }
+
+    /// The builds of the type name `name` on `line` a configuration run
+    /// takes: each definition there that reads as a type, and `None` for
+    /// the build with none of them where some build has none.
+    fn builds_at(&self, name: &str, line: usize, source: &str) -> Vec<Option<String>> {
+        let (texts, inherits) = self.definitions_at(name, line, source);
+        texts
+            .iter()
+            .filter(|b| crate::analyze::check_macros::reads_as_type_name(b))
+            .map(|b| Some(b.trim().to_string()))
+            .chain(inherits.then_some(None))
+            .collect()
+    }
+
+    /// What the object-like `#define`s of the type name `name` make it on
+    /// `line` ([`Self::definitions_at`]): nothing before the first
+    /// definition, after an `#undef`, or where every definition in force is
+    /// something other than a type (`#define BYTE 8`); the body, where
+    /// exactly one definition is in force and no build reaches the line
+    /// without it. A definition that cannot compile with the line is not in
+    /// force there: one in another arm of a conditional that holds the line
+    /// (`#ifdef X` / `#define DWORD int` / `#else` / a use), or in arms
+    /// whose macro states rule the line out (`#ifdef X` / `#define DWORD
+    /// int` / `#endif`, then a use under `#ifndef X`).
+    ///
+    /// Where several are, or a build may reach the line with the name as it
+    /// was before the file defined it, each is one build's reading, the
+    /// name's reading without the file's definitions one more. What the name
+    /// was before is what the headers included above the line leave it
+    /// defined as, where one does, and otherwise its typedef or vocabulary
+    /// reading. Where those readings agree on the sign, the name is read as
+    /// before. Where they do not, every build that compiles the use counts
+    /// (ADR-0010 D1): the first run reads the name as unknown and records
+    /// the builds, and [`Self::check_configurations`] runs the check again
+    /// in each, so a conversion that changes the sign in any one of them is
+    /// reported.
+    fn macro_reading(&self, name: &str, line: usize, source: &str) -> MacroReading {
+        if is_reserved_type_name(name) {
+            return MacroReading::None;
+        }
+        let (texts, inherits) = self.definitions_at(name, line, source);
         let bodies: Vec<Option<String>> = texts
             .iter()
             .map(|b| {
@@ -1239,58 +1525,80 @@ impl Int31C {
         }
         self.disagreeing
             .borrow_mut()
+            .entry(self.current_function.get())
+            .or_default()
             .entry(name.to_string())
             .or_default()
             .extend(builds);
         MacroReading::Replaced(DEFINITIONS_DISAGREE.to_string())
     }
 
-    /// Whether the definition of `name` as `body` can compile with `line`:
-    /// some `#define` of the file making it, above the line, sits in arms
-    /// whose macro states let the line survive
-    /// ([`crate::analyze::dead_regions::line_compiles_under`]). True for a
-    /// body no `#define` of the file spells, such as a header's.
-    fn compiles_with(&self, name: &str, body: &str, line: usize, source: &str) -> bool {
+    /// How the file's definitions of `name` as `body` stand with `line`:
+    /// the best [`Reach`] of any `#define` making it above the line.
+    /// [`Reach::Compiles`] for a body no `#define` of the file spells, such
+    /// as a header's.
+    fn compiles_with(&self, name: &str, body: &str, line: usize, source: &str) -> Reach {
         let sites = self.define_sites.borrow();
-        let mut spelling_it = sites
+        sites
             .get(name)
             .into_iter()
             .flatten()
-            .filter(|site| site.line < line && same_replacement(&site.body, body))
-            .peekable();
-        if spelling_it.peek().is_none() {
-            return true;
-        }
-        spelling_it
-            .any(|site| crate::analyze::dead_regions::line_compiles_under(source, line, &site.arms))
+            .filter(|site| site.at.line < line && same_replacement(&site.body, body))
+            .map(|site| self.reach_in(&site.at, line, source))
+            .max()
+            .unwrap_or(Reach::Compiles)
     }
 
     /// The first run read each type name whose definitions disagree on the
-    /// sign as unknown ([`Self::macro_reading`]). Run the check again once
-    /// per name and per build of it, reading the name as that build defines
-    /// it, and keep what a run finds at a position the others did not, with
-    /// a note naming the build. At most [`MAX_CONFIGURATION_RUNS`] runs: a
-    /// file past that many builds is reported in the first ones only.
+    /// sign as unknown ([`Self::macro_reading`]). Check each function that
+    /// reads one again, once per name and per build of it, reading the
+    /// name as that build defines it. A finding a run makes is kept where
+    /// that build compiles the finding's own line, at a position no other
+    /// run reported, with a note naming the build. At most
+    /// [`MAX_CONFIGURATION_RUNS`] runs per function; the builds past them
+    /// are named in a warning (ADR-0017).
     fn check_configurations(&self, node: &Node, source: &str, violations: &mut Vec<RuleViolation>) {
-        let builds = std::mem::take(&mut *self.disagreeing.borrow_mut());
-        if builds.is_empty() {
+        let by_function = std::mem::take(&mut *self.disagreeing.borrow_mut());
+        if by_function.is_empty() {
             return;
         }
+        let functions: HashMap<usize, Node> =
+            query::find_descendants_of_kind(*node, "function_definition")
+                .into_iter()
+                .map(|f| (f.start_byte(), f))
+                .collect();
         let mut seen: HashSet<(usize, usize)> =
             violations.iter().map(|v| (v.line, v.column)).collect();
-        let runs = builds
-            .iter()
-            .flat_map(|(name, alts)| alts.iter().map(move |alt| (name, alt)))
-            .take(MAX_CONFIGURATION_RUNS);
-        for (name, alt) in runs {
-            *self.configuration.borrow_mut() = Some((name.clone(), alt.clone()));
-            self.risky_vars_cache.borrow_mut().clear();
-            let mut found = Vec::new();
-            self.check_function(node, source, &mut found);
-            for mut v in found {
-                if seen.insert((v.line, v.column)) {
+        let mut dropped: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (function, builds) in &by_function {
+            let target = match function {
+                Some(start) => match functions.get(start) {
+                    Some(f) => *f,
+                    None => continue,
+                },
+                None => *node,
+            };
+            let runs: Vec<(&String, &Option<String>)> = builds
+                .iter()
+                .flat_map(|(name, alts)| alts.iter().map(move |alt| (name, alt)))
+                .collect();
+            for (name, _) in runs.iter().skip(MAX_CONFIGURATION_RUNS) {
+                dropped.insert(name.as_str());
+            }
+            for (name, alt) in runs.into_iter().take(MAX_CONFIGURATION_RUNS) {
+                *self.configuration.borrow_mut() = Some((name.clone(), alt.clone()));
+                self.risky_vars_cache.borrow_mut().clear();
+                let mut found = Vec::new();
+                self.check_function(&target, source, &mut found);
+                for mut v in found {
+                    if v.message.contains(DEFINITIONS_DISAGREE)
+                        || !self.builds_at(name, v.line, source).contains(alt)
+                        || !seen.insert((v.line, v.column))
+                    {
+                        continue;
+                    }
                     v.message
-                        .push_str(&self.build_note(name, alt.as_deref(), v.line));
+                        .push_str(&self.build_note(name, alt.as_deref(), v.line, source));
                     violations.push(v);
                 }
             }
@@ -1298,12 +1606,27 @@ impl Int31C {
         *self.configuration.borrow_mut() = None;
         self.disagreeing.borrow_mut().clear();
         self.risky_vars_cache.borrow_mut().clear();
+        if !dropped.is_empty() {
+            let file = self
+                .file_path
+                .borrow()
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let names: Vec<&str> = dropped.into_iter().collect();
+            crate::analyze::containment::bound_reached(format!(
+                "INT31-C checked at most {MAX_CONFIGURATION_RUNS} builds per function in {file}; \
+                 conversions of {} were not checked in the others",
+                names.join(", ")
+            ));
+        }
     }
 
     /// The build a configuration run's finding is about, for its message:
-    /// the line of the file's `#define` making `name` `body` nearest above
-    /// `line`, an included header's, or the build with no `#define` of it.
-    fn build_note(&self, name: &str, body: Option<&str>, line: usize) -> String {
+    /// the file's `#define` making `name` `body` nearest above `line` that
+    /// compiles with it, an included header's, or the build with no
+    /// `#define` of it.
+    fn build_note(&self, name: &str, body: Option<&str>, line: usize, source: &str) -> String {
         let Some(body) = body else {
             return format!(" (in a build where no `#define` of `{name}` applies)");
         };
@@ -1312,11 +1635,51 @@ impl Int31C {
             .get(name)
             .into_iter()
             .flatten()
-            .filter(|site| site.line < line && same_replacement(&site.body, body))
-            .map(|site| site.line)
-            .max();
-        match defined_at {
-            Some(at) => format!(" (in a build where `{name}` is `{body}`, `#define` at line {at})"),
+            .filter(|site| {
+                site.at.line < line
+                    && same_replacement(&site.body, body)
+                    && self.reach_in(&site.at, line, source) != Reach::Exclusive
+            })
+            .max_by_key(|site| (self.reach_in(&site.at, line, source), site.at.line))
+            .map(|site| site.at.line);
+        if let Some(at) = defined_at {
+            return format!(" (in a build where `{name}` is `{body}`, `#define` at line {at})");
+        }
+        let defines = self.header_defines();
+        let header = defines.get(name).into_iter().flatten().find_map(|define| {
+            define
+                .left
+                .bodies
+                .iter()
+                .any(|b| same_replacement(b, body))
+                .then(|| {
+                    define
+                        .through
+                        .iter()
+                        .filter(|at| {
+                            at.line < line && self.reach_in(at, line, source) == Reach::Compiles
+                        })
+                        .map(|at| at.line)
+                        .max()
+                        .map(|at| (define.header.as_str(), at))
+                })
+                .flatten()
+        });
+        match header {
+            Some((header, at)) => {
+                let file = std::path::Path::new(header)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| header.to_string());
+                if at == 0 {
+                    format!(" (in a build where `{file}` `#define`s `{name}` as `{body}`)")
+                } else {
+                    format!(
+                        " (in a build where `{file}`, included at line {at}, `#define`s `{name}` \
+                         as `{body}`)"
+                    )
+                }
+            }
             None => {
                 format!(" (in a build where an included header `#define`s `{name}` as `{body}`)")
             }
@@ -1325,7 +1688,13 @@ impl Int31C {
 
     fn check_function(&self, node: &Node, source: &str, violations: &mut Vec<RuleViolation>) {
         // Check for function definitions and analyze their bodies
-        for func_node in query::find_descendants_of_kind(*node, "function_definition") {
+        let functions = if node.kind() == "function_definition" {
+            vec![*node]
+        } else {
+            query::find_descendants_of_kind(*node, "function_definition")
+        };
+        for func_node in functions {
+            self.current_function.set(Some(func_node.start_byte()));
             if let Some(body) = func_node.child_by_field_name("body") {
                 // Track variable types and validated variables
                 let mut var_types: HashMap<String, String> = HashMap::new();
@@ -1342,6 +1711,7 @@ impl Int31C {
                 self.check_unsafe_conversions(&body, source, violations, &var_types);
             }
         }
+        self.current_function.set(None);
     }
 
     fn collect_var_types(
@@ -2821,6 +3191,13 @@ impl Int31C {
                 .cloned()
                 .or_else(|| self.project_typedef_arms.borrow().get(&core).cloned())
         });
+        // A name the file `#define`s itself, spelled where it is read, is
+        // read through those definitions where they apply and through the
+        // headers included above the line ([`Self::macro_reading`]); where
+        // none does, the project's definitions of it, the file's own among
+        // them wherever they sit, say nothing about the build. A typedef
+        // naming it is read through them as before.
+        let defined_here = reading.is_empty() && self.define_sites.borrow().contains_key(&core);
         // A typedef's own qualifiers (`typedef volatile unsigned long r_t;`)
         // change nothing about the integer type it names.
         let definitions: Vec<String> = match arms {
@@ -2828,6 +3205,7 @@ impl Int31C {
                 .iter()
                 .map(|arm| crate::analyze::prescan::unqualified_arm(arm).to_string())
                 .collect(),
+            None if defined_here => Vec::new(),
             None => self
                 .macro_definitions
                 .borrow()

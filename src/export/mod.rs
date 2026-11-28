@@ -27,6 +27,9 @@ pub struct Incomplete<'a> {
     /// Analyses known not to converge that stopped short, with how often:
     /// warnings, which leave the run successful.
     pub not_converged: &'a [(String, u64)],
+    /// What analyses left unchecked at a bound, one message each: warnings,
+    /// which leave the run successful.
+    pub bounds_reached: &'a [String],
 }
 
 /// What an empty selection is called wherever it is reported.

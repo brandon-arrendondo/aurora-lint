@@ -3,7 +3,7 @@
  * Source: synthetic
  * Status: FAIL - A conversion that changes the sign in any build that compiles it
  * Settings: data_model=lp64
- * Expect: count=3
+ * Expect: count=4
  *
  * Each definition of a type name a use can be compiled with is a build, and
  * every build counts. `ULONG` is `int` under `#ifdef SIGNED_ULONG` and the
@@ -13,6 +13,8 @@
  * and `unsigned int` in the other, so `(int)v` converts an unsigned value
  * to a signed type in the second. A use compiled only under
  * `#ifdef SIGNED_WORD` has `WORD` as `int` in every build that compiles it.
+ * A cast of a `BYTE_T` to `unsigned char` changes the sign in the build
+ * where it is `int`, and is reported as that build's conversion.
  */
 
 #include <stddef.h>
@@ -47,3 +49,14 @@ size_t signed_word(WORD v)
     return (size_t)v; /* Expect: here */
 }
 #endif
+
+#ifdef SIGNED_BYTE
+#define BYTE_T int
+#else
+#define BYTE_T unsigned int
+#endif
+
+unsigned char either_byte(BYTE_T v)
+{
+    return (unsigned char)v; /* Expect: here */
+}

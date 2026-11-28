@@ -472,6 +472,34 @@ pub fn not_converged(what: &'static str) {
     add_not_converged(&NotConverged::from([(what, 1)]));
 }
 
+/// An analysis stopped at a bound past which it checks no more, and what
+/// it left unchecked is known: `message` says which file, and what was not
+/// looked at. Findings already made stand and the run stays successful,
+/// but it is not silent: the scan prints each message once as a warning
+/// and writes it as a SARIF `warning` notification ([`take_bounds_reached`]).
+pub fn bound_reached(message: String) {
+    BOUNDS_REACHED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(message);
+}
+
+static BOUNDS_REACHED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+/// Each [`bound_reached`] message of this process, once, sorted; the set
+/// resets.
+pub fn take_bounds_reached() -> Vec<String> {
+    std::mem::take(
+        &mut *BOUNDS_REACHED
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+    .into_iter()
+    .collect()
+}
+
 /// [`not_converged`] counts, by analysis.
 pub type NotConverged = std::collections::BTreeMap<&'static str, u64>;
 

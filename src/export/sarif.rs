@@ -271,6 +271,13 @@ fn invocation(
             ) },
         })
     }));
+    notifications.extend(incomplete.bounds_reached.iter().map(|message| {
+        serde_json::json!({
+            "level": "warning",
+            "descriptor": { "id": "aurora-lint/bound-reached" },
+            "message": { "text": message },
+        })
+    }));
     // An excluded file an `#include` reached that is not source: a `note`,
     // since the user left it out, but the includer was analysed without it.
     notifications.extend(
