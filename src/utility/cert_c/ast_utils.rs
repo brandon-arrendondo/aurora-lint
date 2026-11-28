@@ -587,7 +587,7 @@ struct FunctionParameters<'a> {
 
 impl<'a> FunctionParameters<'a> {
     fn of(function: &Node<'a>, source: &str) -> Self {
-        let declarations: std::rc::Rc<[Node<'a>]> = find_function_declarator(function)
+        let declarations: std::rc::Rc<[Node<'a>]> = own_function_declarator(function)
             .and_then(|d| d.child_by_field_name("parameters"))
             .map(|params| {
                 params
@@ -2350,7 +2350,7 @@ pub fn find_parameter_declaration<'a>(
     name: &str,
     source: &str,
 ) -> Option<Node<'a>> {
-    let declarator = find_function_declarator(function_node)?;
+    let declarator = own_function_declarator(function_node)?;
     let params = declarator.child_by_field_name("parameters")?;
     params
         .child_nodes()
@@ -3493,7 +3493,7 @@ pub fn get_function_parameters(
     function_node: &Node,
     source: &str,
 ) -> Option<Vec<(String, String)>> {
-    let declarator = find_function_declarator(function_node)?;
+    let declarator = own_function_declarator(function_node)?;
     extract_parameters(&declarator, source)
 }
 
@@ -3512,7 +3512,12 @@ pub fn restrict_parameter_indices(root: &Node, source: &str) -> HashMap<String, 
         for child in node.child_nodes() {
             match child.kind() {
                 "function_definition" | "declaration" => {
-                    if let Some(declarator) = find_function_declarator(&child) {
+                    // A function's own list; failing that, a function
+                    // pointer's (`void (*fp)(int *restrict, int *restrict)`),
+                    // since a call through it is undefined the same way.
+                    let declarator = own_function_declarator(&child)
+                        .or_else(|| first_function_declarator(&child));
+                    if let Some(declarator) = declarator {
                         record_restrict_params(&declarator, source, out);
                     }
                 }
@@ -3571,17 +3576,29 @@ pub fn restrict_parameter_indices(root: &Node, source: &str) -> HashMap<String, 
     out
 }
 
-/// Find the `function_declarator` in a function's declarator subtree. For a
-/// function returning a non-pointer type it is a direct child of the
-/// `function_definition`; for a pointer-returning function (`char *
-/// name(...)`) it is nested one level deeper inside a `pointer_declarator`,
-/// which the previous direct-children-only scan missed entirely.
-fn find_function_declarator<'a>(function_node: &Node<'a>) -> Option<Node<'a>> {
-    for child in function_node.child_nodes() {
+/// The `function_declarator` that holds `function_node`'s own parameters:
+/// the one its declarator chain applies to the declared name
+/// ([`name_function_declarator`](crate::utility::cert_c::declarator_utils::name_function_declarator)),
+/// so a return type's derivations are seen through. `char *f(int n)` gives
+/// `(int n)`, and `int (*f(int n))(double)`, a function returning a function
+/// pointer, gives `(int n)` and not the returned pointer's `(double)`. `None`
+/// when the node's declarator does not declare a function.
+pub fn own_function_declarator<'a>(function_node: &Node<'a>) -> Option<Node<'a>> {
+    function_node
+        .child_by_field_name("declarator")
+        .and_then(|d| crate::utility::cert_c::declarator_utils::name_function_declarator(&d))
+}
+
+/// The first `function_declarator` among `node`'s children, looking inside
+/// `pointer_declarator`s: for a declaration of a function pointer, the
+/// pointed-to function's list. A function's own list is
+/// [`own_function_declarator`]'s.
+fn first_function_declarator<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    for child in node.child_nodes() {
         match child.kind() {
             "function_declarator" => return Some(child),
             "pointer_declarator" => {
-                if let Some(found) = find_function_declarator(&child) {
+                if let Some(found) = first_function_declarator(&child) {
                     return Some(found);
                 }
             }
@@ -3645,10 +3662,7 @@ fn extract_parameter_info(param_node: &Node, source: &str) -> Option<(String, St
 /// return type is a pointer (`char *f(int n)`) or a function pointer
 /// (`int (*f(int n))(double)`) has its parameters found.
 pub fn is_function_parameter(function_node: &Node, var_name: &str, source: &str) -> bool {
-    let Some(declarator) = function_node
-        .child_by_field_name("declarator")
-        .and_then(|d| crate::utility::cert_c::declarator_utils::name_function_declarator(&d))
-    else {
+    let Some(declarator) = own_function_declarator(function_node) else {
         return false;
     };
     let Some(param_list) = declarator.child_by_field_name("parameters") else {

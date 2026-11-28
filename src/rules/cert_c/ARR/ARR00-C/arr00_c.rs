@@ -22,7 +22,8 @@ use crate::manifest::Severity;
 use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils::{
     descendants_of_kinds_with, get_function_parameters, is_array_parameter_type,
-    is_function_parameter, is_inside_loop, is_pointer_type, is_write_context, tree_root,
+    is_function_parameter, is_inside_loop, is_pointer_type, is_write_context,
+    resolve_identifier_binding, tree_root, IdentifierBinding,
 };
 use crate::utility::cert_c::overflow_helpers::collect_variable_types;
 use crate::utility::cert_c::size_analysis::{
@@ -305,6 +306,20 @@ fn check_sizeof_misuse(node: &Node, function: Option<Node>, source: &str) -> Opt
     None
 }
 
+/// Whether the identifier `ident` refers to a parameter of `function`:
+/// resolved from the occurrence, so a local that shadows a parameter in an
+/// inner block (`{ int n = 3; a[n] = 0; }`) is the local (ADR-0006). A name
+/// the resolver binds nowhere is a parameter when the list names it, as an
+/// old-style list does (`int f(n) int n; {...}`).
+fn binds_parameter(ident: &Node, function: &Node, source: &str) -> bool {
+    let name = &source[ident.start_byte()..ident.end_byte()];
+    match resolve_identifier_binding(ident, name, source) {
+        Some(IdentifierBinding::Parameter(_)) => true,
+        Some(_) => false,
+        None => is_function_parameter(function, name, source),
+    }
+}
+
 fn check_if_array_parameter(
     identifier_node: &Node,
     sizeof_node: &Node,
@@ -423,12 +438,10 @@ fn check_vla_declaration(
     // For VLAs with variable size, check if the size variable was validated
     // This is a heuristic check - we look for the size identifier
     if size_node.kind() == "identifier" {
-        let size_var_name = size_text;
-
         // Check if this appears to be an unvalidated parameter or variable
         // Look for assignment of 0 or validation checks in the surrounding context
         if let Some(violation) =
-            check_vla_size_validation(node, function, size_var_name, source, text, &declarator)
+            check_vla_size_validation(node, function, &size_node, source, text, &declarator)
         {
             return Some(violation);
         }
@@ -440,11 +453,12 @@ fn check_vla_declaration(
 fn check_vla_size_validation(
     decl_node: &Node,
     function: Option<Node>,
-    size_var: &str,
+    size_node: &Node,
     source: &str,
     text: &TextIndex,
     declarator: &Node,
 ) -> Option<RuleViolation> {
+    let size_var = &source[size_node.start_byte()..size_node.end_byte()];
     // Look backwards in the source to find if size_var was assigned 0 or is unvalidated
     // First, try to find the containing function
     let function_node = function?;
@@ -482,7 +496,7 @@ fn check_vla_size_validation(
 
     // Check if it's a function parameter without validation
     // This is a simplified check - in production, we'd need more sophisticated analysis
-    if is_function_parameter(&function_node, size_var, source) {
+    if binds_parameter(size_node, &function_node, source) {
         // Check if there's a validation before the VLA
         if !has_size_validation_before(preceding_text, size_var) {
             let start_point = declarator.start_position();
@@ -1495,7 +1509,7 @@ fn check_subscript_bounds(
     }
 
     // Check if this is a function parameter (indicates it comes from caller without validation)
-    if is_function_parameter(&function_node, index_var, source) {
+    if binds_parameter(&index_node, &function_node, source) {
         // Check if there's bounds validation before this subscript
         if !has_bounds_validation(index_var, preceding_text) {
             let start_point = node.start_position();

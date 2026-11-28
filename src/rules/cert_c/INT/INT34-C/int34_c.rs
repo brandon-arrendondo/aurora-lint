@@ -1054,21 +1054,10 @@ impl Int34C {
 
     /// Find the parameter_list node within a function_definition.
     /// Traverses: function_definition → function_declarator → parameter_list
-    fn find_parameter_list<'a>(&self, func: &'a Node) -> Option<Node<'a>> {
-        for i in 0..func.child_count() {
-            if let Some(child) = func.child(i) {
-                if child.kind() == "function_declarator" {
-                    for j in 0..child.child_count() {
-                        if let Some(grandchild) = child.child(j) {
-                            if grandchild.kind() == "parameter_list" {
-                                return Some(grandchild);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+    /// The function's own parameter list, through a pointer or function
+    /// pointer return type.
+    fn find_parameter_list<'a>(&self, func: &Node<'a>) -> Option<Node<'a>> {
+        ast_utils::own_function_declarator(func)?.child_by_field_name("parameters")
     }
 
     /// Check if a declaration node declares `var_name` with an unsigned type.
