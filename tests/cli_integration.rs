@@ -12303,6 +12303,71 @@ fn con03_reads_a_typedef_an_including_file_sees_in_a_c_file_it_includes() {
 }
 
 #[test]
+fn dcl03_reads_a_cast_to_a_qualified_typedef_from_a_header_as_a_constant() {
+    // A cast to a qualified type is a cast to the unqualified one (C11
+    // 6.5.4), so `(ai_t)8 > 4` and `(vu_t)8 > 4` are integer constant
+    // expressions whichever qualifier the header's typedef gives the type,
+    // and each assert is reported.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("ai.h"),
+        "typedef _Atomic int ai_t;\ntypedef volatile unsigned vu_t;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("use.c"),
+        "#include <assert.h>\n#include \"ai.h\"\n\nvoid check(void) {\n\
+         \x20   assert((ai_t)8 > 4);\n    assert((vu_t)8 > 4);\n}\n",
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run_aurora_lint(&["--rules", "DCL03-C", src.to_str().unwrap()]);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| l.contains("DCL03-C:"))
+        .collect();
+    assert!(lines.iter().any(|l| l.contains("use.c:5:")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("use.c:6:")), "{lines:?}");
+}
+
+#[test]
+fn int12_reads_a_qualified_typedef_of_int_from_a_header_as_plain_int() {
+    // `vword` is a `volatile int` defined in a header: a qualifier leaves
+    // the bit-field's type a plain `int`, so it is reported as the
+    // unqualified `word` is. `uword` is unsigned and is not.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("words.h"),
+        "typedef int word;\ntypedef volatile int vword;\ntypedef volatile unsigned uword;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("packet.c"),
+        "#include \"words.h\"\n\nstruct packet {\n  word tag : 6;\n  vword flags : 3;\n  uword level : 4;\n};\n",
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run_aurora_lint(&["--rules", "INT12-C", src.to_str().unwrap()]);
+    let findings: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| l.contains("INT12-C:"))
+        .collect();
+    assert!(findings.iter().any(|l| l.contains("'tag'")), "{findings:?}");
+    assert!(
+        findings.iter().any(|l| l.contains("'flags'")),
+        "{findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|l| l.contains("'level'")),
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn con03_reads_a_type_name_by_its_definition_and_stays_silent_without_one() {
     // `handler_fn` names a function type, so `static handler_fn on_read;`
     // declares a function; `counter_t` names `int`, so `hits` is a shared

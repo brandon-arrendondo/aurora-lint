@@ -106,6 +106,10 @@ enum BaseType {
     Lock,
     /// An atomic type.
     Atomic,
+    /// A `volatile`-qualified type reached through a typedef
+    /// (`typedef volatile int flag_t;`): the rule reads it as it reads a
+    /// declaration's own `volatile`.
+    Volatile,
     /// Anything else.
     Other,
     /// The spelling could not be resolved: a macro or typedef cycle
@@ -125,6 +129,8 @@ impl BaseType {
             (Unknown, _) | (_, Unknown) => Unknown,
             (Lock, _) | (_, Lock) => Lock,
             (Atomic, Atomic) => Atomic,
+            // Both keep the object out, whichever arm is compiled.
+            (Volatile, _) | (_, Volatile) => Volatile,
         }
     }
 }
@@ -427,6 +433,7 @@ impl Con03C {
             }
             let base_atomic =
                 base == BaseType::Atomic || self.has_type_qualifier(&decl_node, source, "_Atomic");
+            let typedef_volatile = base == BaseType::Volatile;
 
             // Thread-local storage gives each thread its own object: nothing
             // is shared.
@@ -445,7 +452,8 @@ impl Con03C {
                 continue;
             }
 
-            let base_volatile = self.has_type_qualifier(&decl_node, source, "volatile");
+            let base_volatile =
+                typedef_volatile || self.has_type_qualifier(&decl_node, source, "volatile");
             let is_extern = self.has_storage_class(&decl_node, source, "extern");
             let block = Self::enclosing_block(&decl_node);
             let file_scope = block.is_none();
@@ -699,8 +707,23 @@ impl Con03C {
         stack: &mut Vec<String>,
         budget: &mut usize,
     ) -> BaseType {
+        // A `volatile` the spelling carries (a typedef's arm, `volatile
+        // int`, or a macro's body) qualifies the object whatever the type
+        // under it resolves to; a lock or an atomic type says more. Not in a
+        // pointer, array or function spelling (`#define VPTR volatile int *`),
+        // where it may qualify what the object points at.
+        if !text.contains(['*', '(', '[']) && type_tokens(text).any(|t| t == "volatile") {
+            let unqualified: String = type_tokens(text)
+                .filter(|t| *t != "volatile")
+                .collect::<Vec<_>>()
+                .join(" ");
+            return match self.resolve_spelling(&unqualified, under_typedef, stack, budget) {
+                kind @ (BaseType::Lock | BaseType::Atomic) => kind,
+                _ => BaseType::Volatile,
+            };
+        }
         let names: Vec<&str> = type_tokens(text)
-            .filter(|t| !matches!(*t, "const" | "volatile" | "static" | "extern"))
+            .filter(|t| !matches!(*t, "const" | "static" | "extern"))
             .collect();
         let [name] = names[..] else {
             return classify_spelling(text);

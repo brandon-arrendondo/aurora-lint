@@ -185,7 +185,9 @@ impl Int12C {
             return false;
         };
         texts.iter().all(|text| {
-            let text = text.trim();
+            // A qualifier the typedef gives (`typedef volatile int r_t;`)
+            // leaves the type a plain `int`.
+            let text = crate::analyze::prescan::unqualified_arm(text);
             text == "int"
                 || (depth > 1
                     && text != name

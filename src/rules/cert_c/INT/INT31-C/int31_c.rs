@@ -2429,8 +2429,13 @@ impl Int31C {
                 .cloned()
                 .or_else(|| self.project_typedef_arms.borrow().get(&core).cloned())
         });
+        // A typedef's own qualifiers (`typedef volatile unsigned long r_t;`)
+        // change nothing about the integer type it names.
         let definitions: Vec<String> = match arms {
-            Some(arms) => arms,
+            Some(arms) => arms
+                .iter()
+                .map(|arm| crate::analyze::prescan::unqualified_arm(arm).to_string())
+                .collect(),
             None => self
                 .macro_definitions
                 .borrow()

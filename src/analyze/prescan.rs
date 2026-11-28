@@ -8438,6 +8438,80 @@ pub(crate) fn collect_typedef_arms(
     }
 }
 
+/// The qualifiers a typedef arm can carry ahead of its type
+/// ([`simple_typedef_arm`]).
+const ARM_QUALIFIERS: [&str; 4] = ["const", "volatile", "restrict", "_Atomic"];
+
+/// The arm of `typedef`, a `type_definition`, when it aliases a simple
+/// scalar type: the type's text, preceded by the qualifiers the typedef
+/// itself gives it, in source order (`typedef _Atomic int a_t;` is
+/// `_Atomic int`, `typedef const volatile u32 r_t;` is
+/// `const volatile u32`). `_Atomic(T)` is the same type as `_Atomic T`:
+/// tree-sitter reads it as an `_Atomic` qualifier and a macro type
+/// specifier with no name around `T`, so that is unwrapped, with any
+/// qualifiers inside it. Every qualifier comes from the tree, never from the
+/// name's spelling. `None` for any other kind of typedef.
+fn simple_typedef_arm(typedef: &Node, source: &str) -> Option<String> {
+    let simple = |n: &Node| {
+        matches!(
+            n.kind(),
+            "primitive_type" | "sized_type_specifier" | "type_identifier"
+        )
+    };
+    let qualifiers_of = |n: &Node| -> Vec<String> {
+        n.child_nodes()
+            .filter(|c| c.kind() == "type_qualifier")
+            .map(|c| get_node_text(&c, source).trim().to_string())
+            .filter(|q| ARM_QUALIFIERS.contains(&q.as_str()))
+            .collect()
+    };
+    let ty = typedef.child_by_field_name("type")?;
+    let mut qualifiers = qualifiers_of(typedef);
+    let core = if simple(&ty) {
+        ty
+    } else if ty.kind() == "macro_type_specifier"
+        && ty
+            .child_by_field_name("name")
+            .is_none_or(|n| n.is_missing())
+        && qualifiers.iter().any(|q| q == "_Atomic")
+    {
+        let descriptor = ty.child_by_field_name("type")?;
+        if descriptor.child_by_field_name("declarator").is_some() {
+            // `_Atomic(int *)` is an atomic pointer, no scalar arm.
+            return None;
+        }
+        let inner = descriptor
+            .child_by_field_name("type")
+            .filter(|t| simple(t))?;
+        qualifiers.extend(qualifiers_of(&descriptor));
+        inner
+    } else {
+        return None;
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for q in qualifiers {
+        if !seen.contains(&q) {
+            seen.push(q);
+        }
+    }
+    seen.push(get_node_text(&core, source).trim().to_string());
+    Some(seen.join(" "))
+}
+
+/// A typedef arm with the qualifiers [`simple_typedef_arm`] put ahead of
+/// its type removed: the type itself, for a reader that asks about an
+/// integer type's width or signedness, which a qualifier does not change.
+pub(crate) fn unqualified_arm(arm: &str) -> &str {
+    let mut rest = arm.trim_start();
+    while let Some((head, tail)) = rest.split_once(' ') {
+        if !ARM_QUALIFIERS.contains(&head) {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest
+}
+
 fn collect_typedef_arms_rec(
     node: &Node,
     source: &str,
@@ -8450,12 +8524,7 @@ fn collect_typedef_arms_rec(
                 if !dead.contains_node(&child)
                     && !declarator_utils::typedef_head_was_swallowed(&child) =>
             {
-                let simple = child.child_by_field_name("type").filter(|t| {
-                    matches!(
-                        t.kind(),
-                        "primitive_type" | "sized_type_specifier" | "type_identifier"
-                    )
-                });
+                let simple = simple_typedef_arm(&child, source);
                 let mut cursor = child.walk();
                 for declarator in child.children_by_field_name("declarator", &mut cursor) {
                     // The name the typedef defines, at the end of its
@@ -8465,10 +8534,8 @@ fn collect_typedef_arms_rec(
                     else {
                         continue;
                     };
-                    let aliased = match simple {
-                        Some(ty) if declarator.kind() == "type_identifier" => {
-                            get_node_text(&ty, source).trim().to_string()
-                        }
+                    let aliased = match &simple {
+                        Some(arm) if declarator.kind() == "type_identifier" => arm.clone(),
                         _ => String::new(),
                     };
                     arms.entry(name).or_default().push(aliased);
@@ -10596,6 +10663,34 @@ mod tests {
         assert!(out(".", "./src/../gen/a.h"));
         assert!(!out(".", "./gen/../a.h"));
         assert!(out("./r/", "r/gen/x.h"));
+    }
+
+    #[test]
+    fn a_typedef_arm_keeps_the_typedefs_own_qualifiers() {
+        let (tree, source) = parse_c(
+            "typedef _Atomic int a_t;\n\
+             typedef _Atomic(unsigned long) b_t;\n\
+             typedef const volatile u32 r_t;\n\
+             typedef int volatile v_t;\n\
+             typedef long plain_t;\n\
+             typedef _Atomic(int *) p_t;\n\
+             typedef volatile int *vp_t;\n",
+        );
+        let mut arms = HashMap::new();
+        collect_typedef_arms(&tree.root_node(), &source, &mut arms);
+        let arm = |name: &str| arms.get(name).cloned().unwrap_or_default();
+        assert_eq!(arm("a_t"), ["_Atomic int"]);
+        assert_eq!(arm("b_t"), ["_Atomic unsigned long"]);
+        assert_eq!(arm("r_t"), ["const volatile u32"]);
+        assert_eq!(arm("v_t"), ["volatile int"]);
+        assert_eq!(arm("plain_t"), ["long"]);
+        // An atomic pointer and a pointer to volatile are no scalar arm.
+        assert_eq!(arm("p_t"), [""]);
+        assert_eq!(arm("vp_t"), [""]);
+        assert_eq!(unqualified_arm("const volatile u32"), "u32");
+        assert_eq!(unqualified_arm("_Atomic unsigned long"), "unsigned long");
+        assert_eq!(unqualified_arm("long"), "long");
+        assert_eq!(unqualified_arm(""), "");
     }
 
     fn parse_c(code: &str) -> (tree_sitter::Tree, String) {

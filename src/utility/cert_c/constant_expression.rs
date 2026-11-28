@@ -844,6 +844,10 @@ impl<'a, 'p> ConstantExpressions<'a, 'p> {
         if !arms.is_empty() && self.object(anchor, name).is_none() {
             return arms
                 .iter()
+                // A typedef's own qualifiers (`typedef _Atomic int ai_t;`)
+                // leave its integer type the same (C11 6.5.4: a cast to a
+                // qualified type is a cast to the unqualified one).
+                .map(|text| crate::analyze::prescan::unqualified_arm(text))
                 .map(|text| match integer_type_text(text) {
                     Ok(constness) => constness,
                     Err(inner) if inner != name => self.integer_type_name(inner, anchor, depth + 1),
