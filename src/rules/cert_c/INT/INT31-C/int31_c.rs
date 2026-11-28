@@ -15,7 +15,7 @@ use crate::analyze::cfg::{self, FunctionCfg};
 use crate::analyze::check_macros::MacroDefinition;
 use crate::analyze::const_eval::{self, MacroConstantMap};
 use crate::analyze::context::SummaryLookup;
-use crate::analyze::context::{IncludeClosure, ProjectContext, ScopedTable};
+use crate::analyze::context::{typedef_arms_in_reach, IncludeClosure, ProjectContext, ScopedTable};
 use crate::analyze::function_summary::{self, FunctionSummary};
 use crate::analyze::value_range::RangeAnalysisResult;
 use crate::analyze::vra_access;
@@ -2495,21 +2495,12 @@ impl Int31C {
             return Some(own.clone());
         }
         let closure = self.include_closure()?;
-        let by_file = Arc::clone(&self.typedef_arms_by_file.borrow());
-        let collect = |admit: &dyn Fn(&str) -> bool| {
-            let mut arms: Vec<String> = by_file
-                .iter()
-                .filter(|(file, _)| admit(file))
-                .filter_map(|(_, m)| m.get(name))
-                .flatten()
-                .cloned()
-                .collect();
-            arms.sort();
-            arms.dedup();
-            (!arms.is_empty()).then_some(arms)
-        };
-        collect(&|file| closure.files.contains(file))
-            .or_else(|| collect(&|file| closure.may_include(file)))
+        typedef_arms_in_reach(
+            &self.typedef_arms_by_file.borrow(),
+            "",
+            Some(&closure),
+            name,
+        )
     }
 
     /// This file's include closure, walked once per file.
@@ -2519,8 +2510,7 @@ impl Int31C {
                 let edges = self.include_edges.borrow();
                 let beyond = self.include_edges_beyond.borrow();
                 let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
-                IncludeClosure::of_layers(&layers, path)
-                    .or_else(|| IncludeClosure::of_forced_includes(&layers))
+                IncludeClosure::of_translation_unit(&layers, path)
             });
             *self.include_closure.borrow_mut() = Some(closure);
         }

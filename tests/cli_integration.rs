@@ -12208,6 +12208,56 @@ fn con03_reads_a_typedef_a_pasting_or_nested_macro_in_an_included_header_declare
 }
 
 #[test]
+fn con03_reads_a_typedef_only_from_the_files_its_translation_unit_includes() {
+    // Two headers define `guard_t` differently: `lock.h` as a mutex,
+    // `plain.h` as an `int`. `main.c` includes only `lock.h`, so its
+    // `guard` is a lock and not reported, and `flag_t`, which only
+    // `plain.h` defines, is a name main.c has no definition of. `other.c`
+    // includes `plain.h`, so its `guard_t` and `flag_t` are `int`s and both
+    // objects are shared. A typedef in a file the unit does not include
+    // used to answer for the name too.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lock.h"), "typedef pthread_mutex_t guard_t;\n").unwrap();
+    std::fs::write(
+        src.join("plain.h"),
+        "typedef int guard_t;\ntypedef int flag_t;\n",
+    )
+    .unwrap();
+    let unit = |header: &str, guard: &str, flag: &str, entry: &str| {
+        format!(
+            "#include <pthread.h>\n#include \"{header}\"\n\n\
+             static guard_t {guard};\nstatic flag_t {flag};\n\n\
+             void *{entry}(void *arg) {{\n    {flag} = 1;\n    (void){guard};\n\
+             \x20   return arg;\n}}\n\n\
+             int start_{entry}(void) {{\n    pthread_t t;\n\
+             \x20   pthread_create(&t, 0, {entry}, 0);\n    pthread_join(t, 0);\n\
+             \x20   return {flag};\n}}\n"
+        )
+    };
+    std::fs::write(
+        src.join("main.c"),
+        unit("lock.h", "guard", "ready", "worker"),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("other.c"),
+        unit("plain.h", "tally", "done", "helper"),
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run_aurora_lint(&["--rules", "CON03-C", src.to_str().unwrap()]);
+    let mut reported: Vec<String> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| l.contains("CON03-C:"))
+        .filter_map(|l| l.split('\'').nth(1).map(str::to_string))
+        .collect();
+    reported.sort();
+    assert_eq!(reported, ["done", "tally"]);
+}
+
+#[test]
 fn con03_reads_a_type_name_by_its_definition_and_stays_silent_without_one() {
     // `handler_fn` names a function type, so `static handler_fn on_read;`
     // declares a function; `counter_t` names `int`, so `hits` is a shared

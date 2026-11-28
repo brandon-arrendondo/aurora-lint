@@ -81,7 +81,9 @@ use super::super::{CertRule, RuleViolation};
 use crate::analyze::cfg;
 use crate::analyze::check_macros::MacroDefinition;
 use crate::analyze::concurrency_roots;
-use crate::analyze::context::ProjectContext;
+use crate::analyze::context::{
+    typedef_arms_in_reach, typedef_visible, IncludeClosure, ProjectContext,
+};
 use crate::manifest::Severity;
 use crate::utility::cert_c::ast_utils::{
     declaration_has_storage_class, get_node_text, IdentifierBinding, ScopeDeclarations,
@@ -196,6 +198,14 @@ pub struct Con03C {
     /// typedef_arms_by_file`): what a name from a header outside the scan
     /// aliases, when it is a simple one.
     typedef_arms_by_file: RefCell<Arc<TypedefArmsByFile>>,
+    /// Both layers of the include graph (`ProjectContext::include_edges` and
+    /// `include_edges_beyond_search_path`), the checked file's real path, and
+    /// its include closure, walked once per file: a typedef in a file the
+    /// translation unit does not include does not answer for a name.
+    include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
+    include_edges_beyond: RefCell<Arc<HashMap<String, Vec<String>>>>,
+    file_path: RefCell<String>,
+    include_closure: RefCell<Option<Option<IncludeClosure>>>,
 }
 
 impl CertRule for Con03C {
@@ -226,6 +236,15 @@ impl CertRule for Con03C {
         *self.typedef_arms_by_file.borrow_mut() = Arc::clone(&context.typedef_arms_by_file);
         *self.macro_declared_typedef_names.borrow_mut() =
             Arc::clone(&context.macro_declared_typedef_names);
+        *self.include_edges.borrow_mut() = Arc::clone(&context.include_edges);
+        *self.include_edges_beyond.borrow_mut() =
+            Arc::clone(&context.include_edges_beyond_search_path);
+        *self.include_closure.borrow_mut() = None;
+    }
+
+    fn set_file_path(&self, path: &std::path::Path) {
+        *self.file_path.borrow_mut() = crate::analyze::compile_commands::real_path(path);
+        *self.include_closure.borrow_mut() = None;
     }
 
     fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
@@ -720,11 +739,14 @@ impl Con03C {
         let typedef_arm = match (header, visible) {
             _ if own && !own_arms.is_empty() => Some(Ok(own_arms)),
             (_, Some(aliased)) if own => Some(Ok(vec![aliased])),
+            // No typedef this translation unit includes declares the name:
+            // the one-definition table's entry is another file's.
+            (None, _) => None,
             (Some(aliased), _) if !aliased.is_empty() => Some(Ok(aliased)),
-            (_, Some(aliased)) => Some(Ok(vec![aliased])),
+            (Some(_), Some(aliased)) => Some(Ok(vec![aliased])),
             // A typedef of a pointer, array, function, struct, union or
             // enum: read as written, as before.
-            (header, None) => header.map(|_| Err(classify_spelling(name))),
+            (Some(_), None) => Some(Err(classify_spelling(name))),
         };
         let typedef_kind = match typedef_arm {
             Some(Ok(aliased)) => {
@@ -756,9 +778,17 @@ impl Con03C {
     /// distinct one once (empty when every definition is of another kind),
     /// or `None` when nothing the scan read declares `name` a typedef, in
     /// its own text or through a macro.
+    ///
+    /// Only the files the checked file's translation unit includes count
+    /// (`typedef_visible`, `typedef_arms_in_reach`): another file's typedef
+    /// of the same name is a different type, or none this unit sees.
     fn header_typedef(&self, name: &str) -> Option<Vec<String>> {
+        self.walk_include_closure();
+        let walked = self.include_closure.borrow();
+        let closure = walked.as_ref().and_then(Option::as_ref);
+        let file = self.file_path.borrow();
         let declared_in = |table: &RefCell<Arc<HashMap<String, HashSet<String>>>>| {
-            table.borrow().values().any(|names| names.contains(name))
+            typedef_visible(&table.borrow(), &file, closure, name)
         };
         if !self.own_typedef_names.borrow().contains(name)
             && !declared_in(&self.typedef_names_by_file)
@@ -766,16 +796,26 @@ impl Con03C {
         {
             return None;
         }
-        let mut aliased: Vec<String> = Vec::new();
-        for arms in self.typedef_arms_by_file.borrow().values() {
-            for arm in arms.get(name).into_iter().flatten() {
-                if !arm.is_empty() && !aliased.contains(arm) {
-                    aliased.push(arm.clone());
-                }
-            }
-        }
-        aliased.sort();
+        let mut aliased =
+            typedef_arms_in_reach(&self.typedef_arms_by_file.borrow(), &file, closure, name)
+                .unwrap_or_default();
+        aliased.retain(|arm| !arm.is_empty());
         Some(aliased)
+    }
+
+    /// Walk the checked file's include closure into `include_closure`, once
+    /// per file.
+    fn walk_include_closure(&self) {
+        if self.include_closure.borrow().is_none() {
+            let file = self.file_path.borrow();
+            let edges = self.include_edges.borrow();
+            let beyond = self.include_edges_beyond.borrow();
+            let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
+            let closure = (!file.is_empty())
+                .then(|| IncludeClosure::of_translation_unit(&layers, std::path::Path::new(&*file)))
+                .flatten();
+            *self.include_closure.borrow_mut() = Some(closure);
+        }
     }
 
     fn has_storage_class(&self, node: &Node, source: &str, class: &str) -> bool {

@@ -683,7 +683,50 @@ pub fn typedef_names_visible(
         .collect()
 }
 
+/// What a typedef the translation unit of `file` (a real path) can see
+/// aliases `name` to, each definition once and sorted, by `by_file`
+/// ([`ProjectContext::typedef_arms_by_file`]) and the file's `closure`: the
+/// arms of the files the closure holds, else, when none of those defines
+/// `name`, of the files it may include through an `#include` that resolved
+/// to no file ([`IncludeClosure::may_include`]). Without a closure only the
+/// file's own count. `None` when no admitted file defines `name`: a typedef
+/// in a file the unit does not include does not answer for it.
+pub fn typedef_arms_in_reach(
+    by_file: &HashMap<String, HashMap<String, Vec<String>>>,
+    file: &str,
+    closure: Option<&IncludeClosure>,
+    name: &str,
+) -> Option<Vec<String>> {
+    let collect = |admit: &dyn Fn(&str) -> bool| {
+        let mut arms: Vec<String> = by_file
+            .iter()
+            .filter(|(f, _)| admit(f))
+            .filter_map(|(_, m)| m.get(name))
+            .flatten()
+            .cloned()
+            .collect();
+        arms.sort();
+        arms.dedup();
+        (!arms.is_empty()).then_some(arms)
+    };
+    match closure {
+        Some(c) => collect(&|f| c.files.contains(f)).or_else(|| collect(&|f| c.may_include(f))),
+        None => collect(&|f| f == file),
+    }
+}
+
 impl IncludeClosure {
+    /// What the translation unit of the file at `path` includes, by the
+    /// layers of the include graph: [`IncludeClosure::of_layers`], else the
+    /// build's forced includes alone ([`IncludeClosure::of_forced_includes`])
+    /// when the graph has no edge out of the file.
+    pub fn of_translation_unit(
+        layers: &[&HashMap<String, Vec<String>>],
+        path: &Path,
+    ) -> Option<Self> {
+        Self::of_layers(layers, path).or_else(|| Self::of_forced_includes(layers))
+    }
+
     /// What the scan of the file at `path` may include: [`IncludeClosure::of`]
     /// the include graph. Unknown is empty.
     pub fn of_scan(edges: &HashMap<String, Vec<String>>, path: &Path) -> Self {
@@ -2261,6 +2304,60 @@ fn overlay<V: Clone + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typedef_answers_only_from_a_file_the_unit_can_include() {
+        let arms = |pairs: &[(&str, &str)]| -> HashMap<String, Vec<String>> {
+            pairs
+                .iter()
+                .map(|(name, arm)| (name.to_string(), vec![arm.to_string()]))
+                .collect()
+        };
+        let by_file: HashMap<String, HashMap<String, Vec<String>>> = [
+            ("/p/main.c".to_string(), arms(&[("own_t", "char")])),
+            (
+                "/p/lock.h".to_string(),
+                arms(&[("guard_t", "pthread_mutex_t")]),
+            ),
+            (
+                "/p/plain.h".to_string(),
+                arms(&[("guard_t", "int"), ("flag_t", "int")]),
+            ),
+            ("/p/vendor/defs.h".to_string(), arms(&[("flag_t", "long")])),
+        ]
+        .into_iter()
+        .collect();
+        let reach = |closure: Option<&IncludeClosure>, name: &str| {
+            typedef_arms_in_reach(&by_file, "/p/main.c", closure, name)
+        };
+        let closure = IncludeClosure {
+            files: ["/p/main.c", "/p/lock.h"].map(String::from).into(),
+            unresolved: ["vendor/defs.h".to_string()].into(),
+            any: false,
+        };
+        // plain.h is in no closure: its `guard_t` and `flag_t` do not answer.
+        assert_eq!(
+            reach(Some(&closure), "guard_t"),
+            Some(vec!["pthread_mutex_t".into()])
+        );
+        // An include that resolved to no file may name vendor/defs.h.
+        assert_eq!(reach(Some(&closure), "flag_t"), Some(vec!["long".into()]));
+        assert_eq!(reach(Some(&closure), "own_t"), Some(vec!["char".into()]));
+        // Without a closure only the file's own definitions count.
+        assert_eq!(reach(None, "own_t"), Some(vec!["char".into()]));
+        assert_eq!(reach(None, "guard_t"), None);
+        // A computed `#include` may name any header.
+        let any = IncludeClosure {
+            any: true,
+            ..closure
+        };
+        assert_eq!(
+            reach(Some(&any), "guard_t"),
+            Some(vec!["pthread_mutex_t".into()]),
+            "the closure's own files still come first"
+        );
+        assert_eq!(reach(Some(&any), "nothing_t"), None);
+    }
 
     #[test]
     fn a_path_is_shown_relative_to_the_directory_only_when_it_lies_under_it() {
