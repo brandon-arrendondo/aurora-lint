@@ -230,6 +230,37 @@ class VerifiedStampTests(Repo):
         self.assertIn("UNCOMMITTED", lc.verified_stamp("full"))
 
 
+class SuiteTests(unittest.TestCase):
+    def test_the_full_class_runs_the_release_robustness_suite(self):
+        self.assertIn(lc.ROBUSTNESS, lc.COMMANDS["full"])
+        self.assertIs(lc.SUITES["robustness"], lc.ROBUSTNESS)
+
+    def test_ci_runs_the_suite_by_name_and_does_not_spell_it_out(self):
+        # One source for the command, its flags and its environment: the
+        # workflow names the suite, and repeats none of what it holds.
+        ci = (Path(lc.__file__).resolve().parent.parent
+              / ".github/workflows/ci.yml").read_text()
+        self.assertIn("scripts/landing_check.py --suite robustness", ci)
+        self.assertNotIn("--test robustness", ci)
+        self.assertNotIn("AURORA_LINT_ROBUSTNESS_", ci)
+
+    def test_leading_assignments_are_the_environment(self):
+        env, argv = lc.split_env(["A=1", "B_2=x=y", "cargo", "C=3"])
+        self.assertEqual(env, {"A": "1", "B_2": "x=y"})
+        self.assertEqual(argv, ["cargo", "C=3"])
+        self.assertEqual(lc.split_env(["cargo", "test"]), ({}, ["cargo", "test"]))
+
+    def test_a_command_runs_with_its_environment_added(self):
+        with mock.patch.object(lc.subprocess, "run") as run, \
+                mock.patch.dict(os.environ, {"KEEP": "k"}):
+            run.return_value.returncode = 7
+            self.assertEqual(lc.run_command(["X_Y=1", "true", "arg"]), 7)
+        argv = run.call_args.args[0]
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(argv, ["true", "arg"])
+        self.assertEqual((env["X_Y"], env["KEEP"]), ("1", "k"))
+
+
 class RustCodeTests(unittest.TestCase):
     def same(self, a, b):
         return lc.rust_code(a) == lc.rust_code(b)

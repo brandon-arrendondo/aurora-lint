@@ -211,13 +211,10 @@ jobs:
       - name: cargo test (tui feature)
         run: cargo test --features tui
 
-  # tests/robustness.rs in release: every rule's fixtures scanned together
-  # under every rule (ten minutes or more in a debug build, growing with every
-  # fixture, so it is ignored in the plain `cargo test`), long operator and
-  # `else if` chains, nesting just under and past --max-nesting-depth, and a
-  # larger seeded mutant pass than the default. The large-and-deep inputs test
-  # stays out: it is run by hand, time-boxed. --show-output prints the size
-  # series' times and slopes when it passes, so a near miss shows in the log.
+  # tests/robustness.rs in release, with a larger mutant pass. The command,
+  # its flags and its environment are ROBUSTNESS in scripts/landing_check.py,
+  # which the `full` landing class runs too, so a landing that vouches for a
+  # tree has run what this job runs. Change it there, not here.
   robustness:
     name: Robustness (release)
     runs-on: ubuntu-24.04
@@ -235,11 +232,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
 
       - name: Malformed input, mutants and every fixture under every rule
-        env:
-          AURORA_LINT_ROBUSTNESS_MUTANTS: "1500"
-        run: >-
-          cargo test --release --test robustness --
-          --include-ignored --skip large_and_deep_inputs --show-output
+        run: python3 scripts/landing_check.py --suite robustness
 
   coverage:
     name: Coverage

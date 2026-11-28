@@ -25,7 +25,10 @@ what a code change runs: anything it cannot positively classify is FULL.
                    cannot see those fields. build.rs still validates every
                    manifest. Any other key (enabled, severity, cwe ...)
                    is FULL.
-    full           everything else: the full suite.
+    full           everything else: the full suite, and the release
+                   robustness suite CI's Robustness job runs (ROBUSTNESS:
+                   tests/robustness.rs's ignored cases, in release, with a
+                   larger mutant pass), since a rule can hang only there.
 
 A diff's class is the most expensive class among its files. The git hooks
 (`pre-commit`) run on every commit regardless of class; this script
@@ -35,6 +38,7 @@ decides only the suites on top of them.
     scripts/landing_check.py --base A --head B
     scripts/landing_check.py --print class      # one word, for CI
     scripts/landing_check.py --run              # run the chosen commands
+    scripts/landing_check.py --suite robustness # run one named command
 
 After --run passes it prints a `verified:` line naming the git TREE it
 tested (the content, whichever commit carries it), the class, the host and
@@ -47,10 +51,17 @@ against.
 
 A change to this script is FULL: a diff must not be graded by the
 classifier it edits. CI also runs the base commit's copy of it.
+
+SUITES are the commands CI runs by name (`--suite NAME`) rather than
+spelling them out in the workflow, so the class that vouches for a tree
+and the CI job that tests it run one command, with the same flags and
+environment. A command's leading NAME=VALUE words are its environment,
+as in a shell.
 """
 
 import argparse
 import datetime
+import os
 import socket
 import re
 import subprocess
@@ -81,6 +92,19 @@ PYTHON_TESTS = [
     ["python3", "-W", "error::ResourceWarning", "-m", "unittest", "discover",
      "-s", "scripts", "-p", "test_check_*.py"],
 ]
+# tests/robustness.rs in release: every rule's fixtures scanned together
+# under every rule (ten minutes or more in a debug build, so ignored in the
+# plain `cargo test`), long operator and `else if` chains, nesting just
+# under and past --max-nesting-depth, and a larger seeded mutant pass than
+# the default. The large-and-deep inputs test stays out: it is run by hand,
+# time-boxed. --show-output prints the size series' times and slopes when
+# it passes, so a near miss shows in the log.
+ROBUSTNESS = [
+    "AURORA_LINT_ROBUSTNESS_MUTANTS=1500",
+    "cargo", "test", "--release", "--test", "robustness", "--",
+    "--include-ignored", "--skip", "large_and_deep_inputs", "--show-output",
+]
+SUITES = {"robustness": ROBUSTNESS}
 COMMANDS = {
     "docs": [],
     "python": PYTHON_TESTS,
@@ -89,7 +113,7 @@ COMMANDS = {
         ["cargo", "test", "--all-targets", "--", "--skip", GENERATED_FIXTURE_TESTS],
         CLIPPY,
     ],
-    "full": [["cargo", "test", "--all-targets"], ["cargo", "test", "--doc"], CLIPPY],
+    "full": [["cargo", "test", "--all-targets"], ["cargo", "test", "--doc"], CLIPPY, ROBUSTNESS],
 }
 
 
@@ -288,6 +312,25 @@ def plan(base: str, head: str) -> dict:
     return {"class": worst, "files": files, "commands": commands}
 
 
+def split_env(cmd: list[str]) -> tuple[dict[str, str], list[str]]:
+    """A command's leading NAME=VALUE words, and the argv after them."""
+    env = {}
+    i = 0
+    while i < len(cmd) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cmd[i]):
+        name, value = cmd[i].split("=", 1)
+        env[name] = value
+        i += 1
+    return env, cmd[i:]
+
+
+def run_command(cmd: list[str]) -> int:
+    """Run `cmd` from the repository root, its NAME=VALUE words added to
+    the environment; its exit status."""
+    print(f"\n$ {' '.join(cmd)}", flush=True)
+    env, argv = split_env(cmd)
+    return subprocess.run(argv, cwd=ROOT, env={**os.environ, **env}).returncode
+
+
 def is_dirty() -> bool:
     # Untracked files count: a new fixture .c changes the generated tests.
     # Gitignored files do not.
@@ -326,7 +369,12 @@ def main() -> int:
     ap.add_argument("--print", choices=["class"], dest="print_only",
                     help="print only the class, one word")
     ap.add_argument("--run", action="store_true", help="run the chosen commands, stop at a failure")
+    ap.add_argument("--suite", choices=sorted(SUITES),
+                    help="run only this named command, as CI does, and exit with its status")
     args = ap.parse_args()
+
+    if args.suite:
+        return run_command(SUITES[args.suite])
 
     if args.base == "":
         sys.exit("landing_check: --base is empty")  # a caller's failed lookup; never guess
@@ -347,8 +395,7 @@ def main() -> int:
         return 0
     dirty_before = is_dirty()
     for cmd in result["commands"]:
-        print(f"\n$ {' '.join(cmd)}", flush=True)
-        rc = subprocess.run(cmd, cwd=ROOT).returncode
+        rc = run_command(cmd)
         if rc:
             return rc
     print("\n" + verified_stamp(result["class"], args.head, dirty_before))
