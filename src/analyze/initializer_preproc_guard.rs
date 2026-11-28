@@ -968,6 +968,13 @@ static const int tbl[] = {
         );
     }
 
+    /// The pass is linear in the file: eight times the sites take well
+    /// under 24 times as long, where a quadratic pass would take some
+    /// sixty-four. It times the whole pass rather than counting one loop's
+    /// work because no single loop holds its linearity (the entry-run
+    /// tables, the local-name scan and the conditional match each could
+    /// regress), and a ratio of the fastest of three runs, taken on one box
+    /// moments apart, tolerates a load that slows both sizes alike.
     #[test]
     fn the_pass_scales_linearly_with_the_file() {
         let site = "\

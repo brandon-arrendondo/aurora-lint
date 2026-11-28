@@ -300,6 +300,7 @@ fn arm_is_self_contained(code: &CodeLines, arm: std::ops::Range<usize>) -> bool 
     let (mut braces, mut parens) = (0i32, 0i32);
     let mut last = None;
     for k in arm {
+        count_line_read();
         for c in code.code[k].chars() {
             match c {
                 '{' => braces += 1,
@@ -347,6 +348,7 @@ fn guarded_blocks(code: &CodeLines) -> Vec<Option<GuardedBlock>> {
     // first line of its current arm.
     let mut open: Vec<(usize, bool, usize)> = Vec::new();
     for j in 0..lines.len() {
+        count_line_read();
         if code.starts_in_comment[j] {
             continue;
         }
@@ -492,6 +494,21 @@ fn blank_brace_else_chains(source: &str) -> Vec<u8> {
 /// Most rounds [`blank_brace_else_chains`] runs: the deepest nest of `} else`
 /// guards it repairs.
 const MAX_NESTED_GUARD_ROUNDS: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// How many lines this thread's rounds of [`blank_brace_else_chains`]
+    /// read: each line once per round for its blocks, and once more for the
+    /// arm that holds it.
+    static LINE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one line read by a round, in a test build; nothing otherwise.
+#[inline(always)]
+fn count_line_read() {
+    #[cfg(test)]
+    LINE_READS.with(|n| n.set(n.get() + 1));
+}
 
 /// One round of [`blank_brace_else_chains`]: blank every run whose arms
 /// hold no directive, and step inside the ones that do. A run with a block
@@ -1306,14 +1323,54 @@ int f(int x) {
         assert!(!out.contains(&format!("#if defined(G{})\n", 24)));
     }
 
+    /// Lines the rounds of [`blank_brace_else_chains`] read on this thread
+    /// since the last call.
+    fn take_line_reads() -> usize {
+        LINE_READS.with(|n| n.replace(0))
+    }
+
     #[test]
     fn a_crafted_nest_of_guards_does_not_stall_a_scan() {
         let src = nested_guards(800);
-        let start = std::time::Instant::now();
+        take_line_reads();
         let out = blank_brace_else_chains(&src);
-        let elapsed = start.elapsed();
         assert_eq!(out.len(), src.len());
-        assert!(elapsed.as_secs() < 5, "800 nested guards took {elapsed:?}");
+        // Every round repairs the innermost guard left, so all of them run,
+        // and each reads a line at most twice: the work stops at the cap
+        // however deep the nest goes.
+        let lines = src.lines().count();
+        let reads = take_line_reads();
+        assert!(
+            reads >= MAX_NESTED_GUARD_ROUNDS * lines,
+            "{reads} line reads"
+        );
+        assert!(
+            reads <= MAX_NESTED_GUARD_ROUNDS * 2 * lines,
+            "{reads} line reads for {lines} lines"
+        );
+    }
+
+    #[test]
+    fn many_guards_holding_a_conditional_read_each_arm_once() {
+        // Sibling `} else` guards, each holding a whole-statement
+        // conditional: every arm is checked, and each check reads only its
+        // own lines, not the file before it.
+        let mut src = String::from("int f(int x) {\n    int r = 0;\n");
+        for k in 0..800 {
+            src.push_str(&format!(
+                "#if defined(G{k})\n    if (x == {k}) {{\n#if P\n        r = 1;\n#else\n        r = 2;\n#endif\n    }} else\n#endif\n"
+            ));
+        }
+        src.push_str("    return r;\n}\n");
+        take_line_reads();
+        let out = blank_brace_else_chains(&src);
+        assert_eq!(out.len(), src.len());
+        let lines = src.lines().count();
+        let reads = take_line_reads();
+        assert!(
+            reads <= MAX_NESTED_GUARD_ROUNDS * 2 * lines,
+            "{reads} line reads for {lines} lines"
+        );
     }
 
     #[test]

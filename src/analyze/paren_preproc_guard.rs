@@ -1061,7 +1061,10 @@ void f(int a) {
     /// times larger takes about eight times as long, where reading the
     /// whole file before every parenthesis it asks about would take some
     /// sixty-four. The fastest of three runs counts, and the bound leaves
-    /// room for a busy runner, not for growth.
+    /// room for a busy runner, not for growth. It times the whole pass
+    /// rather than counting one loop's work because no single loop holds its
+    /// linearity, and a ratio of two runs on one box moments apart tolerates
+    /// a load that slows both alike.
     #[test]
     fn the_pass_scales_linearly_with_the_file() {
         let site = "\
