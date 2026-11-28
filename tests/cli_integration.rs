@@ -12258,6 +12258,51 @@ fn con03_reads_a_typedef_only_from_the_files_its_translation_unit_includes() {
 }
 
 #[test]
+fn con03_reads_a_typedef_an_including_file_sees_in_a_c_file_it_includes() {
+    // `part.c` includes no header: `main.c` includes `types.h` and then
+    // `part.c`, so `part.c` is compiled in main.c's translation unit, where
+    // `count_t` is an `int`. `alone.c`, which nothing includes, has no
+    // definition of `tally_t` (only `other.h`, which it does not include,
+    // has one), so its object is left unreported.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("types.h"), "typedef int count_t;\n").unwrap();
+    std::fs::write(src.join("other.h"), "typedef int tally_t;\n").unwrap();
+    std::fs::write(
+        src.join("main.c"),
+        "#include <pthread.h>\n#include \"types.h\"\n#include \"part.c\"\n",
+    )
+    .unwrap();
+    let unit = |ty: &str, var: &str, entry: &str| {
+        format!(
+            "static {ty} {var};\n\n\
+             void *{entry}(void *arg) {{\n    {var}++;\n    return arg;\n}}\n\n\
+             int start_{entry}(void) {{\n    pthread_t t;\n\
+             \x20   pthread_create(&t, 0, {entry}, 0);\n    pthread_join(t, 0);\n\
+             \x20   return {var};\n}}\n"
+        )
+    };
+    std::fs::write(src.join("part.c"), unit("count_t", "hits", "worker")).unwrap();
+    std::fs::write(
+        src.join("alone.c"),
+        format!(
+            "#include <pthread.h>\n{}",
+            unit("tally_t", "misses", "helper")
+        ),
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run_aurora_lint(&["--rules", "CON03-C", src.to_str().unwrap()]);
+    let reported: Vec<String> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| l.contains("CON03-C:"))
+        .filter_map(|l| l.split('\'').nth(1).map(str::to_string))
+        .collect();
+    assert_eq!(reported, ["hits"]);
+}
+
+#[test]
 fn con03_reads_a_type_name_by_its_definition_and_stays_silent_without_one() {
     // `handler_fn` names a function type, so `static handler_fn on_read;`
     // declares a function; `counter_t` names `int`, so `hits` is a shared

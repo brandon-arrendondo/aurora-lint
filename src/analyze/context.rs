@@ -683,6 +683,30 @@ pub fn typedef_names_visible(
         .collect()
 }
 
+/// Whether a typedef in a file the translation unit of `file` (a real path)
+/// may include declares `name`, by `by_file`
+/// ([`ProjectContext::typedef_names_by_file`]) and the file's `closure`: a
+/// file the closure holds, or one an `#include` that resolved to no file
+/// may name ([`IncludeClosure::may_include`]), the same files
+/// [`typedef_arms_in_reach`] reads arms from. Wider than
+/// [`typedef_visible`], which counts the resolved files alone: a header the
+/// scan read but the include graph reached only by its spelling (a
+/// `"common.h"` found under a search path the graph lacks) still defines
+/// the name for this unit. Without a closure only the file's own count.
+pub fn typedef_declared_in_reach(
+    by_file: &HashMap<String, HashSet<String>>,
+    file: &str,
+    closure: Option<&IncludeClosure>,
+    name: &str,
+) -> bool {
+    match closure {
+        Some(c) => by_file
+            .iter()
+            .any(|(f, names)| names.contains(name) && c.may_include(f)),
+        None => by_file.get(file).is_some_and(|names| names.contains(name)),
+    }
+}
+
 /// What a typedef the translation unit of `file` (a real path) can see
 /// aliases `name` to, each definition once and sorted, by `by_file`
 /// ([`ProjectContext::typedef_arms_by_file`]) and the file's `closure`: the
@@ -725,6 +749,65 @@ impl IncludeClosure {
         path: &Path,
     ) -> Option<Self> {
         Self::of_layers(layers, path).or_else(|| Self::of_forced_includes(layers))
+    }
+
+    /// The files that `#include` each file, by every layer of the include
+    /// graph: the reverse of its edges, for [`IncludeClosure::of_including_units`].
+    /// It reads every edge, so build it once and reuse it for every file
+    /// it answers. A forced include (filed under the empty name),
+    /// a computed one and one that resolved to no file have no includer here.
+    pub fn includers_of(layers: &[&HashMap<String, Vec<String>>]) -> HashMap<String, Vec<String>> {
+        let mut includers: HashMap<String, Vec<String>> = HashMap::new();
+        for (from, targets) in layers.iter().flat_map(|edges| edges.iter()) {
+            if from.is_empty() {
+                continue;
+            }
+            for target in targets {
+                if target == ANY_INCLUDE || target.starts_with(UNRESOLVED_INCLUDE) {
+                    continue;
+                }
+                let slot = includers.entry(target.clone()).or_default();
+                if !slot.contains(from) {
+                    slot.push(from.clone());
+                }
+            }
+        }
+        includers
+    }
+
+    /// What the translation units that compile the file at `path` include:
+    /// [`IncludeClosure::of_translation_unit`] when nothing `#include`s the
+    /// file, else the file, every file that transitively includes it (by
+    /// `includers`, [`IncludeClosure::includers_of`]), and everything those
+    /// include. A `.c` file another `.c` includes (`#include "geopoly.c"`)
+    /// is compiled as part of its includer, after whatever the includer read
+    /// first, so a type the includer's headers define is defined there. An
+    /// upper bound: what follows the file in an includer is in it too.
+    pub fn of_including_units(
+        layers: &[&HashMap<String, Vec<String>>],
+        includers: &HashMap<String, Vec<String>>,
+        path: &Path,
+    ) -> Option<Self> {
+        let file = crate::analyze::compile_commands::real_path(path);
+        let mut roots = vec![file.clone()];
+        let mut seen: HashSet<String> = HashSet::from([file]);
+        let mut next = 0;
+        while let Some(current) = roots.get(next).cloned() {
+            for includer in includers.get(&current).into_iter().flatten() {
+                if seen.insert(includer.clone()) {
+                    roots.push(includer.clone());
+                }
+            }
+            next += 1;
+        }
+        if roots.len() == 1 {
+            return Self::of_translation_unit(layers, path);
+        }
+        let mut closure = Self::default();
+        closure.files.extend(roots.iter().cloned());
+        roots.push(String::new());
+        closure.walk(layers, roots);
+        Some(closure)
     }
 
     /// What the scan of the file at `path` may include: [`IncludeClosure::of`]
@@ -2304,6 +2387,60 @@ fn overlay<V: Clone + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_c_file_another_includes_sees_what_its_includer_includes() {
+        let edges: HashMap<String, Vec<String>> = [
+            (
+                "/p/main.c",
+                vec!["/p/types.h".to_string(), "/p/part.c".to_string()],
+            ),
+            ("/p/part.c", vec![]),
+            (
+                "/p/alone.c",
+                vec![format!("{UNRESOLVED_INCLUDE}inc/common.h")],
+            ),
+        ]
+        .into_iter()
+        .map(|(f, ts)| (f.to_string(), ts))
+        .collect();
+        let layers = [&edges];
+        let includers = IncludeClosure::includers_of(&layers);
+        assert_eq!(
+            includers.get("/p/part.c"),
+            Some(&vec!["/p/main.c".to_string()])
+        );
+        assert!(!includers.contains_key("inc/common.h"));
+
+        let part = IncludeClosure::of_including_units(&layers, &includers, Path::new("/p/part.c"))
+            .unwrap();
+        assert!(part.files.contains("/p/types.h"), "{part:?}");
+        assert!(part.files.contains("/p/main.c"));
+        // Nothing includes alone.c: its own closure, unresolved spelling kept.
+        let alone =
+            IncludeClosure::of_including_units(&layers, &includers, Path::new("/p/alone.c"))
+                .unwrap();
+        assert!(!alone.files.contains("/p/types.h"));
+
+        let names: HashMap<String, HashSet<String>> = [
+            ("/p/types.h", "count_t"),
+            ("/p/vendor/inc/common.h", "common_t"),
+            ("/p/other.h", "tally_t"),
+        ]
+        .into_iter()
+        .map(|(f, n)| (f.to_string(), HashSet::from([n.to_string()])))
+        .collect();
+        let declared = |c: Option<&IncludeClosure>, file: &str, name: &str| {
+            typedef_declared_in_reach(&names, file, c, name)
+        };
+        assert!(declared(Some(&part), "/p/part.c", "count_t"));
+        assert!(!declared(Some(&part), "/p/part.c", "tally_t"));
+        // An unresolved `#include "inc/common.h"` may name the scanned one.
+        assert!(declared(Some(&alone), "/p/alone.c", "common_t"));
+        assert!(!declared(Some(&alone), "/p/alone.c", "count_t"));
+        assert!(declared(None, "/p/types.h", "count_t"));
+        assert!(!declared(None, "/p/part.c", "count_t"));
+    }
 
     #[test]
     fn a_typedef_answers_only_from_a_file_the_unit_can_include() {

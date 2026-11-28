@@ -82,7 +82,7 @@ use crate::analyze::cfg;
 use crate::analyze::check_macros::MacroDefinition;
 use crate::analyze::concurrency_roots;
 use crate::analyze::context::{
-    typedef_arms_in_reach, typedef_visible, IncludeClosure, ProjectContext,
+    typedef_arms_in_reach, typedef_declared_in_reach, IncludeClosure, ProjectContext,
 };
 use crate::manifest::Severity;
 use crate::utility::cert_c::ast_utils::{
@@ -204,6 +204,11 @@ pub struct Con03C {
     /// translation unit does not include does not answer for a name.
     include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
     include_edges_beyond: RefCell<Arc<HashMap<String, Vec<String>>>>,
+    /// The reverse of both layers (`IncludeClosure::includers_of`), so a
+    /// file another one `#include`s reads what its includer's unit sees.
+    /// Built lazily, the first time a lookup walks the closure: a scan hands
+    /// each file a fresh context, so this is once per file that needs it.
+    includers: RefCell<Option<HashMap<String, Vec<String>>>>,
     file_path: RefCell<String>,
     include_closure: RefCell<Option<Option<IncludeClosure>>>,
 }
@@ -239,6 +244,7 @@ impl CertRule for Con03C {
         *self.include_edges.borrow_mut() = Arc::clone(&context.include_edges);
         *self.include_edges_beyond.borrow_mut() =
             Arc::clone(&context.include_edges_beyond_search_path);
+        *self.includers.borrow_mut() = None;
         *self.include_closure.borrow_mut() = None;
     }
 
@@ -743,6 +749,10 @@ impl Con03C {
             // the one-definition table's entry is another file's.
             (None, _) => None,
             (Some(aliased), _) if !aliased.is_empty() => Some(Ok(aliased)),
+            // Every arm in reach is of another kind (a struct, a pointer):
+            // the one-definition table answers, and it spans every file, so
+            // its entry may be another file's definition. That predates the
+            // include-closure lookups above.
             (Some(_), Some(aliased)) => Some(Ok(vec![aliased])),
             // A typedef of a pointer, array, function, struct, union or
             // enum: read as written, as before.
@@ -780,7 +790,7 @@ impl Con03C {
     /// its own text or through a macro.
     ///
     /// Only the files the checked file's translation unit includes count
-    /// (`typedef_visible`, `typedef_arms_in_reach`): another file's typedef
+    /// (`typedef_declared_in_reach`, `typedef_arms_in_reach`): another file's typedef
     /// of the same name is a different type, or none this unit sees.
     fn header_typedef(&self, name: &str) -> Option<Vec<String>> {
         self.walk_include_closure();
@@ -788,7 +798,7 @@ impl Con03C {
         let closure = walked.as_ref().and_then(Option::as_ref);
         let file = self.file_path.borrow();
         let declared_in = |table: &RefCell<Arc<HashMap<String, HashSet<String>>>>| {
-            typedef_visible(&table.borrow(), &file, closure, name)
+            typedef_declared_in_reach(&table.borrow(), &file, closure, name)
         };
         if !self.own_typedef_names.borrow().contains(name)
             && !declared_in(&self.typedef_names_by_file)
@@ -811,8 +821,16 @@ impl Con03C {
             let edges = self.include_edges.borrow();
             let beyond = self.include_edges_beyond.borrow();
             let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
+            let mut includers = self.includers.borrow_mut();
+            let includers = includers.get_or_insert_with(|| IncludeClosure::includers_of(&layers));
             let closure = (!file.is_empty())
-                .then(|| IncludeClosure::of_translation_unit(&layers, std::path::Path::new(&*file)))
+                .then(|| {
+                    IncludeClosure::of_including_units(
+                        &layers,
+                        includers,
+                        std::path::Path::new(&*file),
+                    )
+                })
                 .flatten();
             *self.include_closure.borrow_mut() = Some(closure);
         }
