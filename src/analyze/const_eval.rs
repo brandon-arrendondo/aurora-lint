@@ -3113,6 +3113,71 @@ pub fn try_evaluate_range_expanding(
     )
 }
 
+/// The range of `left op right` for a relational, equality or logical
+/// operator: the int 0 or 1 (C11 6.5.8p6, 6.5.9p3, 6.5.13p3, 6.5.14p3),
+/// whatever the operands are. Its value is known only where both are integer
+/// constants: a name holding a float reads here as its truncation.
+#[allow(clippy::too_many_arguments)]
+fn truth_range(
+    op_text: &str,
+    left: &Node,
+    right: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    fmacros: Option<&HashMap<String, FunctionMacro>>,
+    memo: Option<&ConstMemo>,
+) -> ValueRange {
+    let exact_of = |n: &Node| {
+        is_integer_constant_expression(n, source)
+            .then(|| try_evaluate_range_inner(n, source, macros, var_ranges, fmacros, memo))
+            .flatten()
+            .filter(|r| r.min == r.max)
+            .map(|r| r.min)
+    };
+    let Some((l, r)) = exact_of(left).zip(exact_of(right)) else {
+        return ValueRange::new(0, 1);
+    };
+    let holds = match op_text {
+        "==" => l == r,
+        "!=" => l != r,
+        "<" => l < r,
+        ">" => l > r,
+        "<=" => l <= r,
+        ">=" => l >= r,
+        "&&" => l != 0 && r != 0,
+        _ => l != 0 || r != 0,
+    };
+    ValueRange::exact(i64::from(holds))
+}
+
+/// The range of `c ? a : b`: one of its two branches, so their union, or
+/// the one a condition built from integer constants alone selects.
+fn conditional_range(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    fmacros: Option<&HashMap<String, FunctionMacro>>,
+    memo: Option<&ConstMemo>,
+) -> Option<ValueRange> {
+    let consequence = node.child_by_field_name("consequence")?;
+    let alternative = node.child_by_field_name("alternative")?;
+    let condition = node.child_by_field_name("condition")?;
+    let branch = |n: &Node| try_evaluate_range_inner(n, source, macros, var_ranges, fmacros, memo);
+    if is_integer_constant_expression(&condition, source) {
+        if let Some(c) = branch(&condition).filter(|c| c.min == c.max) {
+            return branch(if c.min != 0 {
+                &consequence
+            } else {
+                &alternative
+            });
+        }
+    }
+    let (a, b) = (branch(&consequence)?, branch(&alternative)?);
+    Some(ValueRange::new(a.min.min(b.min), a.max.max(b.max)))
+}
+
 fn try_evaluate_range_inner(
     node: &Node,
     source: &str,
@@ -3184,6 +3249,12 @@ fn try_evaluate_range_uncached(
                 None
             })?;
             let op_text = op.utf8_text(source.as_bytes()).ok()?;
+
+            if matches!(op_text, "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||") {
+                return Some(truth_range(
+                    op_text, &left, &right, source, macros, var_ranges, fmacros, memo,
+                ));
+            }
 
             // Bitwise AND: `expr & MASK` or `MASK & expr`.
             // For a non-negative constant mask M, the result is always in [0, M]
@@ -3288,6 +3359,9 @@ fn try_evaluate_range_uncached(
         "cast_expression" => {
             let value = node.child_by_field_name("value")?;
             try_evaluate_range_inner(&value, source, macros, var_ranges, fmacros, memo)
+        }
+        "conditional_expression" => {
+            conditional_range(node, source, macros, var_ranges, fmacros, memo)
         }
         "sizeof_expression" => {
             let type_text = sizeof_node_type(node, source)?;
@@ -6196,6 +6270,34 @@ int f(unsigned long s) { return LINEBITS(s); }
             not_range("!f", Some(ValueRange::new(1, 4))),
             Some(ValueRange::exact(0))
         );
+    }
+
+    /// A comparison or a logical operator is 0 or 1 whatever its operands,
+    /// and known exactly only where both are integer constants.
+    #[test]
+    fn a_comparison_is_zero_or_one() {
+        for expr in ["f == 3", "f != g", "f < 2", "f >= g", "f && g", "f || 0"] {
+            assert_eq!(not_range(expr, None), Some(ValueRange::new(0, 1)), "{expr}");
+        }
+        assert_eq!(not_range("3 == 3", None), Some(ValueRange::exact(1)));
+        assert_eq!(not_range("2 > 0x5", None), Some(ValueRange::exact(0)));
+        assert_eq!(not_range("1 && 0", None), Some(ValueRange::exact(0)));
+        // `f` read as 0 may be a truncated float, so `f == 0` is not known.
+        assert_eq!(
+            not_range("f == 0", Some(ValueRange::exact(0))),
+            Some(ValueRange::new(0, 1))
+        );
+    }
+
+    /// A conditional is one of its branches.
+    #[test]
+    fn a_conditional_is_one_of_its_branches() {
+        assert_eq!(not_range("f ? 0 : 1", None), Some(ValueRange::new(0, 1)));
+        assert_eq!(not_range("f ? 2 : 7", None), Some(ValueRange::new(2, 7)));
+        assert_eq!(not_range("1 ? 2 : 7", None), Some(ValueRange::exact(2)));
+        assert_eq!(not_range("0 ? 2 : 7", None), Some(ValueRange::exact(7)));
+        // A branch with no range leaves the whole unknown.
+        assert_eq!(not_range("f ? g : 1", None), None);
     }
 
     // --- Tests for expression_fits_in_signed/unsigned ---

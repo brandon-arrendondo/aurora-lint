@@ -1011,11 +1011,11 @@ impl Arr30C {
                 }
 
                 // For multidimensional arrays, extract inner dimensions
-                self.extract_multidimensional_buffers(node, &buffer.name, source, buffers, macros);
+                self.extract_multidimensional_buffers(node, source, buffers, macros);
             } else {
                 // A pointer to an array is no buffer, but the arrays it
                 // points to have dimensions.
-                self.extract_multidimensional_buffers(node, "", source, buffers, macros);
+                self.extract_multidimensional_buffers(node, source, buffers, macros);
             }
 
             // Also check for VLA declarations using typedef
@@ -5158,10 +5158,21 @@ impl Arr30C {
                 || Self::dereferenced_operand(&inner_node).is_some()
             {
                 // Get the buffer name for the inner subscript result
-                // For matrix[0], this should look up "matrix[*]" in buffers
-                if let Some(inner_buffer_name) = self.get_subscript_buffer_name(&inner_node, source)
+                // For matrix[0], this should look up "matrix[*]" in buffers;
+                // a member's row, `s.a[0]`, is read off its declaration.
+                let member_row;
+                let inner_buffer = match self
+                    .get_subscript_buffer_name(&inner_node, source)
+                    .and_then(|key| buffers.get(&key))
                 {
-                    if let Some(inner_buffer) = buffers.get(&inner_buffer_name) {
+                    Some(found) => Some(found),
+                    None => {
+                        member_row = self.member_dimension(&inner_node, source, macro_constants);
+                        member_row.as_ref()
+                    }
+                };
+                if let Some(inner_buffer) = inner_buffer {
+                    {
                         // Step 3: Check the outer index against the inner buffer's size
                         if let Some(outer_index) =
                             self.get_subscript_index_value(node, source, macro_constants)
@@ -5289,6 +5300,18 @@ impl Arr30C {
         if node
             .parent()
             .is_some_and(|p| is_address_of_expression(&p, source))
+        {
+            return violations;
+        }
+
+        // The operand of `sizeof` or `_Alignof` is not evaluated (C11
+        // 6.5.3.4p2), so `sizeof cube[3][0]` reads no element, unless the
+        // subscript yields a variable length array, or sizes one in the
+        // type `sizeof` is given (`sizeof(int[z[0][5]])`): either size is
+        // computed.
+        if Self::in_unevaluated_operand(node)
+            && !Self::yields_variable_length_array(node, source, buffers)
+            && !Self::sizes_sizeof_type(node)
         {
             return violations;
         }
@@ -11262,92 +11285,301 @@ impl Arr30C {
     fn extract_multidimensional_buffers(
         &self,
         decl_node: &Node,
-        base_name: &str,
         source: &str,
         buffers: &mut HashMap<String, BufferInfo>,
         macros: &HashMap<String, i64>,
     ) {
-        // Find the array_declarator in the declaration
-        for child in decl_node.child_nodes() {
-            if child.kind() == "array_declarator" || child.kind() == "init_declarator" {
-                // Found the declarator - extract inner dimensions
-                self.extract_inner_dimensions(&child, base_name, source, buffers, macros);
-                return;
-            }
+        // Each declarator in the declaration: an array, a pointer
+        // (`char *names[3][8]` is a pointer declarator around the arrays),
+        // or a bare name whose type is an array typedef.
+        let mut cursor = decl_node.walk();
+        let declarators: Vec<Node> = decl_node
+            .children_by_field_name("declarator", &mut cursor)
+            .collect();
+        for declarator in &declarators {
+            self.extract_inner_dimensions(decl_node, declarator, source, buffers, macros);
         }
     }
 
     /// Create the per-dimension entries of a multidimensional array from its
-    /// declarator. `T a[2][3][4]` nests as `((a[2])[3])[4]`: the outermost
-    /// array_declarator is the last dimension, so the chain is read from the
-    /// outside in and reversed. The first dimension is the base buffer
-    /// itself; dimension `d` is keyed `a` followed by `d` copies of `[*]`.
+    /// declarator, read as the layers of its type outward from the name
+    /// ([`Self::type_layers`]), followed by those of an array typedef it is
+    /// declared with. `T a[2][3][4]` is three arrays: the first is the base
+    /// buffer itself, and dimension `d` is keyed `a` followed by `d` copies
+    /// of `[*]`. A pointer is a layer too, one subscript deep: in
+    /// `T (*p)[4]` the four are `p[*]`, and in `T *names[3][8]` the eight
+    /// are `names[*]` and the pointers past them have no bound.
     fn extract_inner_dimensions(
         &self,
-        node: &Node,
-        base_name: &str,
+        decl_node: &Node,
+        declarator: &Node,
         source: &str,
         buffers: &mut HashMap<String, BufferInfo>,
         macros: &HashMap<String, i64>,
     ) {
-        let mut declarator = *node;
-        if declarator.kind() == "init_declarator" {
-            match declarator.child_by_field_name("declarator") {
-                Some(inner) => declarator = inner,
-                None => return,
-            }
-        }
-        let mut dimensions = Vec::new();
-        while declarator.kind() == "array_declarator" {
-            dimensions.push(declarator);
-            match declarator.child_by_field_name("declarator") {
-                Some(inner) => declarator = inner,
-                None => return,
-            }
-        }
-        dimensions.reverse();
-        // `T (*p)[4]` points to arrays of four: `p` itself is no buffer
-        // (extract_buffer_from_array_declarator makes none), and each
-        // declared dimension sits one subscript further in, `p[*]` = 4.
-        while declarator.kind() == "parenthesized_declarator" {
-            match declarator.named_child(0) {
-                Some(inner) => declarator = inner,
-                None => return,
-            }
-        }
-        let (base_name, first) = match declarator.kind() {
-            "identifier" if !base_name.is_empty() => (base_name.to_string(), 1),
-            "pointer_declarator" => match declarator.child_by_field_name("declarator") {
-                Some(name) if name.kind() == "identifier" => {
-                    (get_node_text(&name, source).to_string(), 0)
-                }
-                _ => return,
-            },
-            _ => return,
+        let Some((name, layers)) = self.declared_layers(decl_node, declarator, source, macros)
+        else {
+            return;
         };
-        let base_name = base_name.as_str();
-        for (index, dimension) in dimensions.iter().enumerate().skip(first) {
-            let depth = index + 1 - first;
-            let Some(mut size) = self.extract_array_size(dimension, source) else {
+        // The rows of an array are as long as declared whatever its own
+        // length is, so they are recorded even where that length gave no
+        // buffer (`int a[n][4]`, `extern int a[][4]`), and for every
+        // declarator of the declaration, not only the one the base buffer
+        // came from.
+        let base_name = name.as_str();
+        for (depth, layer) in layers.iter().enumerate().skip(1) {
+            let TypeLayer::Array(Some(size), line) = layer else {
                 continue;
             };
-            // Resolve macro constants in buffer size
-            if let BufferSize::Symbolic(ref sym) = size {
-                if let Some(&value) = macros.get(sym) {
-                    size = BufferSize::Static(value as usize);
-                }
-            }
             buffers.insert(
                 Self::dimension_key(base_name, depth),
                 BufferInfo {
                     name: base_name.to_string(),
-                    size,
+                    size: size.clone(),
                     element_type: "array_element".to_string(),
-                    allocation_line: dimension.start_position().row + 1,
+                    allocation_line: *line,
                     alloc_bytes: None,
                 },
             );
         }
+    }
+
+    /// The name `declarator` declares and the layers of its type read
+    /// outward from that name: `a[3][4]` is two arrays, `*names[3][8]` two
+    /// arrays and then a pointer, `(*aps[3])[4]` an array, a pointer and an
+    /// array. Each array carries its size, with macro constants resolved,
+    /// and its line.
+    fn type_layers(
+        &self,
+        declarator: &Node,
+        source: &str,
+        macros: &HashMap<String, i64>,
+    ) -> Option<(String, Vec<TypeLayer>)> {
+        match declarator.kind() {
+            "identifier" | "field_identifier" | "type_identifier" => {
+                Some((get_node_text(declarator, source).to_string(), Vec::new()))
+            }
+            "init_declarator" | "parenthesized_declarator" => {
+                let inner = declarator
+                    .child_by_field_name("declarator")
+                    .or_else(|| declarator.named_child(0))?;
+                self.type_layers(&inner, source, macros)
+            }
+            "array_declarator" => {
+                let inner = declarator.child_by_field_name("declarator")?;
+                let (name, mut layers) = self.type_layers(&inner, source, macros)?;
+                let size = self
+                    .extract_array_size(declarator, source)
+                    .map(|size| match size {
+                        BufferSize::Symbolic(ref sym) => macros
+                            .get(sym)
+                            .map_or(size.clone(), |&value| BufferSize::Static(value as usize)),
+                        size => size,
+                    });
+                layers.push(TypeLayer::Array(size, declarator.start_position().row + 1));
+                Some((name, layers))
+            }
+            "pointer_declarator" => {
+                let inner = declarator.child_by_field_name("declarator")?;
+                let (name, mut layers) = self.type_layers(&inner, source, macros)?;
+                layers.push(TypeLayer::Pointer);
+                Some((name, layers))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::type_layers`] of one declarator of `decl` (a declaration,
+    /// a member's or a typedef's), followed by the layers of the array
+    /// typedef `decl`'s type names, if it names one. The typedef is the one
+    /// the name binds to where `decl` is written (ADR-0006), so a block's
+    /// own typedef hides a file-scope one of the same name, and a typedef
+    /// of a typedef is read through the one it names in turn.
+    fn declared_layers(
+        &self,
+        decl: &Node,
+        declarator: &Node,
+        source: &str,
+        macros: &HashMap<String, i64>,
+    ) -> Option<(String, Vec<TypeLayer>)> {
+        let (name, mut layers) = self.type_layers(declarator, source, macros)?;
+        let mut decl = *decl;
+        // A typedef chain is finite in a well-formed file; the bound only
+        // stops a misparse from looping.
+        for _ in 0..16 {
+            let Some(named) = decl
+                .child_by_field_name("type")
+                .filter(|t| t.kind() == "type_identifier")
+            else {
+                break;
+            };
+            let type_name = get_node_text(&named, source);
+            let Some(typedef) = crate::utility::cert_c::ast_utils::typedef_definition_in_scope(
+                &named, type_name, source,
+            ) else {
+                break;
+            };
+            let mut cursor = typedef.walk();
+            let Some(own) = typedef
+                .children_by_field_name("declarator", &mut cursor)
+                .filter_map(|d| self.type_layers(&d, source, macros))
+                .find(|(declared, _)| declared == type_name)
+            else {
+                break;
+            };
+            layers.extend(own.1);
+            decl = typedef;
+        }
+        Some((name, layers))
+    }
+
+    /// The dimension a subscript of a struct or union member yields, read
+    /// off the member's own declaration: `s.a[0]` is a row of `int a[3][4]`,
+    /// four elements. The member is found through the declaration of the
+    /// object it belongs to, the structure that declaration names, and that
+    /// structure's member of the name (ADR-0006), never by the member's
+    /// name alone, which two structures may both use. `None` unless every
+    /// declaration of the member found gives the dimension one size.
+    fn member_dimension(
+        &self,
+        node: &Node,
+        source: &str,
+        macros: &HashMap<String, i64>,
+    ) -> Option<BufferInfo> {
+        let depth = Self::subscript_depth(node);
+        let mut base = *node;
+        loop {
+            let next = if base.kind() == "subscript_expression" {
+                base.child(0)
+            } else {
+                Self::dereferenced_operand(&base)
+            };
+            match next {
+                Some(array) => base = array,
+                None => break,
+            }
+        }
+        if base.kind() != "field_expression" || depth == 0 {
+            return None;
+        }
+        let field_name = get_node_text(&base.child_by_field_name("field")?, source).to_string();
+        let members = self.member_declarators(&base, source)?;
+        let mut found: Option<(BufferSize, usize)> = None;
+        for (field, declarator) in &members {
+            let (_, layers) = self.declared_layers(field, declarator, source, macros)?;
+            let TypeLayer::Array(Some(size), line) = layers.get(depth)? else {
+                return None;
+            };
+            match &found {
+                None => found = Some((size.clone(), *line)),
+                Some((first, _)) if format!("{first:?}") == format!("{size:?}") => {}
+                Some(_) => return None,
+            }
+        }
+        let (size, line) = found?;
+        Some(BufferInfo {
+            name: field_name,
+            size,
+            element_type: "array_element".to_string(),
+            allocation_line: line,
+            alloc_bytes: None,
+        })
+    }
+
+    /// The declarations of the member a `field_expression` reads, as their
+    /// `field_declaration`s and declarators: the object's declaration is
+    /// resolved (ADR-0006), or the enclosing member's for `a.b.c`, and the
+    /// structure it names is searched for the member.
+    fn member_declarators<'t>(
+        &self,
+        field_expression: &Node<'t>,
+        source: &str,
+    ) -> Option<Vec<(Node<'t>, Node<'t>)>> {
+        let field = get_node_text(&field_expression.child_by_field_name("field")?, source);
+        let mut object = field_expression.child_by_field_name("argument")?;
+        loop {
+            object = match object.kind() {
+                "parenthesized_expression" => object.named_child(0)?,
+                "subscript_expression" => object.child(0)?,
+                "pointer_expression" => object.child_by_field_name("argument")?,
+                _ => break,
+            };
+        }
+        let holder = match object.kind() {
+            "identifier" => {
+                resolve_identifier_declarator(&object, get_node_text(&object, source), source)?.0
+            }
+            "field_expression" => {
+                let outer = self.member_declarators(&object, source)?;
+                match outer.as_slice() {
+                    [(field, _)] => *field,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let members: Vec<(Node<'t>, Node<'t>)> =
+            crate::utility::cert_c::declarator_utils::record_definitions_of(&holder, source)
+                .iter()
+                .flat_map(|record| {
+                    crate::utility::cert_c::declarator_utils::member_declarations(
+                        record, field, source,
+                    )
+                })
+                .collect();
+        (!members.is_empty()).then_some(members)
+    }
+
+    /// Whether `node` lies in the type name the nearest enclosing `sizeof`
+    /// is given, `sizeof(int[z[0][5]])`. A subscript is never an integer
+    /// constant expression, so an array size it is part of makes the type
+    /// a variable length array, and `sizeof` evaluates that size (C11
+    /// 6.5.3.4p2). `_Alignof` never evaluates its operand.
+    fn sizes_sizeof_type(node: &Node) -> bool {
+        let mut in_type = false;
+        let mut child = *node;
+        while let Some(parent) = child.parent() {
+            match parent.kind() {
+                "type_descriptor" => in_type = true,
+                "sizeof_expression" => return in_type,
+                "alignof_expression" => return false,
+                kind if kind.ends_with("_statement")
+                    || matches!(kind, "declaration" | "function_definition") =>
+                {
+                    return false
+                }
+                _ => {}
+            }
+            child = parent;
+        }
+        false
+    }
+
+    /// Whether the subscript `node` yields a variable length array: some
+    /// dimension of its array at or past the subscript's depth has a size
+    /// read from a variable. A member is never one.
+    fn yields_variable_length_array(
+        node: &Node,
+        source: &str,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> bool {
+        let mut base = *node;
+        while base.kind() == "subscript_expression" {
+            match base.child(0) {
+                Some(array) => base = array,
+                None => return false,
+            }
+        }
+        if base.kind() != "identifier" {
+            return false;
+        }
+        let name = get_node_text(&base, source);
+        let depth = Self::subscript_depth(node);
+        (depth..depth + 8).any(|d| {
+            buffers
+                .get(&Self::dimension_key(name, d))
+                .is_some_and(|b| matches!(b.size, BufferSize::Symbolic(_) | BufferSize::Dynamic(_)))
+        })
     }
 
     /// The buffers key of the dimension `depth` subscripts into `base`:
@@ -12529,6 +12761,15 @@ fn subtree_has_strict_less_bound(root: Node, source: &str) -> bool {
 }
 
 /// The array operand of a `subscript_expression`, as written.
+/// One layer of a declared type, read outward from the declared name: an
+/// array of the size given (`None` when the size is not read) on its line,
+/// or a pointer.
+#[derive(Clone, Debug)]
+enum TypeLayer {
+    Array(Option<BufferSize>, usize),
+    Pointer,
+}
+
 fn subscript_base<'s>(node: Node, source: &'s str) -> Option<&'s str> {
     let base = node.child_by_field_name("argument")?;
     Some(source[base.start_byte()..base.end_byte()].trim())
