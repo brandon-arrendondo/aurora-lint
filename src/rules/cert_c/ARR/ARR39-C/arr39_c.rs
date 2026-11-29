@@ -95,6 +95,7 @@ impl CertRule for Arr39C {
             env: OnceCell::new(),
             macros: OnceCell::new(),
             variable_types: RefCell::new(HashMap::new()),
+            tag_declarations: OnceCell::new(),
             byte_counts: RefCell::new(HashMap::new()),
             element_steps: RefCell::new(HashMap::new()),
         };
@@ -118,6 +119,9 @@ struct OperandTypes<'a> {
     env: OnceCell<TypeEnv<'a>>,
     /// The file's object-like macros, with the offset of each `#define`.
     macros: OnceCell<HashMap<String, Vec<usize>>>,
+    /// The struct and union specifiers that declare each tag in its scope
+    /// ([`Self::tag_declarations`]).
+    tag_declarations: OnceCell<HashMap<String, Vec<(Node<'a>, bool)>>>,
     /// [`Arr39C::is_byte_count`]'s answers, by node id and hop depth.
     byte_counts: RefCell<HashMap<(usize, usize), bool>>,
     /// [`Self::steps_by_elements`]' answers, by node id.
@@ -294,17 +298,24 @@ impl<'a> OperandTypes<'a> {
         }
     }
 
-    /// Whether a definition of the struct or union `tag` that `operand`'s
-    /// element type names is visible where that type is written (ADR-0006):
-    /// at `operand`'s declaration when it names an object, else at
-    /// `operand` itself. One in this file is found by scope
-    /// ([`declarator_utils::record_definitions_in_scope`]), so a same-named
-    /// tag defined inside another function's block does not complete it;
-    /// one only a header defines is found in the project's field tables,
-    /// which file every file-scope struct and union.
+    /// Whether the struct or union `tag` that `operand`'s element type names
+    /// is complete where `operand` is used (ADR-0006). The tag names the type
+    /// the innermost scope around `operand`'s declaration (its own position
+    /// when it names no object) gives it: a scope that defines the tag
+    /// anywhere in it, or redeclares it bodiless (`struct s;`) before the
+    /// declaration. That type is complete at the use when a definition of it
+    /// in that scope comes first. So a same-named tag defined inside another
+    /// function's block, a definition later in the file than the use, and an
+    /// outer definition a block hides behind `struct s;` each leave it
+    /// incomplete, and a file-scope pointer declared before its tag's
+    /// definition and used after it is complete. A tag the file declares at
+    /// file scope only bodiless (`struct s;`), or declares in no scope around
+    /// the declaration, is the file-scope tag a header or another file may
+    /// define: the project's field tables answer for it, which file every
+    /// file-scope struct and union.
     fn defines_record(&self, operand: &Node, tag: &str) -> bool {
         let operand = Arr39C::unparenthesized(*operand);
-        let site = if operand.kind() == "identifier" {
+        let declared_at = if operand.kind() == "identifier" {
             ast_utils::resolve_identifier_declarator(
                 &operand,
                 ast_utils::get_node_text(&operand, self.source),
@@ -314,10 +325,96 @@ impl<'a> OperandTypes<'a> {
         } else {
             operand
         };
+        let in_tables = || {
+            self.visible.struct_field_shapes.contains_key(tag)
+                || self.visible.struct_field_types.contains_key(tag)
+        };
+        let declarations = self.tag_declarations(tag);
+        // The scope whose `tag` the declaration names, innermost first.
+        let Some(scope) = self.scopes_around(&declared_at).into_iter().find(|&scope| {
+            declarations.iter().any(|(at, defines)| {
+                self.scope_of(at) == scope
+                    && (*defines || at.start_byte() < declared_at.start_byte())
+            })
+        }) else {
+            // No scope around the declaration declares the tag: it is the
+            // file-scope one, which a header or another file defines.
+            return in_tables();
+        };
+        let defined_in_scope = declarations
+            .iter()
+            .any(|(at, defines)| *defines && self.scope_of(at) == scope);
+        if !defined_in_scope {
+            // Only a bodiless `struct tag;`: in a block a new type that
+            // block never completes, at file scope the type a header may.
+            return scope == self.root.id() && in_tables();
+        }
+        // A definition of that type the use sees, with the preprocessor arms
+        // `record_definitions_in_scope` reads.
         ["struct_specifier", "union_specifier"].iter().any(|kind| {
-            !declarator_utils::record_definitions_in_scope(&site, kind, tag, self.source).is_empty()
-        }) || self.visible.struct_field_shapes.contains_key(tag)
-            || self.visible.struct_field_types.contains_key(tag)
+            declarator_utils::record_definitions_in_scope(&operand, kind, tag, self.source)
+                .iter()
+                .any(|definition| self.scope_of(definition) == scope)
+        })
+    }
+
+    /// Every struct or union specifier in the file that declares `tag` in
+    /// its scope, with whether it defines it: one with a body, or a bodiless
+    /// `struct tag;` standing alone as a declaration. A specifier only used
+    /// as a type (`struct tag *p;`) declares nothing here.
+    fn tag_declarations(&self, tag: &str) -> Vec<(Node<'a>, bool)> {
+        self.tag_declarations
+            .get_or_init(|| {
+                let mut by_tag: HashMap<String, Vec<(Node<'a>, bool)>> = HashMap::new();
+                for specifier in query::find_descendants_of_kinds(
+                    self.root,
+                    &["struct_specifier", "union_specifier"],
+                ) {
+                    let Some(name) = specifier.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let defines = specifier.child_by_field_name("body").is_some();
+                    // `struct tag;` parses as the specifier and its `;` in
+                    // the block or file itself, or as a declaration with no
+                    // declarator.
+                    let redeclares = !defines
+                        && specifier.parent().is_some_and(|p| match p.kind() {
+                            "declaration" => p.child_by_field_name("declarator").is_none(),
+                            "compound_statement" | "translation_unit" => {
+                                specifier.next_sibling().is_some_and(|n| n.kind() == ";")
+                            }
+                            _ => false,
+                        });
+                    if defines || redeclares {
+                        by_tag
+                            .entry(ast_utils::get_node_text(&name, self.source).to_string())
+                            .or_default()
+                            .push((specifier, defines));
+                    }
+                }
+                by_tag
+            })
+            .get(tag)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The id of the block `node` is in, or of the file when it is in none. A tag declared
+    /// inside a structure's body belongs to the scope around that structure
+    /// (C11 6.2.1p4), which this is too.
+    fn scope_of(&self, node: &Node) -> usize {
+        ast_utils::ancestors(node)
+            .find(|a| a.kind() == "compound_statement")
+            .map_or(self.root.id(), |block| block.id())
+    }
+
+    /// The ids of the blocks around `node`, innermost first, then the file's.
+    fn scopes_around(&self, node: &Node) -> Vec<usize> {
+        ast_utils::ancestors(node)
+            .filter(|a| a.kind() == "compound_statement")
+            .map(|block| block.id())
+            .chain(std::iter::once(self.root.id()))
+            .collect()
     }
 
     /// Whether `operand` names an object its declaration gives `wchar_t`

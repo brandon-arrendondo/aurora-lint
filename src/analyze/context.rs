@@ -1132,7 +1132,8 @@ pub struct ProjectContext {
     /// Struct and union field types: maps `tag -> field_name -> type_text`.
     /// Enables resolving types of `field_expression` nodes (e.g., `s->count` → "int").
     /// A union is filed like a struct; its `struct_field_shapes` table says
-    /// its members share storage.
+    /// its members share storage. A union never replaces a struct filed
+    /// under the same tag by another file (`prescan::merge_record_tables`).
     pub struct_field_types: Arc<HashMap<String, HashMap<String, String>>>,
     /// Names of struct (and typedef-aliased) types declared
     /// `__attribute__((packed))` (directly or via a macro like

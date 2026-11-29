@@ -1306,8 +1306,12 @@ fn prescan_file_list(
         for (name, indices) in r.restrict_params {
             restrict_params.entry(name).or_insert(indices);
         }
-        struct_field_types.extend(r.struct_field_types);
-        struct_field_shapes.extend(r.struct_field_shapes);
+        merge_record_tables(
+            &mut struct_field_types,
+            &mut struct_field_shapes,
+            r.struct_field_types,
+            r.struct_field_shapes,
+        );
         struct_typedef_aliases.extend(r.struct_typedef_aliases);
         typedef_types.extend(r.typedef_types);
         if !r.typedef_arms.is_empty() {
@@ -8128,6 +8132,12 @@ fn collect_from_struct_specifier(
 /// says that two of them share storage.
 pub(crate) const ANONYMOUS_UNION_KEY: &str = "(union)";
 
+/// The key a union's own shape table files, besides [`ANONYMOUS_UNION_KEY`],
+/// so that merging the files' tables can tell a union from a struct of the
+/// same name ([`merge_record_tables`]). Like that key it collides with no
+/// member or path.
+pub(crate) const UNION_RECORD_KEY: &str = "(union record)";
+
 /// File the member shapes `extract_struct_fields` does not reach, in `shapes`
 /// only -- `struct_field_types` and what reads it stay as they were:
 ///
@@ -8229,11 +8239,47 @@ fn member_declarations<'t>(body: &Node<'t>) -> Vec<Node<'t>> {
 /// tell they are not.
 fn mark_union_members(specifier: &Node, owner: &str, shapes: &mut FieldTable) {
     if specifier.kind() == "union_specifier" {
-        shapes
-            .entry(owner.to_string())
-            .or_default()
-            .insert(ANONYMOUS_UNION_KEY.to_string(), "?".to_string());
+        let table = shapes.entry(owner.to_string()).or_default();
+        table.insert(ANONYMOUS_UNION_KEY.to_string(), "?".to_string());
+        table.insert(UNION_RECORD_KEY.to_string(), "?".to_string());
     }
+}
+
+/// Merge one file's struct and union tables into the project's, a later
+/// file's definition of a name replacing an earlier one's, except that a
+/// union never replaces a struct. A struct tag and a union tag of the same
+/// spelling are different types in different translation units (`struct u`
+/// in one header, `union u` in another), and the tables key both by the
+/// bare name: the struct keeps the entry, so no file that sees only the
+/// struct reads the union's members, as before unions were filed. A file
+/// that defines the union itself reads its own definition
+/// (`VisibleTypes::for_file`).
+fn merge_record_tables(
+    types: &mut FieldTable,
+    shapes: &mut FieldTable,
+    file_types: FieldTable,
+    file_shapes: FieldTable,
+) {
+    let is_union = |table: Option<&HashMap<String, String>>| {
+        table.is_some_and(|t| t.contains_key(UNION_RECORD_KEY))
+    };
+    let kept: HashSet<String> = file_shapes
+        .iter()
+        .filter(|(name, table)| {
+            is_union(Some(table)) && shapes.get(*name).is_some_and(|held| !is_union(Some(held)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    types.extend(
+        file_types
+            .into_iter()
+            .filter(|(name, _)| !kept.contains(name)),
+    );
+    shapes.extend(
+        file_shapes
+            .into_iter()
+            .filter(|(name, _)| !kept.contains(name)),
+    );
 }
 
 /// Extract fields from a `type_definition` containing a struct specifier.
@@ -10131,11 +10177,14 @@ fn collect_header_tables(
     packed_macro_names: &mut HashSet<String>,
 ) {
     // Collect struct field types from resolved headers
-    collect_struct_tables(
-        root,
-        hsource,
+    let mut header_types = HashMap::new();
+    let mut header_shapes = HashMap::new();
+    collect_struct_tables(root, hsource, &mut header_types, &mut header_shapes);
+    merge_record_tables(
         Arc::make_mut(&mut context.struct_field_types),
         Arc::make_mut(&mut context.struct_field_shapes),
+        header_types,
+        header_shapes,
     );
     collect_packed_structs(
         root,
@@ -11080,6 +11129,83 @@ typedef LONG    (WINAPI * MA_PFN_RegOpenKeyExA)(HKEY hKey, const char* lpSubKey,
             ctx.typedef_types.get("DWORD64").map(String::as_str),
             Some("WORD")
         );
+    }
+
+    #[test]
+    fn a_union_is_filed_with_its_members_marked_as_sharing_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cell.h"),
+            "union cell { long l; double d; };\n\
+             typedef union { int *ip; char *cp; } slot_t;\n\
+             struct holder { union { int i; float f; }; int n; };\n",
+        )
+        .unwrap();
+        let ctx = prescan_directories(
+            &[dir.path().to_string_lossy().to_string()],
+            None,
+            &|_, _| false,
+            Default::default(),
+        )
+        .unwrap();
+        for name in ["cell", "slot_t"] {
+            let shapes = &ctx.struct_field_shapes[name];
+            assert!(shapes.contains_key(ANONYMOUS_UNION_KEY), "{name}");
+            assert!(shapes.contains_key(UNION_RECORD_KEY), "{name}");
+        }
+        assert_eq!(
+            ctx.struct_field_types["cell"].get("d").map(String::as_str),
+            Some("double")
+        );
+        assert_eq!(
+            ctx.struct_field_types["slot_t"]
+                .get("ip")
+                .map(String::as_str),
+            Some("int *")
+        );
+        // A struct with an anonymous union member says its members share
+        // storage, and is still no union.
+        let holder = &ctx.struct_field_shapes["holder"];
+        assert!(holder.contains_key(ANONYMOUS_UNION_KEY));
+        assert!(!holder.contains_key(UNION_RECORD_KEY));
+    }
+
+    #[test]
+    fn a_union_never_replaces_a_struct_of_the_same_tag() {
+        // `struct u` in one header and `union u` in another are different
+        // types; each file includes one. Whichever is read last, the struct
+        // keeps the bare tag's entry, as it did before unions were filed.
+        for union_header in ["0_union.h", "z_union.h"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("m_struct.h"), "struct u { int d; };\n").unwrap();
+            std::fs::write(dir.path().join(union_header), "union u { double d; };\n").unwrap();
+            std::fs::write(
+                dir.path().join("a.c"),
+                "#include \"m_struct.h\"\nint f(int y, struct u *x) { return y / x->d; }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("b.c"),
+                format!("#include \"{union_header}\"\ndouble g(double y, union u *x) {{ return y / x->d; }}\n"),
+            )
+            .unwrap();
+            let ctx = prescan_directories(
+                &[dir.path().to_string_lossy().to_string()],
+                None,
+                &|_, _| false,
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                ctx.struct_field_types["u"].get("d").map(String::as_str),
+                Some("int"),
+                "{union_header}"
+            );
+            assert!(
+                !ctx.struct_field_shapes["u"].contains_key(UNION_RECORD_KEY),
+                "{union_header}"
+            );
+        }
     }
 
     // -- function summary merging across variants --

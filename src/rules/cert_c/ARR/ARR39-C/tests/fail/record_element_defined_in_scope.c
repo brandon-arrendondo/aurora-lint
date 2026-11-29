@@ -2,12 +2,14 @@
  * Rule: ARR39-C
  * Source: synthetic
  * Status: FAIL - Should trigger ARR39-C violation
- * Expect: count=4
+ * Expect: count=5
  *
  * A pointer to a struct or union whose definition is in scope steps by
  * that type's size, so adding a byte count to it scales twice: a union
- * defined at file scope, a pointer member reached through a union, and a
- * struct a block defines before using it.
+ * defined at file scope, a pointer member reached through a union, a
+ * struct a block defines before using it, and a file-scope pointer declared
+ * before its tag's definition and used after it, where the type is
+ * complete.
  */
 
 #include <stddef.h>
@@ -21,6 +23,18 @@ union slot {
     int *ip;
     char *cp;
 };
+
+struct late *late_items;
+
+struct late {
+    long a;
+    long b;
+};
+
+struct late *after_definition(size_t n)
+{
+    return late_items + n * sizeof(long); /* Expect: here */
+}
 
 union cell *next_cell(union cell *c, size_t n)
 {
