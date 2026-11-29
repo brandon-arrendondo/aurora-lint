@@ -23,8 +23,9 @@ use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils::{
     descendants_of_kinds_with, get_function_parameters, is_array_parameter_type,
     is_function_parameter, is_inside_loop, is_pointer_type, is_write_context,
-    resolve_identifier_binding, tree_root, IdentifierBinding,
+    resolve_identifier_binding, tree_root, IdentifierBinding, ScopeDeclarations,
 };
+use crate::utility::cert_c::automatic_storage::automatic_address;
 use crate::utility::cert_c::overflow_helpers::collect_variable_types;
 use crate::utility::cert_c::size_analysis::{
     find_allocation_size, find_element_size, find_string_literal_length,
@@ -2064,6 +2065,12 @@ fn check_return_local_array(
 
     // Find the containing function
     let function_node = function?;
+
+    // The name must resolve to an array with automatic storage: a
+    // block-scope `static` or `extern` array, a thread-local one, a
+    // file-scope one or a parameter outlives the call (ADR-0006: the
+    // declaration that binds this occurrence, not the spelling).
+    automatic_address(&return_node, &ScopeDeclarations::default(), source)?;
 
     // Search for local array declaration with this name
     // Sanitized so a comment/string literal containing "name[" text can't
