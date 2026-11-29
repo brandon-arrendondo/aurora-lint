@@ -698,6 +698,78 @@ pub fn member_declarations<'a>(
     found
 }
 
+/// [`member_declarations`] of `field` in `record`, less those the
+/// preprocessor arms around them leave out of effect at `site`, a use of
+/// the member: a declaration in an arm that is never taken (`#if 0`, an arm
+/// after `#if 1`, one that stops at `#error`), or in an arm of a
+/// conditional that holds `site` other than `site`'s own arm. A declaration
+/// in an arm some configuration takes stays, so that every declaration a
+/// compiled access can read is among those returned (ADR-0010).
+pub fn member_declarations_in_effect<'a>(
+    record: &Node<'a>,
+    field: &str,
+    site: &Node,
+    source: &str,
+) -> Vec<(Node<'a>, Node<'a>)> {
+    member_declarations(record, field, source)
+        .into_iter()
+        .filter(|(declaration, _)| arms_admit(declaration, site, source, &|_| true) != Some(false))
+        .collect()
+}
+
+/// The declaration whose type is the structure or union a
+/// `field_expression` reads its member from: the object's `declaration`
+/// or `parameter_declaration`, resolved where the expression is
+/// (ADR-0006), or, for `a.b.c`, the `field_declaration` of `b` read the same
+/// way, when exactly one is found. Parentheses, subscripts and `*` around
+/// the object are looked through (`(*p).n`, `v[i].n`); the declarator's own
+/// pointer and array derivations are not read. `None` for an object this
+/// does not resolve, as a call's result or a name declared in a header.
+pub fn field_expression_holder<'a>(field_expression: &Node<'a>, source: &str) -> Option<Node<'a>> {
+    let mut object = field_expression.child_by_field_name("argument")?;
+    loop {
+        object = match object.kind() {
+            "parenthesized_expression" => object.named_child(0)?,
+            "subscript_expression" => object.child(0)?,
+            "pointer_expression" => object.child_by_field_name("argument")?,
+            _ => break,
+        };
+    }
+    match object.kind() {
+        "identifier" => crate::utility::cert_c::ast_utils::resolve_identifier_declarator(
+            &object,
+            &source[object.byte_range()],
+            source,
+        )
+        .map(|(declaration, _)| declaration),
+        "field_expression" => match field_expression_members(&object, source)?.as_slice() {
+            [(field, _)] => Some(*field),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The declarations of the member a `field_expression` reads, as their
+/// `field_declaration`s and declarators: those of its name in each
+/// definition of the structure or union its [`field_expression_holder`]
+/// names ([`record_definitions_of`]), never a member found by its name
+/// alone, which two structures may both use. Every arm's declaration is
+/// returned; [`member_declarations_in_effect`] leaves out the ones no
+/// configuration compiling the access reads. `None` when none is found.
+pub fn field_expression_members<'a>(
+    field_expression: &Node<'a>,
+    source: &str,
+) -> Option<Vec<(Node<'a>, Node<'a>)>> {
+    let field = &source[field_expression.child_by_field_name("field")?.byte_range()];
+    let holder = field_expression_holder(field_expression, source)?;
+    let members: Vec<(Node<'a>, Node<'a>)> = record_definitions_of(&holder, source)
+        .iter()
+        .flat_map(|record| member_declarations(record, field, source))
+        .collect();
+    (!members.is_empty()).then_some(members)
+}
+
 /// The `field_identifier` a member declarator declares, through pointer,
 /// array, parenthesized and attributed declarators. `None` for a bit-field
 /// without a name and for a shape this does not read.

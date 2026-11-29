@@ -11584,7 +11584,8 @@ impl Arr30C {
             return None;
         }
         let field_name = get_node_text(&base.child_by_field_name("field")?, source).to_string();
-        let members = self.member_declarators(&base, source)?;
+        let members =
+            crate::utility::cert_c::declarator_utils::field_expression_members(&base, source)?;
         let mut found: Option<(BufferSize, usize)> = None;
         for (field, declarator) in &members {
             let (_, layers) = self.declared_layers(field, declarator, source, macros)?;
@@ -11605,50 +11606,6 @@ impl Arr30C {
             allocation_line: line,
             alloc_bytes: None,
         })
-    }
-
-    /// The declarations of the member a `field_expression` reads, as their
-    /// `field_declaration`s and declarators: the object's declaration is
-    /// resolved (ADR-0006), or the enclosing member's for `a.b.c`, and the
-    /// structure it names is searched for the member.
-    fn member_declarators<'t>(
-        &self,
-        field_expression: &Node<'t>,
-        source: &str,
-    ) -> Option<Vec<(Node<'t>, Node<'t>)>> {
-        let field = get_node_text(&field_expression.child_by_field_name("field")?, source);
-        let mut object = field_expression.child_by_field_name("argument")?;
-        loop {
-            object = match object.kind() {
-                "parenthesized_expression" => object.named_child(0)?,
-                "subscript_expression" => object.child(0)?,
-                "pointer_expression" => object.child_by_field_name("argument")?,
-                _ => break,
-            };
-        }
-        let holder = match object.kind() {
-            "identifier" => {
-                resolve_identifier_declarator(&object, get_node_text(&object, source), source)?.0
-            }
-            "field_expression" => {
-                let outer = self.member_declarators(&object, source)?;
-                match outer.as_slice() {
-                    [(field, _)] => *field,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        let members: Vec<(Node<'t>, Node<'t>)> =
-            crate::utility::cert_c::declarator_utils::record_definitions_of(&holder, source)
-                .iter()
-                .flat_map(|record| {
-                    crate::utility::cert_c::declarator_utils::member_declarations(
-                        record, field, source,
-                    )
-                })
-                .collect();
-        (!members.is_empty()).then_some(members)
     }
 
     /// Whether `node` is evaluated because it is part of an array size in

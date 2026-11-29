@@ -3431,17 +3431,9 @@ fn try_evaluate_range_uncached(
                 }
                 contract_return_range(callee.utf8_text(source.as_bytes()).ok()?)
             }),
-        // Struct member access: obj.field or obj->field.
-        // Try to bound by the declared type of the field by searching the source for
-        // `uint8_t fieldName` / `uint16_t fieldName` etc. in struct definitions.
-        "field_expression" => {
-            if let Some(field_node) = node.child_by_field_name("field") {
-                let field_name = field_node.utf8_text(source.as_bytes()).ok()?;
-                bound_from_field_type(field_name, source)
-            } else {
-                None
-            }
-        }
+        // Struct member access, `obj.field` or `obj->field`: bounded by the
+        // narrow type the member is declared with.
+        "field_expression" => bound_from_field_type(node, source),
         "update_expression" => {
             // data++ / data-- / ++data / --data
             let arg = node.child_by_field_name("argument")?;
@@ -3572,33 +3564,72 @@ const FIELD_TYPE_BOUNDS: &[(&str, i64)] = &[
     ("int16_t", 32767),
 ];
 
-/// What [`bound_from_field_type`] has read of one source text: the trimmed
-/// lines that can name a field's type, in order, and the answer for each
-/// field name asked about.
-struct FieldTypeLines {
-    /// Every trimmed line that spells `int8_t` or `int16_t`. Each name in
-    /// [`FIELD_TYPE_BOUNDS`] contains one of the two, so no other line can
-    /// match.
-    candidates: Vec<(usize, usize)>,
-    bounds: HashMap<String, Option<ValueRange>>,
-}
+/// The bounds [`bound_from_field_type`] has found in one source text, by
+/// the byte span of the declaration the object was resolved to and the
+/// member's name.
+type FieldBounds = HashMap<(usize, usize, String), Option<ValueRange>>;
 
 thread_local! {
-    /// [`FieldTypeLines`] per source text asked about on this thread, each
-    /// with its text's [`SourceIdentity`] (see [`ARM_CONSTANTS`]). The scan
-    /// it saves reads every line of the text, once per field expression an
-    /// evaluation meets. Forgotten before each file with
-    /// [`forget_arm_constants`].
-    static FIELD_TYPES: std::cell::RefCell<Vec<(SourceIdentity, FieldTypeLines)>> =
+    /// [`FieldBounds`] per source text asked about on this thread, each
+    /// with its text's [`SourceIdentity`] (see [`ARM_CONSTANTS`]), so that
+    /// the record and its members are looked up once per object
+    /// declaration and member rather than once per field expression.
+    /// Forgotten before each file with [`forget_arm_constants`].
+    static FIELD_TYPES: std::cell::RefCell<Vec<(SourceIdentity, FieldBounds)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Search the source for a struct field declaration matching `field_name` and
-/// return a conservative `ValueRange` based on the declared type.
-/// This allows VRA to bound struct field accesses by their declared type width
-/// (e.g., `uint8_t length` → [0, 255]) without full struct-type resolution.
-/// Read once per text and field name ([`FIELD_TYPES`]).
-fn bound_from_field_type(field_name: &str, source: &str) -> Option<ValueRange> {
+/// The range the declared type of the member a `field_expression` reads
+/// confines it to, when that type is one of [`FIELD_TYPE_BOUNDS`]:
+/// `uint8_t length` is in `[0, 255]`. The member is the one the object's
+/// own declaration gives it: the object is resolved, the structure or union
+/// its declaration names is found, and that record's member of the name is
+/// read (`declarator_utils::field_expression_holder`), so a narrow member
+/// of the same name in another structure, a member whose name merely
+/// contains it (`header_len` for `len`) or a declaration in an arm no
+/// configuration takes never bounds it (ADR-0006). Every declaration of the
+/// member some configuration compiling the access reads must give the same
+/// bound (ADR-0010): an `int len` in one arm and a `uint8_t len` in another
+/// give none. `None` whenever the member is not found in this file, as for
+/// a structure a header defines: an unknown bound, never a guess. Looked up
+/// once per object declaration and member ([`FIELD_TYPES`]); the arms of a
+/// member are inside its structure's body, which no use of the member is,
+/// so which of them are in effect does not depend on where the use is.
+fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueRange> {
+    use crate::utility::cert_c::declarator_utils as declarators;
+    let field = &source[field_expression.child_by_field_name("field")?.byte_range()];
+    let holder = declarators::field_expression_holder(field_expression, source)?;
+    let key = (holder.start_byte(), holder.end_byte(), field.to_string());
+    let known = FIELD_TYPES.with(|memo| {
+        memo.borrow()
+            .iter()
+            .find(|(of, _)| of.is(source))
+            .and_then(|(_, bounds)| bounds.get(&key).copied())
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let members: Vec<(Node, Node)> = declarators::record_definitions_of(&holder, source)
+        .iter()
+        .flat_map(|record| {
+            declarators::member_declarations_in_effect(record, field, field_expression, source)
+        })
+        .collect();
+    let mut bound: Option<ValueRange> = None;
+    for (declaration, declarator) in &members {
+        let Some(this) = member_bound(declaration, declarator, source) else {
+            bound = None;
+            break;
+        };
+        match bound {
+            None => bound = Some(this),
+            Some(first) if first == this => {}
+            Some(_) => {
+                bound = None;
+                break;
+            }
+        }
+    }
     FIELD_TYPES.with(|memo| {
         let mut memo = memo.borrow_mut();
         let at = match memo.iter().position(|(of, _)| of.is(source)) {
@@ -3607,74 +3638,34 @@ fn bound_from_field_type(field_name: &str, source: &str) -> Option<ValueRange> {
                 if memo.len() >= ARM_CONSTANT_BUFFERS {
                     memo.clear();
                 }
-                memo.push((
-                    SourceIdentity::of(source),
-                    FieldTypeLines {
-                        candidates: field_type_lines(source),
-                        bounds: HashMap::new(),
-                    },
-                ));
+                memo.push((SourceIdentity::of(source), HashMap::new()));
                 memo.len() - 1
             }
         };
-        let lines = &mut memo[at].1;
-        if let Some(known) = lines.bounds.get(field_name) {
-            return *known;
-        }
-        let bound = lines
-            .candidates
-            .iter()
-            .find_map(|&(start, end)| field_bound_on_line(&source[start..end], field_name));
-        lines.bounds.insert(field_name.to_string(), bound);
-        bound
-    })
+        memo[at].1.insert(key, bound);
+    });
+    bound
 }
 
-/// The byte span of every trimmed line of `source` that spells `int8_t` or
-/// `int16_t`, in order: the only lines [`field_bound_on_line`] can match.
-fn field_type_lines(source: &str) -> Vec<(usize, usize)> {
-    #[cfg(test)]
-    FIELD_TEXT_SCANS.with(|n| n.set(n.get() + 1));
-    source
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains("int8_t") || line.contains("int16_t"))
-        .map(|line| {
-            let start = line.as_ptr() as usize - source.as_ptr() as usize;
-            (start, start + line.len())
-        })
-        .collect()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Texts [`field_type_lines`] read on this thread.
-    static FIELD_TEXT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The bound a trimmed line gives `field_name` when it declares it with one
-/// of [`FIELD_TYPE_BOUNDS`]: lines like `uint8_t fieldName;` or `uint8_t
-/// fieldName,` within struct definitions. Simple text match -- false
-/// positives are suppressive (safe), false negatives leave the violation in
-/// place.
-fn field_bound_on_line(trimmed: &str, field_name: &str) -> Option<ValueRange> {
-    for (type_name, max_val) in FIELD_TYPE_BOUNDS {
-        if trimmed.contains(type_name) && trimmed.contains(field_name) {
-            // Verify the field name appears after the type (rough word-boundary check)
-            if let Some(type_pos) = trimmed.find(type_name) {
-                let after_type = &trimmed[type_pos + type_name.len()..];
-                if after_type.contains(field_name) {
-                    let min_val = if type_name.starts_with('u') {
-                        0
-                    } else {
-                        -(*max_val) - 1
-                    };
-                    return Some(ValueRange::new(min_val, *max_val));
-                }
-            }
-        }
+/// The bound one member declaration gives its member: the range of its
+/// type when that is one of [`FIELD_TYPE_BOUNDS`] and the declarator is
+/// the member's name alone, a bit-field's included (`uint8_t f : 3` holds
+/// no more than a `uint8_t`). A pointer or array member is no integer of
+/// that type.
+fn member_bound(declaration: &Node, declarator: &Node, source: &str) -> Option<ValueRange> {
+    if declarator.kind() != "field_identifier" {
+        return None;
     }
-    None
+    let type_name = &source[declaration.child_by_field_name("type")?.byte_range()];
+    let (_, max) = FIELD_TYPE_BOUNDS
+        .iter()
+        .find(|(name, _)| *name == type_name)?;
+    let min = if type_name.starts_with('u') {
+        0
+    } else {
+        -max - 1
+    };
+    Some(ValueRange::new(min, *max))
 }
 
 // ---------------------------------------------------------------------------
@@ -5272,95 +5263,117 @@ mod tests {
         try_evaluate_expr(&ident, code, &MacroConstantMap::new())
     }
 
-    /// [`bound_from_field_type`] as it read the text before it remembered
-    /// anything: every line, every time.
-    fn field_bound_by_scanning_every_line(field_name: &str, source: &str) -> Option<ValueRange> {
-        source
-            .lines()
-            .find_map(|line| field_bound_on_line(line.trim(), field_name))
+    /// The bound of the last field expression spelled `text` in `code`.
+    fn field_bound_of_last(code: &str, text: &str) -> Option<ValueRange> {
+        forget_arm_constants();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parser::c_language()).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let field = lang_parsing_substrate::query::find_descendants_of_kind(
+            tree.root_node(),
+            "field_expression",
+        )
+        .into_iter()
+        .filter(|n| ast_utils::get_node_text(n, code) == text)
+        .max_by_key(|n| n.start_byte())
+        .unwrap();
+        bound_from_field_type(&field, code)
     }
 
-    /// The field bounds a text gives are the ones a scan of every line
-    /// gives, asked once or again, for a field declared with each bounded
-    /// type, one declared with none of them, one named inside another's
-    /// name, and one declared nowhere.
+    /// A member is bounded by the type its own structure declares it with:
+    /// another structure's narrow member of the same name, and a member
+    /// whose name contains it, give no bound.
     #[test]
-    fn field_bounds_are_the_ones_a_scan_of_every_line_gives() {
-        forget_arm_constants();
-        let code = "struct s {\n  uint8_t len;\n  int16_t delta; int8_t sign,\n\
-                    \tuint16_t   port;\n  int count;\n  uint8_t header_len;\n};\n\
-                    int f(struct s *p) { return p->len + p->port; }\n";
-        for _ in 0..2 {
-            for field in [
-                "len",
-                "delta",
-                "sign",
-                "port",
-                "count",
-                "header_len",
-                "missing",
-                "_len",
-            ] {
-                assert_eq!(
-                    bound_from_field_type(field, code),
-                    field_bound_by_scanning_every_line(field, code),
-                    "{field}"
-                );
-            }
-        }
+    fn a_member_is_bounded_by_its_own_structures_declaration() {
+        let code = "struct wide { int len; };\nstruct narrow { uint8_t len; uint8_t header_len;\n\
+                    int16_t delta; uint16_t port : 9; uint8_t *ptr; };\n\
+                    int f(struct wide *w, struct narrow *n) { return w->len + n->len\n\
+                    + n->delta + n->port + (*n).len; }\n";
+        assert_eq!(field_bound_of_last(code, "w->len"), None);
         assert_eq!(
-            bound_from_field_type("port", code),
+            field_bound_of_last(code, "n->len"),
+            Some(ValueRange::new(0, 255))
+        );
+        assert_eq!(
+            field_bound_of_last(code, "n->delta"),
+            Some(ValueRange::new(-32768, 32767))
+        );
+        assert_eq!(
+            field_bound_of_last(code, "n->port"),
             Some(ValueRange::new(0, 65535))
         );
         assert_eq!(
-            bound_from_field_type("sign", code),
-            Some(ValueRange::new(-128, 127))
+            field_bound_of_last(code, "(*n).len"),
+            Some(ValueRange::new(0, 255))
         );
-        assert_eq!(bound_from_field_type("count", code), None);
+        let decoy = "struct s { int len; uint8_t header_len; };\n\
+                     int f(struct s *p) { return p->len; }\n";
+        assert_eq!(field_bound_of_last(decoy, "p->len"), None);
+        let pointer = "struct s { uint8_t *len; };\nint f(struct s *p) { return p->len; }\n";
+        assert_eq!(field_bound_of_last(pointer, "p->len"), None);
     }
 
-    /// A text's lines are read once however many field expressions ask
-    /// about it: each read is a pass over the whole text, once per field
-    /// expression an evaluation met, which on a header of a hundred thousand
-    /// lines was most of a scan.
+    /// A member is bounded through a typedef'd pointer and a nested member,
+    /// and not when the object or its structure is not in this file.
     #[test]
-    fn a_text_is_read_once_for_every_field_bound() {
-        forget_arm_constants();
-        let mut code = String::from("struct s {\n");
-        for i in 0..100 {
-            code.push_str(&format!("  uint8_t f{i};\n"));
-        }
-        code.push_str("};\n");
-        FIELD_TEXT_SCANS.with(|n| n.set(0));
-        for _ in 0..3 {
-            for i in 0..100 {
-                assert_eq!(
-                    bound_from_field_type(&format!("f{i}"), &code),
-                    Some(ValueRange::new(0, 255))
-                );
-            }
-        }
-        assert_eq!(FIELD_TEXT_SCANS.with(|n| n.get()), 1);
+    fn a_member_is_bounded_through_typedefs_and_nesting_only_when_resolved() {
+        let code = "struct in { uint8_t len; };\ntypedef struct out { struct in inner; } *OutP;\n\
+                    int f(OutP p, struct hdr *h) { return p->inner.len + h->len + g()->len; }\n";
+        assert_eq!(
+            field_bound_of_last(code, "p->inner.len"),
+            Some(ValueRange::new(0, 255))
+        );
+        assert_eq!(field_bound_of_last(code, "h->len"), None);
+        assert_eq!(field_bound_of_last(code, "g()->len"), None);
+    }
+
+    /// Every declaration a configuration reads must agree: an arm that is
+    /// never taken does not bound the member, nor widen it.
+    #[test]
+    fn a_members_arms_must_agree_and_a_dead_arm_is_not_read() {
+        let dead_narrow = "struct s {\n#if 0\n  uint8_t len;\n#else\n  int len;\n#endif\n};\n\
+                           int f(struct s *p) { return p->len; }\n";
+        assert_eq!(field_bound_of_last(dead_narrow, "p->len"), None);
+        let dead_wide = "struct s {\n#if 0\n  int len;\n#else\n  uint8_t len;\n#endif\n};\n\
+                         int f(struct s *p) { return p->len; }\n";
+        assert_eq!(
+            field_bound_of_last(dead_wide, "p->len"),
+            Some(ValueRange::new(0, 255))
+        );
+        let disagree = "struct s {\n#ifdef SMALL\n  uint8_t len;\n#else\n  int len;\n#endif\n};\n\
+                        int f(struct s *p) { return p->len; }\n";
+        assert_eq!(field_bound_of_last(disagree, "p->len"), None);
+        let agree = "struct s {\n#ifdef SMALL\n  uint8_t len;\n#else\n  uint8_t len;\n#endif\n};\n\
+                     int f(struct s *p) { return p->len; }\n";
+        assert_eq!(
+            field_bound_of_last(agree, "p->len"),
+            Some(ValueRange::new(0, 255))
+        );
     }
 
     /// Another text of the same length in the same buffer reads its own
-    /// field declarations, not the bounds remembered for the first text.
+    /// member declarations, not the bound remembered for the first text.
     #[test]
     fn field_bounds_answer_for_the_text_and_not_the_buffer() {
-        forget_arm_constants();
-        let mut code = String::from("struct s { uint8_t len; };\n");
+        let mut code =
+            String::from("struct s { uint8_t len; };\nint f(struct s *p) { return p->len; }\n");
         let buffer = code.as_ptr();
-        assert_eq!(
-            bound_from_field_type("len", &code),
-            Some(ValueRange::new(0, 255))
-        );
+        let bound_in = |code: &str| {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&crate::parser::c_language()).unwrap();
+            let tree = parser.parse(code, None).unwrap();
+            let field = lang_parsing_substrate::query::find_descendants_of_kind(
+                tree.root_node(),
+                "field_expression",
+            )[0];
+            bound_from_field_type(&field, code)
+        };
+        forget_arm_constants();
+        assert_eq!(bound_in(&code), Some(ValueRange::new(0, 255)));
         let at = code.find("uint8_t").unwrap();
         code.replace_range(at..at + 7, "int16_t");
         assert_eq!(code.as_ptr(), buffer);
-        assert_eq!(
-            bound_from_field_type("len", &code),
-            Some(ValueRange::new(-32768, 32767))
-        );
+        assert_eq!(bound_in(&code), Some(ValueRange::new(-32768, 32767)));
     }
 
     /// Another text of the same length in the same buffer, as a freed
