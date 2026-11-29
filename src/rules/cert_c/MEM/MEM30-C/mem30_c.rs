@@ -4388,19 +4388,27 @@ impl MemoryAnalyzer {
             };
             let left_var = LValue::Var(left_lv.root_var().to_string());
 
-            // Check if assigning NULL - this clears freed status
+            // Before any state changes: storing through `c` reads `c`.
+            self.check_store_through_freed_base(&left, node, source, violations);
+
+            // Assigning NULL clears the freed status of exactly the location
+            // assigned: `p = NULL` clears `p`, `data->name = NULL` clears
+            // `data->name` and leaves `data` as it was. `*pp = NULL` and
+            // `a[0] = NULL` store into the block `pp` or `a` points to, so
+            // they clear nothing, and the write checks below and on the
+            // left-hand side's own visit see them as the uses they are.
             let right_text = get_node_text(&right, source);
             if right_text.trim() == "NULL" || right_text.trim() == "0" {
-                // For field expressions like data->name = NULL, track the full path
-                self.nullified_vars.insert(left_lv.clone());
-                self.freed_vars.remove(&left_lv);
-                self.realloc_invalidated.remove(&left_lv);
-
-                // Also track base variable
-                self.nullified_vars.insert(left_var.clone());
-                self.freed_vars.remove(&left_var);
-                self.rebind_forgets_paths_inside(&left_lv);
-                return;
+                if is_variable_or_field_chain(&left) {
+                    self.nullified_vars.insert(left_lv.clone());
+                    self.freed_vars.remove(&left_lv);
+                    self.realloc_invalidated.remove(&left_lv);
+                    self.rebind_forgets_paths_inside(&left_lv);
+                    return;
+                }
+                if left.kind() != "pointer_expression" {
+                    return;
+                }
             }
 
             // Check if this is a dereference write (*ptr = value)
@@ -4485,10 +4493,9 @@ impl MemoryAnalyzer {
                 // arbitrary project function (e.g. hostap's
                 // `eap_sim_db_get_next_pseudonym`) left the field permanently
                 // marked freed even though this statement, like any
-                // reassignment, plainly gives it a fresh value.
-                self.freed_vars.remove(&left_var);
-                self.nullified_vars.remove(&left_var);
-                self.realloc_invalidated.remove(&left_var);
+                // reassignment, plainly gives it a fresh value. The field
+                // only: `data` keeps its own state, and when it was freed the
+                // store was a use of it (`check_store_through_freed_base`).
                 self.freed_vars.remove(&left_lv);
                 self.nullified_vars.remove(&left_lv);
                 self.realloc_invalidated.remove(&left_lv);
@@ -4540,13 +4547,76 @@ impl MemoryAnalyzer {
                                 self.realloc_source.insert(left_lv.clone(), old_ptrs);
                             }
                         }
-                        self.clear_freed_state(&left_var, &left_lv);
+                        self.clear_freed_state(&left_lv);
                     } else if is_fresh_allocation_name(&func_name) {
-                        self.clear_freed_state(&left_var, &left_lv);
+                        self.clear_freed_state(&left_lv);
                     }
                 }
             }
         }
+    }
+
+    /// `c->len = v` (or `c->len += v`) after `free(c)`: the store writes into
+    /// the freed block, a use of `c` as much as reading `c->len` is. The
+    /// left-hand side is skipped by `check_field_access` (a store into a
+    /// freed member, `c->buf = x` after `free(c->buf)`, is a rebind, not a
+    /// use), so the base is checked here. Only a base that is a variable,
+    /// through parens and casts: a deeper base (`a->b->c`, `(*pp)->f`,
+    /// `v[i]->f`) is visited and checked as a read on its own.
+    fn check_store_through_freed_base(
+        &self,
+        left: &Node,
+        assignment: &Node,
+        source: &str,
+        violations: &mut Vec<RuleViolation>,
+    ) {
+        if left.kind() != "field_expression"
+            || left
+                .child_by_field_name("operator")
+                .is_none_or(|op| op.kind() != "->")
+        {
+            return;
+        }
+        let Some(mut base) = left.child_by_field_name("argument") else {
+            return;
+        };
+        loop {
+            base = match base.kind() {
+                "parenthesized_expression" => match base.named_child(0) {
+                    Some(inner) => inner,
+                    None => return,
+                },
+                "cast_expression" => match base.child_by_field_name("value") {
+                    Some(inner) => inner,
+                    None => return,
+                },
+                _ => break,
+            };
+        }
+        if base.kind() != "identifier" {
+            return;
+        }
+        let base_lv = LValue::Var(get_node_text(&base, source).to_string());
+        if !self.is_freed(&base_lv) {
+            return;
+        }
+        violations.extend(self.uaf(
+            RuleViolation {
+                rule_id: "MEM30-C".to_string(),
+                severity: Severity::Critical,
+                message: format!(
+                    "Use-after-free: writing to member of freed pointer '{}'",
+                    base_lv.root_var()
+                ),
+                file_path: String::new(),
+                line: assignment.start_position().row + 1,
+                column: assignment.start_position().column + 1,
+                suggestion: Some("Do not access members of freed memory.".to_string()),
+                ..Default::default()
+            },
+            &base_lv,
+            source,
+        ));
     }
 
     /// `x = f(x)` where `f` freed `x`: the store of `f`'s result
@@ -4593,8 +4663,10 @@ impl MemoryAnalyzer {
         if !overwritten {
             return;
         }
+        // Only the stored-into location changes: `c->x = f(c->x)` gives
+        // `c->x` a new value and leaves `c` as it was.
+        self.clear_freed_state(&left_lv);
         let left_var = LValue::Var(left_lv.root_var().to_string());
-        self.clear_freed_state(&left_var, &left_lv);
         self.sever_aliases_of(&left_var);
     }
 
@@ -4723,11 +4795,8 @@ impl MemoryAnalyzer {
         // This handles: new_ptr = realloc(ptr, ...); ptr = new_ptr;
         // Also handles: im->clip->list = more; after more = gdRealloc(im->clip->list, ...)
         if self.realloc_updated.contains(right_var) {
-            // Clear both base variable and full path
-            self.freed_vars.remove(left_var);
-            self.nullified_vars.remove(left_var);
-            self.realloc_invalidated.remove(left_var);
-            // For field expressions, also clear the full path
+            // Clear the assigned path (for a plain identifier, the base
+            // variable itself); a field store leaves its base as it was.
             self.freed_vars.remove(left_lv);
             self.nullified_vars.remove(left_lv);
             self.realloc_invalidated.remove(left_lv);
@@ -4783,15 +4852,14 @@ impl MemoryAnalyzer {
         self.aliases.retain(|_, target| target != var);
     }
 
-    /// Clear all freed/nullified/realloc-invalidation tracking for a variable
-    /// (both its base name and full field path), e.g. after reassigning it to a
-    /// fresh allocation.
-    fn clear_freed_state(&mut self, base: &LValue, full_path: &LValue) {
-        for key in [base, full_path] {
-            self.freed_vars.remove(key);
-            self.nullified_vars.remove(key);
-            self.realloc_invalidated.remove(key);
-        }
+    /// Clear all freed/nullified/realloc-invalidation tracking for the
+    /// location an assignment stores into, e.g. after reassigning it to a
+    /// fresh allocation. Only that location: a store into `c->buf` gives
+    /// `c->buf` a new value and leaves `c` itself as it was, freed included.
+    fn clear_freed_state(&mut self, lv: &LValue) {
+        self.freed_vars.remove(lv);
+        self.nullified_vars.remove(lv);
+        self.realloc_invalidated.remove(lv);
     }
 
     /// A declaration WITHOUT an initializer (`char *unescaped;`) is as much a
