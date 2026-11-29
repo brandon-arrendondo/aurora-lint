@@ -253,7 +253,9 @@ impl AddressTakenLocals {
     fn resolve_occurrences(&mut self, body: &Node, source: &str) {
         let spelled: HashSet<&str> = self.names.values().map(String::as_str).collect();
         let root = tree_root(body);
-        let declarations = ScopeDeclarations::indexed(root);
+        // An index of this function alone: one of the whole tree for each
+        // function cost a pass over the file per function.
+        let declarations = ScopeDeclarations::within(root, *body);
         let mut found: Vec<(usize, LocalId)> = Vec::new();
         let mut cursor = body.walk();
         'walk: loop {
@@ -1215,6 +1217,36 @@ mod tests {
         let tree2 = parse(other);
         AddressTakenLocals::of_function(&first_function(&tree2), other);
         assert_eq!(take_builds(), 1);
+    }
+
+    /// Building every function's facts indexes each node of the file about
+    /// once: an index of the whole tree per function cost a pass over the
+    /// file for each one, which on a header of thousands of functions was
+    /// most of a scan.
+    #[test]
+    fn building_every_functions_facts_indexes_the_file_about_once() {
+        const FUNCTIONS: usize = 200;
+        let src: String = (0..FUNCTIONS)
+            .map(|i| format!("int f{i}(int a) {{ int x = a; int *q = &x; *q = {i}; return x; }}\n"))
+            .collect();
+        let tree = parse(&src);
+        let nodes = crate::utility::cert_c::node_index::NodeIndex::new(tree.root_node()).len();
+        let functions: Vec<_> = (0..tree.root_node().named_child_count())
+            .filter_map(|i| tree.root_node().named_child(i))
+            .filter(|n| n.kind() == "function_definition")
+            .collect();
+        assert_eq!(functions.len(), FUNCTIONS);
+        forget_function_facts();
+        crate::utility::cert_c::node_index::take_rows();
+        for func in &functions {
+            let facts = AddressTakenLocals::of_function(func, &src);
+            assert!(!facts.is_empty());
+        }
+        let rows = crate::utility::cert_c::node_index::take_rows();
+        assert!(
+            rows <= nodes,
+            "{rows} rows indexed for a tree of {nodes} nodes"
+        );
     }
 
     #[test]

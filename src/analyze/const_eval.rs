@@ -1773,11 +1773,13 @@ fn arm_static_never_written(ident: &Node, source: &str, name: &str) -> bool {
     answer
 }
 
-/// Forget what [`arm_constant_initializer`] remembers on this thread; the
+/// Forget what [`arm_constant_initializer`] and [`bound_from_field_type`]
+/// remember on this thread; the
 /// parser calls it through `nonzero_facts::forget_function_facts` before
 /// each file.
 pub fn forget_arm_constants() {
     ARM_CONSTANTS.with(|memo| memo.borrow_mut().clear());
+    FIELD_TYPES.with(|memo| memo.borrow_mut().clear());
 }
 
 /// The value of the file-scope constant `ident` names from inside the `#if`
@@ -3514,36 +3516,113 @@ fn evaluate_snippet_range(
     try_evaluate_range_inner(&value, &snippet, macros, var_ranges, None, None)
 }
 
+/// Narrow integer types [`bound_from_field_type`] bounds a field by, with
+/// each one's maximum.
+const FIELD_TYPE_BOUNDS: &[(&str, i64)] = &[
+    ("uint8_t", 255),
+    ("int8_t", 127),
+    ("uint16_t", 65535),
+    ("int16_t", 32767),
+];
+
+/// What [`bound_from_field_type`] has read of one source text: the trimmed
+/// lines that can name a field's type, in order, and the answer for each
+/// field name asked about.
+struct FieldTypeLines {
+    /// Every trimmed line that spells `int8_t` or `int16_t`. Each name in
+    /// [`FIELD_TYPE_BOUNDS`] contains one of the two, so no other line can
+    /// match.
+    candidates: Vec<(usize, usize)>,
+    bounds: HashMap<String, Option<ValueRange>>,
+}
+
+thread_local! {
+    /// [`FieldTypeLines`] per source text asked about on this thread, each
+    /// with its text's [`SourceIdentity`] (see [`ARM_CONSTANTS`]). The scan
+    /// it saves reads every line of the text, once per field expression an
+    /// evaluation meets. Forgotten before each file with
+    /// [`forget_arm_constants`].
+    static FIELD_TYPES: std::cell::RefCell<Vec<(SourceIdentity, FieldTypeLines)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Search the source for a struct field declaration matching `field_name` and
 /// return a conservative `ValueRange` based on the declared type.
 /// This allows VRA to bound struct field accesses by their declared type width
 /// (e.g., `uint8_t length` → [0, 255]) without full struct-type resolution.
+/// Read once per text and field name ([`FIELD_TYPES`]).
 fn bound_from_field_type(field_name: &str, source: &str) -> Option<ValueRange> {
-    // Narrow integer types with known bounds
-    const TYPE_BOUNDS: &[(&str, i64)] = &[
-        ("uint8_t", 255),
-        ("int8_t", 127),
-        ("uint16_t", 65535),
-        ("int16_t", 32767),
-    ];
-    for line in source.lines() {
-        let trimmed = line.trim();
-        // Look for lines like `uint8_t fieldName;` or `uint8_t fieldName,`
-        // within struct definitions. Simple text match — false positives are
-        // suppressive (safe), false negatives leave the violation in place.
-        for (type_name, max_val) in TYPE_BOUNDS {
-            if trimmed.contains(type_name) && trimmed.contains(field_name) {
-                // Verify the field name appears after the type (rough word-boundary check)
-                if let Some(type_pos) = trimmed.find(type_name) {
-                    let after_type = &trimmed[type_pos + type_name.len()..];
-                    if after_type.contains(field_name) {
-                        let min_val = if type_name.starts_with('u') {
-                            0
-                        } else {
-                            -(*max_val) - 1
-                        };
-                        return Some(ValueRange::new(min_val, *max_val));
-                    }
+    FIELD_TYPES.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let at = match memo.iter().position(|(of, _)| of.is(source)) {
+            Some(at) => at,
+            None => {
+                if memo.len() >= ARM_CONSTANT_BUFFERS {
+                    memo.clear();
+                }
+                memo.push((
+                    SourceIdentity::of(source),
+                    FieldTypeLines {
+                        candidates: field_type_lines(source),
+                        bounds: HashMap::new(),
+                    },
+                ));
+                memo.len() - 1
+            }
+        };
+        let lines = &mut memo[at].1;
+        if let Some(known) = lines.bounds.get(field_name) {
+            return *known;
+        }
+        let bound = lines
+            .candidates
+            .iter()
+            .find_map(|&(start, end)| field_bound_on_line(&source[start..end], field_name));
+        lines.bounds.insert(field_name.to_string(), bound);
+        bound
+    })
+}
+
+/// The byte span of every trimmed line of `source` that spells `int8_t` or
+/// `int16_t`, in order: the only lines [`field_bound_on_line`] can match.
+fn field_type_lines(source: &str) -> Vec<(usize, usize)> {
+    #[cfg(test)]
+    FIELD_TEXT_SCANS.with(|n| n.set(n.get() + 1));
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("int8_t") || line.contains("int16_t"))
+        .map(|line| {
+            let start = line.as_ptr() as usize - source.as_ptr() as usize;
+            (start, start + line.len())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Texts [`field_type_lines`] read on this thread.
+    static FIELD_TEXT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bound a trimmed line gives `field_name` when it declares it with one
+/// of [`FIELD_TYPE_BOUNDS`]: lines like `uint8_t fieldName;` or `uint8_t
+/// fieldName,` within struct definitions. Simple text match -- false
+/// positives are suppressive (safe), false negatives leave the violation in
+/// place.
+fn field_bound_on_line(trimmed: &str, field_name: &str) -> Option<ValueRange> {
+    for (type_name, max_val) in FIELD_TYPE_BOUNDS {
+        if trimmed.contains(type_name) && trimmed.contains(field_name) {
+            // Verify the field name appears after the type (rough word-boundary check)
+            if let Some(type_pos) = trimmed.find(type_name) {
+                let after_type = &trimmed[type_pos + type_name.len()..];
+                if after_type.contains(field_name) {
+                    let min_val = if type_name.starts_with('u') {
+                        0
+                    } else {
+                        -(*max_val) - 1
+                    };
+                    return Some(ValueRange::new(min_val, *max_val));
                 }
             }
         }
@@ -5144,6 +5223,97 @@ mod tests {
                 .max_by_key(|n| n.start_byte())
                 .unwrap();
         try_evaluate_expr(&ident, code, &MacroConstantMap::new())
+    }
+
+    /// [`bound_from_field_type`] as it read the text before it remembered
+    /// anything: every line, every time.
+    fn field_bound_by_scanning_every_line(field_name: &str, source: &str) -> Option<ValueRange> {
+        source
+            .lines()
+            .find_map(|line| field_bound_on_line(line.trim(), field_name))
+    }
+
+    /// The field bounds a text gives are the ones a scan of every line
+    /// gives, asked once or again, for a field declared with each bounded
+    /// type, one declared with none of them, one named inside another's
+    /// name, and one declared nowhere.
+    #[test]
+    fn field_bounds_are_the_ones_a_scan_of_every_line_gives() {
+        forget_arm_constants();
+        let code = "struct s {\n  uint8_t len;\n  int16_t delta; int8_t sign,\n\
+                    \tuint16_t   port;\n  int count;\n  uint8_t header_len;\n};\n\
+                    int f(struct s *p) { return p->len + p->port; }\n";
+        for _ in 0..2 {
+            for field in [
+                "len",
+                "delta",
+                "sign",
+                "port",
+                "count",
+                "header_len",
+                "missing",
+                "_len",
+            ] {
+                assert_eq!(
+                    bound_from_field_type(field, code),
+                    field_bound_by_scanning_every_line(field, code),
+                    "{field}"
+                );
+            }
+        }
+        assert_eq!(
+            bound_from_field_type("port", code),
+            Some(ValueRange::new(0, 65535))
+        );
+        assert_eq!(
+            bound_from_field_type("sign", code),
+            Some(ValueRange::new(-128, 127))
+        );
+        assert_eq!(bound_from_field_type("count", code), None);
+    }
+
+    /// A text's lines are read once however many field expressions ask
+    /// about it: each read is a pass over the whole text, once per field
+    /// expression an evaluation met, which on a header of a hundred thousand
+    /// lines was most of a scan.
+    #[test]
+    fn a_text_is_read_once_for_every_field_bound() {
+        forget_arm_constants();
+        let mut code = String::from("struct s {\n");
+        for i in 0..100 {
+            code.push_str(&format!("  uint8_t f{i};\n"));
+        }
+        code.push_str("};\n");
+        FIELD_TEXT_SCANS.with(|n| n.set(0));
+        for _ in 0..3 {
+            for i in 0..100 {
+                assert_eq!(
+                    bound_from_field_type(&format!("f{i}"), &code),
+                    Some(ValueRange::new(0, 255))
+                );
+            }
+        }
+        assert_eq!(FIELD_TEXT_SCANS.with(|n| n.get()), 1);
+    }
+
+    /// Another text of the same length in the same buffer reads its own
+    /// field declarations, not the bounds remembered for the first text.
+    #[test]
+    fn field_bounds_answer_for_the_text_and_not_the_buffer() {
+        forget_arm_constants();
+        let mut code = String::from("struct s { uint8_t len; };\n");
+        let buffer = code.as_ptr();
+        assert_eq!(
+            bound_from_field_type("len", &code),
+            Some(ValueRange::new(0, 255))
+        );
+        let at = code.find("uint8_t").unwrap();
+        code.replace_range(at..at + 7, "int16_t");
+        assert_eq!(code.as_ptr(), buffer);
+        assert_eq!(
+            bound_from_field_type("len", &code),
+            Some(ValueRange::new(-32768, 32767))
+        );
     }
 
     /// Another text of the same length in the same buffer, as a freed

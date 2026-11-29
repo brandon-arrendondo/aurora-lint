@@ -481,6 +481,21 @@ pub struct ScopeDeclarations<'a> {
     /// The root to index, and the index once a resolution asks for it.
     indexed_root: Option<Node<'a>>,
     index: std::cell::OnceCell<std::rc::Rc<ScopeIndex<'a>>>,
+    /// The one subtree indexed by [`ScopeDeclarations::within`].
+    within: Option<SubtreeScopes<'a>>,
+}
+
+/// What [`ScopeDeclarations::within`] reads for the identifiers under one
+/// subtree: the scopes above it, the same for every one of them, and an
+/// index of the subtree alone, built on the first resolution.
+struct SubtreeScopes<'a> {
+    root: Node<'a>,
+    subtree: Node<'a>,
+    /// The nodes from below `root` down to `subtree`, outermost first, that
+    /// a resolution reads ([`read_by_resolution`]): `subtree` itself among
+    /// them when it is one.
+    outer: Vec<Node<'a>>,
+    index: std::cell::OnceCell<ScopeIndex<'a>>,
 }
 
 /// A tree's [`NodeIndex`] and, for every node, the nearest declaration
@@ -501,6 +516,14 @@ impl<'a> ScopeIndex<'a> {
             root.kind()
         );
         let nodes = NodeIndex::new(root);
+        let scopes = nodes.nearest_column(read_by_resolution);
+        Self { nodes, scopes }
+    }
+
+    /// [`ScopeIndex::new`] for the nodes under `subtree` alone: the
+    /// ancestors it gives a node stop at `subtree`.
+    fn of_subtree(subtree: Node<'a>) -> Self {
+        let nodes = NodeIndex::new(subtree);
         let scopes = nodes.nearest_column(read_by_resolution);
         Self { nodes, scopes }
     }
@@ -688,6 +711,33 @@ impl<'a> ScopeDeclarations<'a> {
         }
     }
 
+    /// A value for the tree under `root` (its root) that finds the scopes
+    /// around an identifier under `subtree` from an index of `subtree`
+    /// alone, built on the first resolution, and the scopes above
+    /// `subtree`, read once here. Same answers as
+    /// [`ScopeDeclarations::indexed`], for a caller that resolves the names
+    /// of one function: indexing the whole tree for each function of a
+    /// large file is a pass over the file each time. An identifier outside
+    /// `subtree` is resolved by a descent from `root`.
+    pub fn within(root: Node<'a>, subtree: Node<'a>) -> Self {
+        let within = ancestors_from_root(&root, &subtree).map(|above| {
+            let mut outer: Vec<Node<'a>> = above.into_iter().filter(read_by_resolution).collect();
+            if subtree.id() != root.id() && read_by_resolution(&subtree) {
+                outer.push(subtree);
+            }
+            SubtreeScopes {
+                root,
+                subtree,
+                outer,
+                index: std::cell::OnceCell::new(),
+            }
+        });
+        Self {
+            within,
+            ..Self::default()
+        }
+    }
+
     /// [`ScopeDeclarations::indexed`] over an index already built for the
     /// tree, shared with whatever else the caller resolves through it.
     pub fn over(index: std::rc::Rc<ScopeIndex<'a>>) -> Self {
@@ -739,6 +789,22 @@ impl<'a> ScopeDeclarations<'a> {
     /// tree, else every ancestor, from one descent. `None` when
     /// `ident_node` is not under `root`.
     fn resolution_path(&self, root: &Node<'a>, ident_node: &Node<'a>) -> Option<Vec<Node<'a>>> {
+        if let Some(within) = self.within.as_ref().filter(|w| w.root.id() == root.id()) {
+            let index = within
+                .index
+                .get_or_init(|| ScopeIndex::of_subtree(within.subtree));
+            if ident_node.id() != within.subtree.id() && index.nodes.row(ident_node).is_some() {
+                let mut inner: Vec<Node<'a>> = index
+                    .nodes
+                    .ancestors_where(&index.scopes, ident_node)
+                    .filter(|n| n.id() != within.subtree.id())
+                    .collect();
+                inner.reverse();
+                let mut path = within.outer.clone();
+                path.extend(inner);
+                return Some(path);
+            }
+        }
         if let Some(indexed) = self.indexed_root.filter(|r| r.id() == root.id()) {
             let index = self.scope_index(indexed);
             if index.nodes.row(ident_node).is_some() {
@@ -4859,20 +4925,39 @@ mod tests {
 
     /// Every identifier of `code` resolves through an indexed
     /// [`ScopeDeclarations`] exactly as through a plain one, by all three
-    /// resolvers.
+    /// resolvers, and so it does through one indexing only a function's
+    /// body ([`ScopeDeclarations::within`]), for each function: the names
+    /// under that body and, by a descent, every other.
     fn assert_indexed_resolution_agrees(code: &str) {
         let (tree, source) = parse_c_code(code);
         let root = tree.root_node();
         let plain = ScopeDeclarations::default();
         let indexed = ScopeDeclarations::indexed(root);
-        for ident in query::find_descendants(root, |n| n.kind() == "identifier") {
-            let name = get_node_text(&ident, &source);
+        let idents = query::find_descendants(root, |n| n.kind() == "identifier");
+        for ident in &idents {
+            let name = get_node_text(ident, &source);
             assert_eq!(
-                resolutions(&plain, &root, &ident, name, &source),
-                resolutions(&indexed, &root, &ident, name, &source),
+                resolutions(&plain, &root, ident, name, &source),
+                resolutions(&indexed, &root, ident, name, &source),
                 "`{name}` at {}",
                 ident.start_byte()
             );
+        }
+        let bodies = query::find_descendants(root, |n| n.kind() == "function_definition")
+            .into_iter()
+            .filter_map(|f| f.child_by_field_name("body"));
+        for body in bodies {
+            let within = ScopeDeclarations::within(root, body);
+            for ident in &idents {
+                let name = get_node_text(ident, &source);
+                assert_eq!(
+                    resolutions(&indexed, &root, ident, name, &source),
+                    resolutions(&within, &root, ident, name, &source),
+                    "`{name}` at {}, within the body at {}",
+                    ident.start_byte(),
+                    body.start_byte()
+                );
+            }
         }
     }
 

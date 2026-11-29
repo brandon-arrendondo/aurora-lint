@@ -76,6 +76,8 @@ impl<'t> NodeIndex<'t> {
                     break;
                 }
                 if !cursor.goto_parent() {
+                    #[cfg(test)]
+                    ROWS.with(|n| n.set(n.get() + index.nodes.len()));
                     return index;
                 }
                 closed = open.pop().expect("the cursor's parent is open");
@@ -244,6 +246,19 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_builds() -> usize {
     BUILDS.with(|n| n.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many nodes the indexes built on this thread hold, together.
+    static ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Nodes indexed on this thread since the last call, counted once per
+/// index that holds them.
+#[cfg(test)]
+pub(crate) fn take_rows() -> usize {
+    ROWS.with(|n| n.replace(0))
 }
 
 #[cfg(test)]
