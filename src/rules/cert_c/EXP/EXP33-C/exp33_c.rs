@@ -482,6 +482,7 @@ impl CertRule for Exp33C {
             }),
             built: std::cell::OnceCell::new(),
         };
+        let mut file_scopes: Option<ast_utils::ScopeDeclarations> = None;
         for n in
             query::find_descendants_of_kinds(*node, &["translation_unit", "function_definition"])
         {
@@ -589,14 +590,24 @@ impl CertRule for Exp33C {
                     let statics = self.file_scope_statics.borrow();
                     let (config, read_only_fns) =
                         &*file_config.get_or_insert_with(|| self.file_init_config());
-                    let analysis = init_state::analyze_init_states_with_statics(
-                        cfg, node, source, &statics, config,
+                    let file_index =
+                        file_index.get_or_insert_with(|| Rc::new(ast_utils::ScopeIndex::new(root)));
+                    // One resolver for the file, so the dataflow's every
+                    // condition reads the file's scopes as already gathered.
+                    let file_scopes = file_scopes.get_or_insert_with(|| {
+                        ast_utils::ScopeDeclarations::over(Rc::clone(file_index))
+                    });
+                    let analysis = init_state::analyze_init_states_in(
+                        cfg,
+                        node,
+                        source,
+                        &statics,
+                        config,
+                        file_scopes,
                     );
 
                     // Walk AST for read sites and check each against dataflow result
                     let mut reported: HashSet<String> = HashSet::new();
-                    let file_index =
-                        file_index.get_or_insert_with(|| Rc::new(ast_utils::ScopeIndex::new(root)));
                     let lookups = FunctionLookups::new(
                         &body,
                         file_index,

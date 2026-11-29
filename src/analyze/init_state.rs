@@ -2648,6 +2648,26 @@ pub fn analyze_init_states_with_statics(
     static_vars: &InitStateMap,
     config: &InitAnalysisConfig,
 ) -> InitAnalysisResult {
+    analyze_init_states_in(
+        cfg,
+        func_node,
+        source,
+        static_vars,
+        config,
+        &crate::utility::cert_c::ast_utils::ScopeDeclarations::default(),
+    )
+}
+
+/// [`analyze_init_states_with_statics`] resolving names through
+/// `declarations`, held by a caller for the whole file.
+pub fn analyze_init_states_in<'t>(
+    cfg: &FunctionCfg,
+    func_node: &Node<'t>,
+    source: &str,
+    static_vars: &InitStateMap,
+    config: &InitAnalysisConfig,
+    declarations: &crate::utility::cert_c::ast_utils::ScopeDeclarations<'t>,
+) -> InitAnalysisResult {
     let body = match func_node.child_by_field_name("body") {
         Some(b) => b,
         None => {
@@ -2733,6 +2753,10 @@ pub fn analyze_init_states_with_statics(
 
     let mut iterations = 0;
     let max_iterations = 500 * cfg.blocks.len().max(1);
+    // Each branch block's condition, folded once: it reads only the block,
+    // the body and the constants, none of which a pass of the worklist
+    // changes, and the worklist asks again at every visit of a successor.
+    let mut conditions: HashMap<BlockId, Option<bool>> = HashMap::new();
 
     while let Some(block_id) = worklist.pop_front() {
         iterations += 1;
@@ -2761,12 +2785,16 @@ pub fn analyze_init_states_with_statics(
             // that evaluates to a known constant, skip the impossible edge.
             if matches!(edge_kind, CfgEdge::TrueBranch | CfgEdge::FalseBranch) {
                 let pred_block = &cfg.blocks[*pred_id];
-                if let Some(cond_val) = try_evaluate_block_condition(
-                    pred_block,
-                    &body,
-                    source,
-                    &config.file_scope_constants,
-                ) {
+                let folded = *conditions.entry(*pred_id).or_insert_with(|| {
+                    try_evaluate_block_condition(
+                        pred_block,
+                        &body,
+                        source,
+                        &config.file_scope_constants,
+                        declarations,
+                    )
+                });
+                if let Some(cond_val) = folded {
                     let on_true_edge = matches!(edge_kind, CfgEdge::TrueBranch);
                     if cond_val != on_true_edge {
                         continue; // dead edge — skip
@@ -3383,7 +3411,26 @@ pub fn constants_visible_at<'a>(
     source: &'a str,
     constants: &'a dyn const_eval::ConstantLookup,
 ) -> VisibleConstants<'a> {
-    use crate::utility::cert_c::ast_utils::{resolve_identifier_binding, IdentifierBinding};
+    constants_visible_at_in(
+        expr,
+        source,
+        constants,
+        &crate::utility::cert_c::ast_utils::ScopeDeclarations::default(),
+    )
+}
+
+/// [`constants_visible_at`] resolving through `declarations`, which a caller
+/// asking of many expressions in one file holds for the whole file: each
+/// resolution then reads the file's scopes as that value has already
+/// gathered them, where a fresh one walked every file-scope item again.
+pub fn constants_visible_at_in<'t, 'a>(
+    expr: &Node<'t>,
+    source: &'a str,
+    constants: &'a dyn const_eval::ConstantLookup,
+    declarations: &crate::utility::cert_c::ast_utils::ScopeDeclarations<'t>,
+) -> VisibleConstants<'a> {
+    use crate::utility::cert_c::ast_utils::{tree_root, IdentifierBinding};
+    let root = tree_root(expr);
     let shadowed: Vec<&str> =
         lang_parsing_substrate::query::find_descendants_of_kind(*expr, "identifier")
             .into_iter()
@@ -3391,7 +3438,7 @@ pub fn constants_visible_at<'a>(
                 let name = id.utf8_text(source.as_bytes()).ok()?;
                 (constants.get(name).is_some()
                     && matches!(
-                        resolve_identifier_binding(&id, name, source),
+                        declarations.resolve_identifier_binding_in(&root, &id, name, source),
                         Some(IdentifierBinding::Local(_)) | Some(IdentifierBinding::Parameter(_))
                     ))
                 .then_some(name)
@@ -3821,17 +3868,18 @@ fn replay_short_circuit_operands(
 
 /// Try to evaluate a condition in a CFG block as a compile-time constant.
 /// Returns `Some(true)` if always true, `Some(false)` if always false, `None` if unknown.
-pub fn try_evaluate_block_condition(
+pub fn try_evaluate_block_condition<'t>(
     block: &BasicBlock,
-    body: &Node,
+    body: &Node<'t>,
     source: &str,
     constants: &dyn const_eval::ConstantLookup,
+    declarations: &crate::utility::cert_c::ast_utils::ScopeDeclarations<'t>,
 ) -> Option<bool> {
     let (cond_start, cond_end) = block.condition_range?;
     let cond_node = body.descendant_for_byte_range(cond_start, cond_end)?;
     // File-scope constants stand in as macro constants, less any name the
     // condition binds to a local or parameter.
-    let visible = constants_visible_at(&cond_node, source, constants);
+    let visible = constants_visible_at_in(&cond_node, source, constants, declarations);
     let val = const_eval::try_evaluate_expr(&cond_node, source, &visible)?;
     Some(val != 0) // C truthiness: 0 is false, anything else is true
 }
