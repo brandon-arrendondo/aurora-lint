@@ -213,12 +213,12 @@ what it left unchecked, is reported the same way, as a warning and a SARIF
 ``warning`` notification (``aurora-lint/bound-reached``) naming the file and
 what was not checked. INT31-C checks a function once per build of each type
 name whose ``#define`` differs between builds in the sign it gives, at most
-16 builds per function; past that it names the type names whose other builds
-it did not check:
+16 builds per function; past that it names the function and the type names
+whose other builds it did not check:
 
 .. code-block:: text
 
-    Warning: INT31-C checked at most 16 builds per function in src/win.c; conversions of T9 were not checked in the others
+    Warning: INT31-C checked at most 16 builds of `widen_all` in src/win.c; conversions of T9 were not checked in the others
 
 Stopping early is never treated as "nothing found". An analysis that is cut
 short has not shown that the code is safe, so treating it as safe would be

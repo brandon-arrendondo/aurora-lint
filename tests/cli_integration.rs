@@ -12725,6 +12725,72 @@ fn int31_type_name_defined_by_an_included_header() {
     assert_eq!(lines(&below), [12], "{below:?}");
 }
 
+/// INT31-C's findings, as `file:line`, for one file of the
+/// `int31_include_spellings` tree, scanned with the tree as its project.
+fn int31_include_spelling_findings(file: &str) -> Vec<String> {
+    let project = fixtures().join("int31_include_spellings");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let (code, _, stderr) = run_aurora_lint(&[
+        project.join(file).to_str().unwrap(),
+        "--rules",
+        "INT31-C",
+        "--data-model",
+        "lp64",
+        "-d",
+        project.to_str().unwrap(),
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let violations: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    violations
+        .iter()
+        .map(|v| {
+            format!(
+                "{}:{}{}",
+                file,
+                v["line"],
+                if v["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reached through `wrap.h`")
+                {
+                    " via wrap.h"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect()
+}
+
+/// A header's `#define` counts from the `#include` line that names it, and
+/// only in the builds that compile that line, however the line spells it:
+/// `../inc/sgn.h` and `./local.h` under `#ifdef SIGNED_ULONG` make nothing
+/// in a use under `#ifndef SIGNED_ULONG`, `../inc/sgn.h` below a use makes
+/// nothing above it, and `cfg.h` names the header beside the file, not the
+/// `a/cfg.h` another, conditional line includes. A header reached through
+/// another is named with the one the line includes.
+#[test]
+fn int31_reads_a_header_from_the_line_that_names_it() {
+    assert_eq!(
+        int31_include_spelling_findings("src/parent.c"),
+        ["src/parent.c:9"]
+    );
+    assert_eq!(
+        int31_include_spelling_findings("src/below.c"),
+        ["src/below.c:4"]
+    );
+    assert!(int31_include_spelling_findings("src/dot.c").is_empty());
+    assert_eq!(int31_include_spelling_findings("m4/m4.c"), ["m4/m4.c:8"]);
+    assert_eq!(
+        int31_include_spelling_findings("src/through.c"),
+        ["src/through.c:5 via wrap.h"]
+    );
+}
+
 /// One function converting more type names that differ between builds than
 /// INT31-C checks builds of in one function reports the builds it checked,
 /// and names, on stderr and in SARIF, the file and the names left out.
@@ -12743,7 +12809,7 @@ fn int31_names_the_builds_past_its_cap() {
         out.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    let warning = "INT31-C checked at most 16 builds per function in";
+    let warning = "INT31-C checked at most 16 builds of `widen_all` in";
     assert!(
         stderr.contains(warning) && stderr.contains("conversions of T9 were not checked"),
         "{stderr}"

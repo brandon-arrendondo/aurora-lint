@@ -45,6 +45,9 @@ pub mod format_slots;
 /// Structural "is this variable guarded here?" queries -- the AST relation
 /// that per-rule text searches for a canonical guard spelling stand in for.
 pub mod guard_dominance;
+/// Which header an `#include` line resolves to in the scan's include graph
+/// (FLP00-C, INT31-C).
+pub mod include_targets;
 /// The last plain write to an lvalue before a point in a function, by
 /// spelling: which value of a variable a site sees.
 pub mod last_write;

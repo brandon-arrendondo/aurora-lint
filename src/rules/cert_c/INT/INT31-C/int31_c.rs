@@ -80,9 +80,8 @@ pub struct Int31C {
     /// list and where it sits among the conditionals, which say whether it
     /// can compile with a given line (ADR-0010 D4).
     define_sites: RefCell<HashMap<String, Vec<DefineSite>>>,
-    /// The file's own `#include` lines: the spelling each names, and where
-    /// it sits.
-    include_sites: RefCell<Vec<(String, Placement)>>,
+    /// The file's own live, literal `#include` lines, and where each sits.
+    include_sites: RefCell<Vec<(crate::analyze::check_macros::IncludeLine, Placement)>>,
     /// What each header the file reaches leaves a type name `#define`d as,
     /// by name, and through which of the file's `#include` lines: built
     /// once per file, at the first name that asks ([`Self::header_defines`]).
@@ -936,10 +935,19 @@ struct HeaderDefine {
     header: String,
     left: crate::analyze::check_macros::MacroLeftInForce,
     /// The file's own `#include` lines that reach the header: directly, or
-    /// through the headers those include. [`Placement::everywhere`] where it
-    /// is a forced include's, or reached by no `#include` line the file's
-    /// include edges show.
-    through: Vec<Placement>,
+    /// through the headers those include; [`Placement::everywhere`] for the
+    /// build's forced includes.
+    through: Vec<Via>,
+}
+
+/// One `#include` line of the file that reaches a header
+/// ([`HeaderDefine::through`]).
+#[derive(Clone)]
+struct Via {
+    at: Placement,
+    /// The header the line itself names, a real path: the header, or one
+    /// that includes it.
+    names: String,
 }
 
 /// Each type name's [`HeaderDefine`]s.
@@ -1184,7 +1192,7 @@ impl CertRule for Int31C {
             .filter(|include| !include.computed)
             .filter_map(|include| {
                 let directive = directives.get(&include.line)?;
-                Some((include.spelling.clone(), Placement::of(directive, source)))
+                Some((include.clone(), Placement::of(directive, source)))
             })
             .collect();
         *self.header_defines.borrow_mut() = None;
@@ -1281,40 +1289,61 @@ impl Int31C {
             .borrow()
             .as_deref()
             .map(crate::analyze::compile_commands::real_path);
+        let Some(own) = own else {
+            return out;
+        };
         let edges = self.include_edges.borrow();
         let beyond = self.include_edges_beyond.borrow();
         let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
-        // Each `#include` line of the file, with the files it reaches: the
-        // file's include edge whose path ends in the line's spelling, and
-        // everything that file includes.
-        let direct: Vec<&String> = own
-            .as_deref()
-            .into_iter()
-            .flat_map(|own| layers.iter().filter_map(move |e| e.get(own)))
-            .flatten()
-            .collect();
+        // Each `#include` line of the file with the header it names, where
+        // the include graph says surely which one that is
+        // ([`include_targets::targets_of`]: beside the file for a quoted
+        // spelling, else the one edge whose path ends with it), and the
+        // files that header reaches. A line it cannot tell is not read.
+        let timeline = self.macro_timeline.borrow();
         let sites = self.include_sites.borrow();
-        let reached: Vec<(HashSet<String>, &Placement)> = sites
+        let reached: Vec<(String, HashSet<String>, &Placement)> = sites
             .iter()
-            .filter_map(|(spelling, at)| {
-                let suffix = format!("/{spelling}");
-                let target = direct
-                    .iter()
-                    .find(|target| target.ends_with(&suffix) || **target == spelling)?;
-                Some((reached_from(&layers, target), at))
+            .flat_map(|(include, at)| {
+                crate::utility::cert_c::include_targets::targets_of(
+                    &layers, &own, &timeline, include,
+                )
+                .into_iter()
+                .filter(|(_, sure)| *sure)
+                .map(move |(target, _)| (target, at))
+            })
+            .map(|(target, at)| {
+                let files = reached_from(&layers, &target);
+                (target, files, at)
             })
             .collect();
+        // The build's forced includes, filed under the empty name, and what
+        // they include: in force from the top of every file.
+        let forced: HashSet<String> = if layers.iter().any(|e| e.contains_key("")) {
+            reached_from(&layers, "")
+        } else {
+            HashSet::new()
+        };
         for (file, macros) in by_file.iter() {
-            if own.as_deref() == Some(file.as_str()) || !closure.files.contains(file) {
+            if own == *file || !closure.files.contains(file) {
                 continue;
             }
-            let mut through: Vec<Placement> = reached
+            let mut through: Vec<Via> = reached
                 .iter()
-                .filter(|(files, _)| files.contains(file))
-                .map(|(_, at)| (*at).clone())
+                .filter(|(_, files, _)| files.contains(file))
+                .map(|(names, _, at)| Via {
+                    at: (*at).clone(),
+                    names: names.clone(),
+                })
                 .collect();
+            if forced.contains(file) {
+                through.push(Via {
+                    at: Placement::everywhere(),
+                    names: file.clone(),
+                });
+            }
             if through.is_empty() {
-                through.push(Placement::everywhere());
+                continue;
             }
             for (name, left) in macros {
                 out.entry(name.clone()).or_default().push(HeaderDefine {
@@ -1374,14 +1403,16 @@ impl Int31C {
             let mut reaching = define
                 .through
                 .iter()
-                .filter(|at| at.line < line && self.reach_in(at, line, source) == Reach::Compiles)
+                .filter(|via| {
+                    via.at.line < line && self.reach_in(&via.at, line, source) == Reach::Compiles
+                })
                 .peekable();
             if reaching.peek().is_none() {
                 continue;
             }
             found = true;
             bodies.extend(define.left.bodies.iter().cloned());
-            covered |= !define.left.inherits && reaching.any(|at| !at.conditional);
+            covered |= !define.left.inherits && reaching.any(|via| !via.at.conditional);
         }
         found.then_some((bodies, !covered))
     }
@@ -1569,7 +1600,8 @@ impl Int31C {
                 .collect();
         let mut seen: HashSet<(usize, usize)> =
             violations.iter().map(|v| (v.line, v.column)).collect();
-        let mut dropped: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        // Per function past the cap, its name and the type names left out.
+        let mut dropped: Vec<(String, std::collections::BTreeSet<&str>)> = Vec::new();
         for (function, builds) in &by_function {
             let target = match function {
                 Some(start) => match functions.get(start) {
@@ -1582,8 +1614,16 @@ impl Int31C {
                 .iter()
                 .flat_map(|(name, alts)| alts.iter().map(move |alt| (name, alt)))
                 .collect();
-            for (name, _) in runs.iter().skip(MAX_CONFIGURATION_RUNS) {
-                dropped.insert(name.as_str());
+            let left_out: std::collections::BTreeSet<&str> = runs
+                .iter()
+                .skip(MAX_CONFIGURATION_RUNS)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !left_out.is_empty() {
+                let function_name = cfg::get_function_name(&target, source)
+                    .unwrap_or("the file's top level")
+                    .to_string();
+                dropped.push((function_name, left_out));
             }
             for (name, alt) in runs.into_iter().take(MAX_CONFIGURATION_RUNS) {
                 *self.configuration.borrow_mut() = Some((name.clone(), alt.clone()));
@@ -1606,17 +1646,29 @@ impl Int31C {
         *self.configuration.borrow_mut() = None;
         self.disagreeing.borrow_mut().clear();
         self.risky_vars_cache.borrow_mut().clear();
-        if !dropped.is_empty() {
-            let file = self
-                .file_path
-                .borrow()
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let names: Vec<&str> = dropped.into_iter().collect();
+        if dropped.is_empty() {
+            return;
+        }
+        // The file as findings show it: relative to the working directory
+        // when it is under it.
+        let file = self
+            .file_path
+            .borrow()
+            .as_deref()
+            .map(|path| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| path.strip_prefix(cwd).ok().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(|| path.to_path_buf())
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        for (function, names) in dropped {
+            let names: Vec<&str> = names.into_iter().collect();
             crate::analyze::containment::bound_reached(format!(
-                "INT31-C checked at most {MAX_CONFIGURATION_RUNS} builds per function in {file}; \
-                 conversions of {} were not checked in the others",
+                "INT31-C checked at most {MAX_CONFIGURATION_RUNS} builds of `{function}` in \
+                 {file}; conversions of {} were not checked in the others",
                 names.join(", ")
             ));
         }
@@ -1646,6 +1698,12 @@ impl Int31C {
             return format!(" (in a build where `{name}` is `{body}`, `#define` at line {at})");
         }
         let defines = self.header_defines();
+        let file_name = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string())
+        };
         let header = defines.get(name).into_iter().flatten().find_map(|define| {
             define
                 .left
@@ -1656,33 +1714,36 @@ impl Int31C {
                     define
                         .through
                         .iter()
-                        .filter(|at| {
-                            at.line < line && self.reach_in(at, line, source) == Reach::Compiles
+                        .filter(|via| {
+                            via.at.line < line
+                                && self.reach_in(&via.at, line, source) == Reach::Compiles
                         })
-                        .map(|at| at.line)
-                        .max()
-                        .map(|at| (define.header.as_str(), at))
+                        .max_by_key(|via| via.at.line)
+                        .map(|via| (define.header.as_str(), via))
                 })
                 .flatten()
         });
-        match header {
-            Some((header, at)) => {
-                let file = std::path::Path::new(header)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| header.to_string());
-                if at == 0 {
-                    format!(" (in a build where `{file}` `#define`s `{name}` as `{body}`)")
-                } else {
-                    format!(
-                        " (in a build where `{file}`, included at line {at}, `#define`s `{name}` \
-                         as `{body}`)"
-                    )
-                }
-            }
-            None => {
-                format!(" (in a build where an included header `#define`s `{name}` as `{body}`)")
-            }
+        let Some((header, via)) = header else {
+            return format!(
+                " (in a build where an included header `#define`s `{name}` as `{body}`)"
+            );
+        };
+        let file = file_name(header);
+        if via.at.line == 0 {
+            return format!(" (in a build where `{file}` `#define`s `{name}` as `{body}`)");
+        }
+        let line_at = via.at.line;
+        if via.names == header {
+            format!(
+                " (in a build where `{file}`, included at line {line_at}, `#define`s `{name}` \
+                 as `{body}`)"
+            )
+        } else {
+            let names = file_name(&via.names);
+            format!(
+                " (in a build where `{file}`, reached through `{names}` included at line \
+                 {line_at}, `#define`s `{name}` as `{body}`)"
+            )
         }
     }
 
