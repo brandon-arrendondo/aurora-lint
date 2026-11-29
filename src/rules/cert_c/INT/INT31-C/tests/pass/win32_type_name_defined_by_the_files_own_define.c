@@ -24,7 +24,10 @@
  * Two arms of one conditional are never compiled together, whatever the
  * condition tests, so a `#define` in one arm makes nothing in another:
  * `#if VER > 2` and its `#else`, an `||` or an `&&` condition and its
- * `#else`, and an `#ifdef` and its `#elif`.
+ * `#else`, and an `#ifdef` and its `#elif`. Nor does a `#define` under
+ * `#ifdef WIDE_A` reach a use under `#if !defined(WIDE_B) &&
+ * !defined(WIDE_A)`: whatever `WIDE_B` is, that condition is false
+ * wherever `WIDE_A` is defined.
  */
 
 #include <stddef.h>
@@ -110,6 +113,17 @@ size_t after_an_and(UINT v)
 #define USHORT int
 #elif defined(WIDE_B)
 size_t in_the_elif_arm(USHORT v)
+{
+    return (size_t)v;
+}
+#endif
+
+#ifdef WIDE_A
+#define DWORD32 int
+#endif
+
+#if !defined(WIDE_B) && !defined(WIDE_A)
+size_t after_a_conjunction(DWORD32 v)
 {
     return (size_t)v;
 }

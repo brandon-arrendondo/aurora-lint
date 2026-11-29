@@ -11,7 +11,10 @@ use std::collections::HashMap;
 /// with whether it is the one: a `"quoted"` spelling found beside `file` is,
 /// as the preprocessor looks there first. Otherwise the edges whose real
 /// path ends with the spelling (`.` and `..` segments dropped) are
-/// candidates, and only a lone one is sure. The edges hold the `#include`
+/// candidates, and only a lone one is sure, unless another line
+/// spelled differently names a path as long that the edge ends with
+/// (`<cfg.h>` and `"../cfg.h"`): the include graph keeps no line numbers,
+/// so either could be the one that resolved. The edges hold the `#include`
 /// lines of `file` outside the arms it proves dead, and an include that
 /// resolved to no file has none: an edge that another of `file`'s lines
 /// spells more fully (`sub/x.h` for `x.h`), or finds beside `file`, is that
@@ -51,6 +54,16 @@ pub fn targets_of(
         .map(|other| normalized_spelling(&other.spelling))
         .filter(|other| other.len() > spelling.len())
         .collect();
+    // Another line spelled differently that names a path at least as long
+    // may be the one the edge came from: `<cfg.h>` that resolved to no file
+    // above `"../cfg.h"` that resolved through the search path. Neither
+    // line then surely names it. One spelled the same names the same file.
+    let rivals: Vec<String> = others
+        .iter()
+        .filter(|other| other.spelling != include.spelling)
+        .map(|other| normalized_spelling(&other.spelling))
+        .filter(|other| other.len() == spelling.len())
+        .collect();
     let found_beside: Vec<String> = others.iter().filter_map(|other| beside(other)).collect();
     let mut matches: Vec<String> = edges
         .iter()
@@ -61,7 +74,10 @@ pub fn targets_of(
         .collect();
     matches.sort();
     matches.dedup();
-    let sure = matches.len() == 1;
+    let sure = matches.len() == 1
+        && !rivals
+            .iter()
+            .any(|other| ends_with_path(&matches[0], other));
     matches.into_iter().map(|m| (m, sure)).collect()
 }
 
@@ -81,4 +97,87 @@ pub fn ends_with_path(target: &str, spelling: &str) -> bool {
     target
         .strip_suffix(spelling)
         .is_some_and(|dir| dir.ends_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `targets_of` for the `#include` on `line` of `source`, a file at
+    /// `/proj/src/f.c` whose include graph edges are `edges`.
+    fn targets(source: &str, line: usize, edges: &[&str]) -> Vec<(String, bool)> {
+        let file = "/proj/src/f.c";
+        let graph: HashMap<String, Vec<String>> = HashMap::from([(
+            file.to_string(),
+            edges.iter().map(|e| e.to_string()).collect(),
+        )]);
+        let timeline = ObjectMacroTimeline::of(source);
+        let include = timeline
+            .includes()
+            .iter()
+            .find(|i| i.line == line)
+            .expect("an include on that line")
+            .clone();
+        targets_of(&[&graph], file, &timeline, &include)
+    }
+
+    #[test]
+    fn a_lone_edge_ending_with_the_spelling_is_sure() {
+        let found = targets("#include \"../cfg.h\"\n", 1, &["/proj/inc/cfg.h"]);
+        assert_eq!(found, [("/proj/inc/cfg.h".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_rival_spelling_of_the_same_length_makes_neither_line_sure() {
+        let source = "#include <cfg.h>\nint a;\n#include \"../cfg.h\"\n";
+        let edges = ["/proj/inc/cfg.h"];
+        assert_eq!(
+            targets(source, 1, &edges),
+            [("/proj/inc/cfg.h".to_string(), false)]
+        );
+        assert_eq!(
+            targets(source, 3, &edges),
+            [("/proj/inc/cfg.h".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn the_same_spelling_twice_names_one_file() {
+        let source = "#ifdef X\n#include \"cfg.h\"\n#endif\n#include \"cfg.h\"\n";
+        let found = targets(source, 2, &["/proj/inc/cfg.h"]);
+        assert_eq!(found, [("/proj/inc/cfg.h".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_longer_spelling_claims_its_edge() {
+        let source = "#include \"cfg.h\"\n#include \"sub/cfg.h\"\n";
+        let edges = ["/proj/inc/cfg.h", "/proj/inc/sub/cfg.h"];
+        assert_eq!(
+            targets(source, 1, &edges),
+            [("/proj/inc/cfg.h".to_string(), true)]
+        );
+        assert_eq!(
+            targets(source, 2, &edges),
+            [("/proj/inc/sub/cfg.h".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn two_candidate_edges_are_unsure() {
+        let found = targets("#include \"cfg.h\"\n", 1, &["/a/cfg.h", "/b/cfg.h"]);
+        assert_eq!(
+            found,
+            [
+                ("/a/cfg.h".to_string(), false),
+                ("/b/cfg.h".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn spellings_normalize_and_match_at_a_directory_boundary() {
+        assert_eq!(normalized_spelling("./a/../b\\c.h"), "a/b/c.h");
+        assert!(ends_with_path("/x/inc/cfg.h", "cfg.h"));
+        assert!(!ends_with_path("/x/inc/mycfg.h", "cfg.h"));
+    }
 }

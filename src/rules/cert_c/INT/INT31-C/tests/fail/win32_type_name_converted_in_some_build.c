@@ -3,7 +3,7 @@
  * Source: synthetic
  * Status: FAIL - A conversion that changes the sign in any build that compiles it
  * Settings: data_model=lp64
- * Expect: count=4
+ * Expect: count=5
  *
  * Each definition of a type name a use can be compiled with is a build, and
  * every build counts. `ULONG` is `int` under `#ifdef SIGNED_ULONG` and the
@@ -14,7 +14,9 @@
  * to a signed type in the second. A use compiled only under
  * `#ifdef SIGNED_WORD` has `WORD` as `int` in every build that compiles it.
  * A cast of a `BYTE_T` to `unsigned char` changes the sign in the build
- * where it is `int`, and is reported as that build's conversion.
+ * where it is `int`, and is reported as that build's conversion. A use
+ * under `#if !defined(NARROW)` compiles in a build with `SIGNED_LONG32`
+ * defined too, where `ULONG32` is `int`.
  */
 
 #include <stddef.h>
@@ -60,3 +62,14 @@ unsigned char either_byte(BYTE_T v)
 {
     return (unsigned char)v; /* Expect: here */
 }
+
+#ifdef SIGNED_LONG32
+#define ULONG32 int
+#endif
+
+#if !defined(NARROW)
+size_t maybe_signed_long32(ULONG32 v)
+{
+    return (size_t)v; /* Expect: here */
+}
+#endif

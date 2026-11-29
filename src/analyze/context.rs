@@ -1015,6 +1015,11 @@ pub fn unresolved_project_headers_reached(
     reached
 }
 
+/// One `#include` line of a file: its spelling, between the quotes or angle
+/// brackets, and the macro states its arms fix
+/// ([`ProjectContext::include_arms_by_file`]).
+pub type IncludeArms = (String, Vec<(String, bool)>);
+
 /// Cross-file context gathered by pre-scanning additional directories.
 ///
 /// Holds function names found in `.c`/`.h` files so that rules like DCL31-C
@@ -1567,6 +1572,15 @@ pub struct ProjectContext {
     #[serde(default)]
     pub type_macros_by_file:
         Arc<HashMap<String, HashMap<String, crate::analyze::check_macros::MacroLeftInForce>>>,
+    /// Per file (the real path, as [`Self::type_macros_by_file`] keys it)
+    /// with an `#include` in a conditional arm, each of its `#include` lines:
+    /// the spelling, and the macro states its arms fix
+    /// ([`crate::analyze::dead_regions::marked_arm_assumptions`]), so a
+    /// header another takes in only under `#ifdef Y` is read as reaching a
+    /// line only in the builds that define `Y`. A file absent here includes
+    /// every header it names in each build that reads it.
+    #[serde(default)]
+    pub include_arms_by_file: Arc<HashMap<String, Vec<IncludeArms>>>,
     /// Names of typedefs whose declared type is a function pointer -- e.g.
     /// sqlite's `typedef int (*RecordCompare)(void *, int);` in
     /// `sqliteInt.h`. `collect_from_simple_typedef` filed under

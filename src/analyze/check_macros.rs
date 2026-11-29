@@ -573,6 +573,14 @@ pub struct MacroLeftInForce {
     /// Whether some build leaves the file with none of its definitions of
     /// the name applying, so what the name was before the file stands.
     pub inherits: bool,
+    /// For a body every `#define` of which sits in conditional arms, the
+    /// macro states each one's arms fix
+    /// ([`crate::analyze::dead_regions::arm_assumptions`]): `#ifdef _WIN32`
+    /// / `#define SOCKLEN int` makes `SOCKLEN` `int` only in a build with
+    /// `_WIN32` defined. A body absent here is made in every build that
+    /// reaches its `#define`, or under arms nothing reads.
+    #[serde(default)]
+    pub conditions: std::collections::BTreeMap<String, Vec<Vec<(String, bool)>>>,
 }
 
 /// The names `source` leaves defined, at its end, by an object-like
@@ -581,11 +589,33 @@ pub struct MacroLeftInForce {
 /// include it. A name the file `#undef`s again, or defines only as
 /// something other than a type (an include guard, `#define WORD 16`), is
 /// left out.
-pub fn type_macros_left_in_force(source: &str) -> HashMap<String, MacroLeftInForce> {
+///
+/// `root` is `source`'s syntax tree, for the arms each `#define` sits in
+/// ([`MacroLeftInForce::conditions`]).
+pub fn type_macros_left_in_force(
+    root: &tree_sitter::Node,
+    source: &str,
+) -> HashMap<String, MacroLeftInForce> {
     if !source.contains("define") {
         return HashMap::new();
     }
     let timeline = ObjectMacroTimeline::of(source);
+    // Each name's `#define` sites: body, and the states their arms fix.
+    type Site = (String, Vec<(String, bool)>);
+    let mut sites: HashMap<String, Vec<Site>> = HashMap::new();
+    for def in lang_parsing_substrate::query::find_descendants_of_kind(*root, "preproc_def") {
+        let (Some(name), Some(value)) = (
+            def.child_by_field_name("name"),
+            def.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or("");
+        sites.entry(text(name).to_string()).or_default().push((
+            text(value).split_whitespace().collect::<Vec<_>>().join(" "),
+            crate::analyze::dead_regions::arm_assumptions(&def, source),
+        ));
+    }
     timeline
         .names()
         .filter_map(|name| {
@@ -593,7 +623,7 @@ pub fn type_macros_left_in_force(source: &str) -> HashMap<String, MacroLeftInFor
             if !in_force.bodies.iter().any(|b| reads_as_type_name(b)) {
                 return None;
             }
-            let bodies = in_force
+            let bodies: Vec<String> = in_force
                 .bodies
                 .iter()
                 .map(|b| {
@@ -604,11 +634,27 @@ pub fn type_macros_left_in_force(source: &str) -> HashMap<String, MacroLeftInFor
                     }
                 })
                 .collect();
+            let conditions = bodies
+                .iter()
+                .filter(|b| !b.is_empty())
+                .filter_map(|body: &String| {
+                    let spelled = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let arms: Vec<Vec<(String, bool)>> = sites
+                        .get(name)?
+                        .iter()
+                        .filter(|(b, _)| *b == spelled)
+                        .map(|(_, arms)| arms.clone())
+                        .collect();
+                    (!arms.is_empty() && arms.iter().all(|a| !a.is_empty()))
+                        .then(|| (body.clone(), arms))
+                })
+                .collect();
             Some((
                 name.clone(),
                 MacroLeftInForce {
                     bodies,
                     inherits: in_force.inherits,
+                    conditions,
                 },
             ))
         })

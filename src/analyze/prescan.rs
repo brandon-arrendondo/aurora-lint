@@ -84,6 +84,9 @@ struct FilePrescanResult {
     /// The type names this file's `#define`s leave in force at its end
     /// (`type_macros_left_in_force`).
     type_macros: HashMap<String, crate::analyze::check_macros::MacroLeftInForce>,
+    /// This file's `#include` lines and their arms, when one is conditional
+    /// (`include_line_arms`).
+    include_arms: Vec<crate::analyze::context::IncludeArms>,
     /// Every name a file-scope `typedef` here declares
     /// (`typedef_names_declared`).
     typedef_names: HashSet<String>,
@@ -244,6 +247,7 @@ impl FilePrescanResult {
             typedef_arms: HashMap::new(),
             array_typedefs: HashMap::new(),
             type_macros: HashMap::new(),
+            include_arms: Vec::new(),
             typedef_names: HashSet::new(),
             function_pointer_typedef_names: HashSet::new(),
             function_typedef_names: HashSet::new(),
@@ -464,7 +468,9 @@ fn process_file(
         collect_typedef_aliases(&root, &source, &mut result.typedef_types);
         collect_typedef_arms(&root, &source, &mut result.typedef_arms);
         collect_array_typedefs(&root, &source, &mut result.array_typedefs);
-        result.type_macros = crate::analyze::check_macros::type_macros_left_in_force(&source);
+        result.type_macros =
+            crate::analyze::check_macros::type_macros_left_in_force(&root, &source);
+        result.include_arms = include_line_arms(&root, &source);
         result.typedef_names =
             crate::utility::cert_c::declarator_utils::typedef_names_declared(&root, &source);
         collect_function_pointer_typedef_names(
@@ -958,6 +964,8 @@ fn prescan_file_list(
         String,
         HashMap<String, crate::analyze::check_macros::MacroLeftInForce>,
     > = HashMap::new();
+    let mut include_arms_by_file: HashMap<String, Vec<crate::analyze::context::IncludeArms>> =
+        HashMap::new();
     let mut typedef_names_by_file: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any_header_typedef_names: HashSet<String> = HashSet::new();
     let mut function_pointer_typedef_names: HashSet<String> = HashSet::new();
@@ -1349,6 +1357,12 @@ fn prescan_file_list(
                 )))
                 .or_default()
                 .extend(r.type_macros);
+        }
+        if !r.include_arms.is_empty() {
+            include_arms_by_file.insert(
+                crate::analyze::compile_commands::real_path(Path::new(&r.display_path)),
+                r.include_arms,
+            );
         }
         // A typedef in a .c file is visible only in that translation unit
         // (and one that #includes the file), which its closure decides.
@@ -1982,6 +1996,7 @@ fn prescan_file_list(
         typedef_arms_by_file: Arc::new(typedef_arms_by_file),
         array_typedefs_by_file: Arc::new(array_typedefs_by_file),
         type_macros_by_file: Arc::new(type_macros_by_file),
+        include_arms_by_file: Arc::new(include_arms_by_file),
         function_pointer_typedef_names: Arc::new(function_pointer_typedef_names),
         function_typedef_names: Arc::new(function_typedef_names),
         pointer_typedef_names: Arc::new(pointer_typedef_names),
@@ -8642,8 +8657,18 @@ fn typedef_declarator_layers(
 /// under its key in [`ProjectContext::type_macros_by_file`], for a header
 /// inside the project as [`record_header_typedef_arms`] records its
 /// typedefs.
-fn record_header_type_macros(context: &mut ProjectContext, source: &str, header_key: &str) {
-    let type_macros = crate::analyze::check_macros::type_macros_left_in_force(source);
+fn record_header_type_macros(
+    context: &mut ProjectContext,
+    root: &Node,
+    source: &str,
+    header_key: &str,
+) {
+    let include_arms = include_line_arms(root, source);
+    if !include_arms.is_empty() {
+        Arc::make_mut(&mut context.include_arms_by_file)
+            .insert(header_key.to_string(), include_arms);
+    }
+    let type_macros = crate::analyze::check_macros::type_macros_left_in_force(root, source);
     if type_macros.is_empty() {
         return;
     }
@@ -8651,6 +8676,38 @@ fn record_header_type_macros(context: &mut ProjectContext, source: &str, header_
         .entry(header_key.to_string())
         .or_default()
         .extend(type_macros);
+}
+
+/// Each `#include` line of `source` with a literal header name, with the
+/// macro states its arms fix
+/// ([`crate::analyze::dead_regions::marked_arm_assumptions`]), when some
+/// line is in a conditional arm; empty when none is, as every build reading
+/// the file then includes each header it names
+/// ([`ProjectContext::include_arms_by_file`]).
+fn include_line_arms(root: &Node, source: &str) -> Vec<crate::analyze::context::IncludeArms> {
+    if !source.contains("include") {
+        return Vec::new();
+    }
+    let lines: Vec<crate::analyze::context::IncludeArms> =
+        query::find_descendants_of_kind(*root, "preproc_include")
+            .into_iter()
+            .filter_map(|include| {
+                let path = include.child_by_field_name("path")?;
+                if !matches!(path.kind(), "string_literal" | "system_lib_string") {
+                    return None;
+                }
+                let text = path.utf8_text(source.as_bytes()).ok()?;
+                let spelling = text.get(1..text.len().checked_sub(1)?)?.to_string();
+                Some((
+                    spelling,
+                    crate::analyze::dead_regions::marked_arm_assumptions(&include, source),
+                ))
+            })
+            .collect();
+    if lines.iter().all(|(_, arms)| arms.is_empty()) {
+        return Vec::new();
+    }
+    lines
 }
 
 /// Adds `arms` to one file's typedef arms, each name's kept sorted and
@@ -9949,7 +10006,7 @@ pub fn resolve_includes_scoped(
                 if !outside_project {
                     record_header_typedef_arms(context, &root, &hsource, &header_key);
                     record_header_array_typedefs(context, &root, &hsource, &header_key);
-                    record_header_type_macros(context, &hsource, &header_key);
+                    record_header_type_macros(context, &root, &hsource, &header_key);
                 }
                 let names = crate::utility::cert_c::declarator_utils::typedef_names_declared(
                     &root, &hsource,

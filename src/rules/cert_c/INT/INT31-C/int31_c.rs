@@ -92,7 +92,7 @@ pub struct Int31C {
     /// The byte offset each line of the file starts at.
     line_starts: RefCell<Vec<usize>>,
     /// The lines each set of macro states rules out, per file.
-    dead_under: RefCell<HashMap<Vec<(String, bool)>, crate::analyze::dead_regions::DeadRegions>>,
+    dead_under: RefCell<HashMap<Vec<(String, bool)>, DeadUnder>>,
     /// The build a configuration run reads ([`Self::macro_reading`]): a
     /// type name, and the definition of it the run takes, `None` for the
     /// build where none of its `#define`s applies.
@@ -117,6 +117,9 @@ pub struct Int31C {
     /// project typedefs in reach.
     include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
     include_edges_beyond: RefCell<Arc<HashMap<String, Vec<String>>>>,
+    /// Each file's `#include` lines with the states their arms fix, for a
+    /// file with a conditional one (`ProjectContext::include_arms_by_file`).
+    include_arms_by_file: RefCell<Arc<HashMap<String, Vec<crate::analyze::context::IncludeArms>>>>,
     file_path: RefCell<Option<std::path::PathBuf>>,
     include_closure: RefCell<Option<Option<IncludeClosure>>>,
     vocabulary_typedefs: RefCell<HashMap<String, Option<Vec<String>>>>,
@@ -155,6 +158,7 @@ impl Int31C {
             typedef_arms_by_file: RefCell::default(),
             include_edges: RefCell::default(),
             include_edges_beyond: RefCell::default(),
+            include_arms_by_file: RefCell::default(),
             file_path: RefCell::default(),
             include_closure: RefCell::default(),
             vocabulary_typedefs: RefCell::default(),
@@ -893,11 +897,33 @@ enum Reach {
     /// both ([`PreprocArms::exclusive`]).
     Exclusive,
     /// The macro states the directive's arms fix rule the line out
-    /// ([`crate::analyze::dead_regions::line_compiles_under`]), which reads
-    /// arms that test the same macro in two conditionals, and can misread.
+    /// ([`Int31C::compiles_under`]), which reads arms that test the same
+    /// macro in two conditionals, and can misread.
     ArmsDisagree,
     /// Some build compiles both.
     Compiles,
+}
+
+/// The lines of a file one set of macro states rules out
+/// ([`Int31C::compiles_under`]).
+struct DeadUnder {
+    regions: crate::analyze::dead_regions::DeadRegions,
+    /// Per line from 1, whether an enclosing arm is surely not taken.
+    excluded: Vec<bool>,
+}
+
+/// Whether `arms`, sorted by name, fixes one name both defined and not.
+fn contradicts(arms: &[(String, bool)]) -> bool {
+    arms.windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+}
+
+/// `a` and `b` together, sorted, each state once.
+fn joined(a: &[(String, bool)], b: &[(String, bool)]) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = a.iter().chain(b).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// One object-like `#define` of the file ([`define_sites`]).
@@ -948,6 +974,25 @@ struct Via {
     /// The header the line itself names, a real path: the header, or one
     /// that includes it.
     names: String,
+    /// The macro states under which the `#include`s from `names` down to
+    /// the header take it in, one set per path ([`conditioned_reach`]);
+    /// an empty set where a path includes it in every build.
+    nested: Vec<Vec<(String, bool)>>,
+}
+
+/// One way a header's `#define` of a type name reaches a line
+/// ([`Int31C::header_reaches`]).
+struct HeaderReach {
+    header: String,
+    via: Via,
+    /// The replacement list, as [`MacroLeftInForce::bodies`] holds it.
+    ///
+    /// [`MacroLeftInForce::bodies`]: crate::analyze::check_macros::MacroLeftInForce::bodies
+    body: String,
+    /// Whether every build that compiles the line through `via` has one of
+    /// the header's definitions of the name: the header leaves none of its
+    /// builds without one, and the `#include`s to it are unconditional.
+    covers: bool,
 }
 
 /// Each type name's [`HeaderDefine`]s.
@@ -957,21 +1002,79 @@ type HeaderDefines = HashMap<String, Vec<HeaderDefine>>;
 /// definition, or `None` for the build with none.
 type Builds = std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>>;
 
+/// The most condition sets [`conditioned_reach`] keeps for one file; a
+/// path past them is not followed, so a header it alone reaches is not
+/// read there.
+const MAX_PATH_CONDITIONS: usize = 8;
+
 /// The files `start` reaches through `layers` of the include graph, itself
-/// included.
-fn reached_from(layers: &[&HashMap<String, Vec<String>>], start: &str) -> HashSet<String> {
-    let mut seen: HashSet<String> = HashSet::from([start.to_string()]);
+/// included, each with the macro states under which a path of `#include`s
+/// reaches it: one set per path, the states the arms of each `#include` on
+/// it fix (`include_arms`), and an empty set where some path is
+/// unconditional. A set that fixes one name both ways describes no build,
+/// and one holding another set is that set's narrower case.
+fn conditioned_reach(
+    layers: &[&HashMap<String, Vec<String>>],
+    include_arms: &HashMap<String, Vec<crate::analyze::context::IncludeArms>>,
+    start: &str,
+) -> HashMap<String, Vec<Vec<(String, bool)>>> {
+    let mut reach: HashMap<String, Vec<Vec<(String, bool)>>> =
+        HashMap::from([(start.to_string(), vec![Vec::new()])]);
     let mut stack = vec![start.to_string()];
     while let Some(file) = stack.pop() {
+        let here = reach.get(&file).cloned().unwrap_or_default();
         for edges in layers {
             for next in edges.get(&file).into_iter().flatten() {
-                if seen.insert(next.clone()) {
+                let edge = edge_conditions(include_arms.get(&file), next);
+                let sets = reach.entry(next.clone()).or_default();
+                let mut changed = false;
+                for set in here
+                    .iter()
+                    .flat_map(|a| edge.iter().map(move |e| joined(a, e)))
+                {
+                    if contradicts(&set)
+                        || sets.iter().any(|s| s.iter().all(|t| set.contains(t)))
+                        || sets.len() >= MAX_PATH_CONDITIONS
+                    {
+                        continue;
+                    }
+                    sets.retain(|s| !set.iter().all(|t| s.contains(t)));
+                    sets.push(set);
+                    changed = true;
+                }
+                if changed {
                     stack.push(next.clone());
                 }
             }
         }
     }
-    seen
+    reach.retain(|_, sets| !sets.is_empty());
+    reach
+}
+
+/// The macro states under which a file whose `#include` lines are `lines`
+/// takes in `target`: those of each line whose spelling `target`'s path
+/// ends with. Unconditional (one empty set) where the file has no
+/// conditional `#include` (`lines` is `None`), where one such line is
+/// unconditional, or where no line's spelling matches.
+fn edge_conditions(
+    lines: Option<&Vec<crate::analyze::context::IncludeArms>>,
+    target: &str,
+) -> Vec<Vec<(String, bool)>> {
+    use crate::utility::cert_c::include_targets::{ends_with_path, normalized_spelling};
+    let naming: Vec<&Vec<(String, bool)>> = lines
+        .into_iter()
+        .flatten()
+        .filter(|(spelling, _)| {
+            let spelling = normalized_spelling(spelling);
+            !spelling.is_empty() && ends_with_path(target, &spelling)
+        })
+        .map(|(_, arms)| arms)
+        .collect();
+    if naming.is_empty() || naming.iter().any(|arms| arms.is_empty()) {
+        return vec![Vec::new()];
+    }
+    naming.into_iter().cloned().collect()
 }
 
 /// The byte offset where 1-based `line` starts, in a file whose lines
@@ -1136,6 +1239,7 @@ impl CertRule for Int31C {
         *self.type_macros_by_file.borrow_mut() = context.type_macros_by_file.clone();
         *self.include_edges.borrow_mut() = context.include_edges.clone();
         *self.include_edges_beyond.borrow_mut() = context.include_edges_beyond_search_path.clone();
+        *self.include_arms_by_file.borrow_mut() = context.include_arms_by_file.clone();
 
         *self.callers.borrow_mut() = context.callers.clone();
     }
@@ -1294,15 +1398,21 @@ impl Int31C {
         };
         let edges = self.include_edges.borrow();
         let beyond = self.include_edges_beyond.borrow();
+        let include_arms = self.include_arms_by_file.borrow();
         let layers: [&HashMap<String, Vec<String>>; 2] = [&edges, &beyond];
         // Each `#include` line of the file with the header it names, where
         // the include graph says surely which one that is
         // ([`include_targets::targets_of`]: beside the file for a quoted
         // spelling, else the one edge whose path ends with it), and the
-        // files that header reaches. A line it cannot tell is not read.
+        // files that header reaches. A line it cannot tell is not read, nor
+        // an `<angle>` line's header beside the file: the preprocessor looks
+        // for one only on the search path, where the resolver may have found
+        // another of the name it does not record.
         let timeline = self.macro_timeline.borrow();
+        let dir = std::path::Path::new(&own).parent();
         let sites = self.include_sites.borrow();
-        let reached: Vec<(String, HashSet<String>, &Placement)> = sites
+        type Reached = HashMap<String, Vec<Vec<(String, bool)>>>;
+        let reached: Vec<(String, Reached, &Placement)> = sites
             .iter()
             .flat_map(|(include, at)| {
                 crate::utility::cert_c::include_targets::targets_of(
@@ -1310,19 +1420,27 @@ impl Int31C {
                 )
                 .into_iter()
                 .filter(|(_, sure)| *sure)
+                .filter(move |(target, _)| {
+                    include.quoted
+                        || dir.is_none_or(|dir| {
+                            crate::analyze::compile_commands::real_path(
+                                &dir.join(&include.spelling),
+                            ) != *target
+                        })
+                })
                 .map(move |(target, _)| (target, at))
             })
             .map(|(target, at)| {
-                let files = reached_from(&layers, &target);
+                let files = conditioned_reach(&layers, &include_arms, &target);
                 (target, files, at)
             })
             .collect();
         // The build's forced includes, filed under the empty name, and what
         // they include: in force from the top of every file.
-        let forced: HashSet<String> = if layers.iter().any(|e| e.contains_key("")) {
-            reached_from(&layers, "")
+        let forced: Reached = if layers.iter().any(|e| e.contains_key("")) {
+            conditioned_reach(&layers, &include_arms, "")
         } else {
-            HashSet::new()
+            HashMap::new()
         };
         for (file, macros) in by_file.iter() {
             if own == *file || !closure.files.contains(file) {
@@ -1330,16 +1448,19 @@ impl Int31C {
             }
             let mut through: Vec<Via> = reached
                 .iter()
-                .filter(|(_, files, _)| files.contains(file))
-                .map(|(names, _, at)| Via {
-                    at: (*at).clone(),
-                    names: names.clone(),
+                .filter_map(|(names, files, at)| {
+                    Some(Via {
+                        at: (*at).clone(),
+                        names: names.clone(),
+                        nested: files.get(file)?.clone(),
+                    })
                 })
                 .collect();
-            if forced.contains(file) {
+            if let Some(nested) = forced.get(file) {
                 through.push(Via {
                     at: Placement::everywhere(),
                     names: file.clone(),
+                    nested: nested.clone(),
                 });
             }
             if through.is_empty() {
@@ -1364,20 +1485,37 @@ impl Int31C {
         if at.line > 0 && self.preproc_arms.borrow().exclusive(at.byte, line_byte) {
             return Reach::Exclusive;
         }
-        if at.arms.is_empty() {
-            return Reach::Compiles;
+        if self.compiles_under(&at.arms, line, source) {
+            Reach::Compiles
+        } else {
+            Reach::ArmsDisagree
+        }
+    }
+
+    /// Whether `line` of the file `source` can be compiled in a build with
+    /// the macro states `arms` fixed: no region the substrate reads as dead
+    /// under them holds it, and no enclosing arm is surely not taken
+    /// ([`excluded_lines_under`], which reads `!defined(X) && !defined(Y)`
+    /// as not taken once `Y` is fixed defined). States that fix one name
+    /// both ways describe no build. Worked out once per file and set.
+    ///
+    /// [`excluded_lines_under`]: crate::analyze::configuration_arms::excluded_lines_under
+    fn compiles_under(&self, arms: &[(String, bool)], line: usize, source: &str) -> bool {
+        if arms.is_empty() {
+            return true;
+        }
+        if contradicts(arms) {
+            return false;
         }
         let mut cache = self.dead_under.borrow_mut();
-        let dead = cache.entry(at.arms.clone()).or_insert_with(|| {
-            let table: lang_parsing_substrate::PlatformAssumptions =
-                at.arms.iter().cloned().collect();
-            crate::analyze::dead_regions::DeadRegions::under(source, &table)
+        let dead = cache.entry(arms.to_vec()).or_insert_with(|| {
+            let table: lang_parsing_substrate::PlatformAssumptions = arms.iter().cloned().collect();
+            DeadUnder {
+                regions: crate::analyze::dead_regions::DeadRegions::under(source, &table),
+                excluded: crate::analyze::configuration_arms::excluded_lines_under(source, arms),
+            }
         });
-        if dead.contains_line(line) {
-            Reach::ArmsDisagree
-        } else {
-            Reach::Compiles
-        }
+        !dead.regions.contains_line(line) && !dead.excluded.get(line).copied().unwrap_or(false)
     }
 
     /// What the headers the file has included above `line` leave the type
@@ -1395,26 +1533,54 @@ impl Int31C {
         line: usize,
         source: &str,
     ) -> Option<(Vec<String>, bool)> {
-        let defines = self.header_defines();
-        let mut bodies = Vec::new();
-        let mut covered = false;
-        let mut found = false;
-        for define in defines.get(name).into_iter().flatten() {
-            let mut reaching = define
-                .through
-                .iter()
-                .filter(|via| {
-                    via.at.line < line && self.reach_in(&via.at, line, source) == Reach::Compiles
-                })
-                .peekable();
-            if reaching.peek().is_none() {
-                continue;
-            }
-            found = true;
-            bodies.extend(define.left.bodies.iter().cloned());
-            covered |= !define.left.inherits && reaching.any(|via| !via.at.conditional);
+        let reaches = self.header_reaches(name, line, source);
+        if reaches.is_empty() {
+            return None;
         }
-        found.then_some((bodies, !covered))
+        let covered = reaches.iter().any(|r| r.covers);
+        let bodies = reaches.into_iter().map(|r| r.body).collect();
+        Some((bodies, !covered))
+    }
+
+    /// Each way an included header's `#define` of `name` reaches `line`
+    /// ([`HeaderReach`]): through an `#include` line of the file above it
+    /// that some build compiles with it, along a path of the header's own
+    /// `#include`s whose arms can hold in that build, to a `#define` whose
+    /// arms can too. sock.h's `#ifdef _WIN32` / `#define SOCKLEN int` does
+    /// not reach a use under the file's `#ifndef _WIN32`, nor a header
+    /// wrap.h includes only under `#ifdef Y` a use under `#ifndef Y`.
+    fn header_reaches(&self, name: &str, line: usize, source: &str) -> Vec<HeaderReach> {
+        let defines = self.header_defines();
+        let mut out = Vec::new();
+        for define in defines.get(name).into_iter().flatten() {
+            for via in &define.through {
+                if via.at.line >= line || self.reach_in(&via.at, line, source) != Reach::Compiles {
+                    continue;
+                }
+                for nested in &via.nested {
+                    let path = joined(&via.at.arms, nested);
+                    if !self.compiles_under(&path, line, source) {
+                        continue;
+                    }
+                    let covers = !define.left.inherits && !via.at.conditional && nested.is_empty();
+                    for body in &define.left.bodies {
+                        let made = define.left.conditions.get(body).is_none_or(|sets| {
+                            sets.iter()
+                                .any(|arms| self.compiles_under(&joined(&path, arms), line, source))
+                        });
+                        if made {
+                            out.push(HeaderReach {
+                                header: define.header.clone(),
+                                via: via.clone(),
+                                body: body.clone(),
+                                covers,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every build's reading of the type name `name` on `line`, before the
@@ -1697,32 +1863,18 @@ impl Int31C {
         if let Some(at) = defined_at {
             return format!(" (in a build where `{name}` is `{body}`, `#define` at line {at})");
         }
-        let defines = self.header_defines();
         let file_name = |path: &str| {
             std::path::Path::new(path)
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string())
         };
-        let header = defines.get(name).into_iter().flatten().find_map(|define| {
-            define
-                .left
-                .bodies
-                .iter()
-                .any(|b| same_replacement(b, body))
-                .then(|| {
-                    define
-                        .through
-                        .iter()
-                        .filter(|via| {
-                            via.at.line < line
-                                && self.reach_in(&via.at, line, source) == Reach::Compiles
-                        })
-                        .max_by_key(|via| via.at.line)
-                        .map(|via| (define.header.as_str(), via))
-                })
-                .flatten()
-        });
+        let reaches = self.header_reaches(name, line, source);
+        let header = reaches
+            .iter()
+            .filter(|r| same_replacement(&r.body, body))
+            .max_by_key(|r| r.via.at.line)
+            .map(|r| (r.header.as_str(), &r.via));
         let Some((header, via)) = header else {
             return format!(
                 " (in a build where an included header `#define`s `{name}` as `{body}`)"

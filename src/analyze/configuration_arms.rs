@@ -295,6 +295,35 @@ pub fn compiled_lines(source: &str, state: &ConfigState) -> Vec<bool> {
     scan(source, state, false).compiled
 }
 
+/// The macro states `(name, defined)` a reader fixes, every other name
+/// unknown: what [`excluded_lines_under`] reads a file under.
+struct Fixed<'a>(&'a [(String, bool)]);
+
+impl Macros for Fixed<'_> {
+    fn binding(&self, name: &str) -> Option<Binding> {
+        Some(match self.0.iter().find(|(n, _)| n == name) {
+            Some((_, true)) => Binding::Defined(None),
+            Some((_, false)) => Binding::Undefined,
+            None => Binding::Unknown,
+        })
+    }
+}
+
+/// Whether each line of `source` is surely not compiled once the macros in
+/// `fixed` are defined or undefined as given, whatever every other name is:
+/// `true` at a line some enclosing arm of which is not taken under every
+/// value of the names left open. `#if !defined(X) && !defined(Y)` excludes
+/// its lines once `Y` is fixed defined, `X` unknown, as `0 && ?` is 0 and
+/// `1 || ?` is 1. A defined name has no known value, so `#if Y > 2` stays
+/// open. The file's own `#define`s and `#undef`s count from where they are,
+/// and its include guard is taken as open. Indexed from 1; index 0 is
+/// unused. For pairing a definition made under some macro states with a
+/// line that may never be compiled in those states (ADR-0010 D4), never for
+/// whether a finding is emitted on its own.
+pub fn excluded_lines_under(source: &str, fixed: &[(String, bool)]) -> Vec<bool> {
+    scan(source, &Fixed(fixed), true).excluded
+}
+
 /// Whether `compiled` excludes any line holding code (not a directive, a
 /// comment or blank) that names one of `names`, or a name the file itself
 /// spells on a line together with one of them (`int nodes[MAX_NODES];`
@@ -675,6 +704,8 @@ fn declared_names(stmt: &str, out: &mut Vec<String>) {
 
 struct Scan {
     compiled: Vec<bool>,
+    /// Per line, whether some enclosing arm is surely not taken.
+    excluded: Vec<bool>,
     /// Every name the source defines or undefines, as it leaves it.
     bindings: HashMap<String, Binding>,
     /// Every name the source defines or undefines in any arm -> the names
@@ -697,6 +728,7 @@ struct Frame {
 fn scan(source: &str, state: &dyn Macros, guards_open: bool) -> Scan {
     let lines: Vec<&str> = source.lines().collect();
     let mut compiled = vec![true; lines.len() + 1];
+    let mut excluded = vec![false; lines.len() + 1];
     let mut local = View {
         base: state,
         local: HashMap::new(),
@@ -723,6 +755,7 @@ fn scan(source: &str, state: &dyn Macros, guards_open: bool) -> Scan {
         let effective = effective(&stack);
         for n in start..=i {
             compiled[n + 1] = effective == Some(true);
+            excluded[n + 1] = effective == Some(false);
         }
         i += 1;
         let t = logical.trim();
@@ -835,6 +868,7 @@ fn scan(source: &str, state: &dyn Macros, guards_open: bool) -> Scan {
     }
     Scan {
         compiled,
+        excluded,
         bindings: local.local,
         depends,
     }
@@ -1628,5 +1662,39 @@ mod tests {
             &from_generated(&[autoconf], &[compat]),
         );
         assert!(!c[2] && c[5], "{c:?}");
+    }
+
+    fn fixed(states: &[(&str, bool)]) -> Vec<(String, bool)> {
+        states.iter().map(|(n, d)| (n.to_string(), *d)).collect()
+    }
+
+    #[test]
+    fn a_known_false_operand_excludes_a_conjunction_with_an_unknown_one() {
+        let src = "#if !defined(X) && !defined(Y)\nint a;\n#endif\n\
+                   #if !defined(Y) && !defined(X)\nint b;\n#endif\n\
+                   #if defined(X) || defined(Y)\nint c;\n#else\nint d;\n#endif\n";
+        let ex = excluded_lines_under(src, &fixed(&[("Y", true)]));
+        assert!(ex[2], "0 && ? is 0");
+        assert!(ex[5], "? && 0 is 0");
+        assert!(!ex[8], "1 || ? is 1");
+        assert!(ex[10], "the else of 1 || ?");
+    }
+
+    #[test]
+    fn an_unfixed_name_leaves_its_arms_open() {
+        let src = "#ifdef X\nint a;\n#else\nint b;\n#endif\n#if Y > 2\nint c;\n#endif\n";
+        let ex = excluded_lines_under(src, &fixed(&[("Y", true)]));
+        assert!(!ex[2] && !ex[4], "X is open");
+        assert!(!ex[7], "a defined name has no known value");
+        let ex = excluded_lines_under(src, &fixed(&[("X", false)]));
+        assert!(ex[2] && !ex[4]);
+    }
+
+    #[test]
+    fn the_files_own_define_and_its_include_guard_count() {
+        let src = "#ifndef H\n#define H\n#define Y\n#ifndef Y\nint a;\n#endif\nint b;\n#endif\n";
+        let ex = excluded_lines_under(src, &[]);
+        assert!(ex[5], "after `#define Y` the `#ifndef Y` arm is not taken");
+        assert!(!ex[7], "the guard is open");
     }
 }

@@ -10770,17 +10770,28 @@ fn flp00_takes_a_header_macro_for_zero_only_where_every_build_includes_it_first(
             "#include <fz.h>\n#if 0\n#include \"fz.h\"\n#endif\n\
              int m(double x) { return x == FZ; }\n",
         ),
+        ("qinc/qz.h", "#define QZ 0.0\n"),
+        (
+            "rel/rival.c",
+            "#include <qz.h>\nint n(double x) { return x == QZ; }\n\
+             #include \"../qz.h\"\nint o(double x) { return x == QZ; }\n",
+        ),
     ];
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::create_dir(dir.path().join("inc")).unwrap();
+    std::fs::create_dir_all(dir.path().join("qinc/sub")).unwrap();
+    std::fs::create_dir(dir.path().join("rel")).unwrap();
     for (name, text) in files {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
     let out = dir.path().join("out.json");
+    let search = dir.path().join("qinc/sub");
     let (code, _, stderr) = run_aurora_lint(&[
         dir.path().to_str().unwrap(),
         "--rules",
         "FLP00-C",
+        "-I",
+        search.to_str().unwrap(),
         "-e",
         out.to_str().unwrap(),
     ]);
@@ -10807,7 +10818,9 @@ fn flp00_takes_a_header_macro_for_zero_only_where_every_build_includes_it_first(
     // dead-arm #include whose path ends like a live one's is still dead, a
     // header is the include line's that names it, not a live line's that
     // resolved to nothing, and past a computed #include any name may have
-    // been redefined.
+    // been redefined. An unresolved `<qz.h>` above `"../qz.h"`, which the
+    // search path resolves, could be the line the header came from, so
+    // neither line surely names it.
     let expected: Vec<(String, u64)> = [
         ("angle.c", 5),
         ("beside.c", 5),
@@ -10815,6 +10828,8 @@ fn flp00_takes_a_header_macro_for_zero_only_where_every_build_includes_it_first(
         ("dead.c", 5),
         ("default.c", 2),
         ("late.c", 1),
+        ("rival.c", 2),
+        ("rival.c", 4),
         ("suffix.c", 5),
         ("transitive.c", 5),
         ("unresolved.c", 5),
@@ -12788,6 +12803,72 @@ fn int31_reads_a_header_from_the_line_that_names_it() {
     assert_eq!(
         int31_include_spelling_findings("src/through.c"),
         ["src/through.c:5 via wrap.h"]
+    );
+}
+
+/// INT31-C's findings in `file` of the `int31_header_conditions` fixture,
+/// each as `line` and whether its message names a build, scanned with
+/// `extra` arguments.
+fn int31_header_condition_findings(file: &str, extra: &[&str]) -> Vec<(u64, bool)> {
+    let project = fixtures().join("int31_header_conditions");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let target = project.join(file);
+    let mut args = vec![
+        target.to_str().unwrap(),
+        "--rules",
+        "INT31-C",
+        "--data-model",
+        "lp64",
+        "-d",
+        project.to_str().unwrap(),
+        "-e",
+        out.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let (code, _, stderr) = run_aurora_lint(&args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let violations: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    violations
+        .iter()
+        .map(|v| {
+            (
+                v["line"].as_u64().unwrap(),
+                v["message"].as_str().unwrap().contains("in a build where"),
+            )
+        })
+        .collect()
+}
+
+/// A header's `#define` reaches a use only in the builds its own arms and
+/// the `#include`s down to it allow: sock.h makes `SOCKLEN` `int` only
+/// under `_WIN32`, so a use under `#ifndef _WIN32` keeps it unsigned; wrap.h
+/// takes in sgn.h only under `#ifdef Y`, so a use under `#ifndef Y` has no
+/// `int` `DWORD`, and the unconditional use's finding names that build. A
+/// header included under `#ifdef Y` does not reach `#if !defined(X) &&
+/// !defined(Y)`, whatever `X` is. An unresolved `<cfg.h>` above
+/// `"../cfg.h"`, which the search path resolves, could be the line the
+/// header came from, so neither line surely names it; alone, the quoted
+/// line does.
+#[test]
+fn int31_reads_a_headers_own_conditions() {
+    assert_eq!(int31_header_condition_findings("sock.c", &[]), [(6, true)]);
+    assert_eq!(
+        int31_header_condition_findings("wrapped.c", &[]),
+        [(6, true)]
+    );
+    assert_eq!(
+        int31_header_condition_findings("ladder.c", &[]),
+        [(9, true)]
+    );
+    let project = fixtures().join("int31_header_conditions");
+    let search = project.join("spell/inc/sub");
+    let search = ["-I", search.to_str().unwrap()];
+    assert!(int31_header_condition_findings("spell/src/rival.c", &search).is_empty());
+    assert_eq!(
+        int31_header_condition_findings("spell/src/alone.c", &search),
+        [(2, false)]
     );
 }
 
