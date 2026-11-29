@@ -776,8 +776,10 @@ fn always_leaves(node: &Node) -> bool {
     }
 }
 
-/// Split an expression on `&&`, descending through parentheses.
-fn conjuncts<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
+/// Split an expression on `&&`, descending through parentheses: `a && (b
+/// && c)` gives `a`, `b`, `c`, and an expression that is not a `&&` gives
+/// itself, unwrapped of its parentheses.
+pub fn conjuncts<'a>(node: &Node<'a>) -> Vec<Node<'a>> {
     split_logical(node, "&&")
 }
 

@@ -15,6 +15,7 @@ use crate::settings::AnalysisSettings;
 use crate::utility::cert_c::ast_utils::{self, get_node_text};
 use crate::utility::cert_c::call_roles;
 use crate::utility::cert_c::clearing_extent::cleared_extent;
+use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::overflow_helpers;
 use lang_parsing_substrate::query;
@@ -1680,6 +1681,9 @@ struct EqPred {
     lv: LValue,
     constants: HashSet<String>,
     negated: bool,
+    /// The tested lvalue is reached through a pointer (`*rc`, `q->rc`), so
+    /// a callee handed that pointer (`h(rc)`, `h(q)`) can change it.
+    via_pointer: bool,
 }
 
 impl EqPred {
@@ -1702,6 +1706,7 @@ impl EqPred {
             lv: self.lv.clone(),
             constants: self.constants.clone(),
             negated: !self.negated,
+            via_pointer: self.via_pointer,
         }
     }
 }
@@ -1851,36 +1856,163 @@ struct MemoryAnalyzer {
     /// Known compile-time constant values (project `#define`s and
     /// enumerators plus this file's), for `equality_predicate`.
     macro_constants: const_eval::MacroConstantMap,
+    /// Every place in the function being walked that may change a variable,
+    /// for asking whether a tested value changed since it was tested.
+    write_index: WriteIndex,
 }
 
-/// The operands of a `&&` chain, through parentheses (`a && (b && c)` gives
-/// `a`, `b`, `c`); empty when `node` is not a `&&` at all, so a lone test is
-/// left to the caller's own reading of the whole condition.
-fn and_conjuncts<'a>(node: &Node<'a>, source: &str) -> Vec<Node<'a>> {
-    let is_and = |n: &Node| {
-        n.kind() == "binary_expression"
-            && n.child_by_field_name("operator")
-                .is_some_and(|op| get_node_text(&op, source) == "&&")
-    };
-    let top = unwrap_parens(node);
-    if !is_and(&top) {
-        return Vec::new();
-    }
-    let mut pending = vec![top];
-    let mut out = Vec::new();
-    while let Some(n) = pending.pop() {
-        let n = unwrap_parens(&n);
-        if is_and(&n) {
-            if let (Some(l), Some(r)) = (
-                n.child_by_field_name("left"),
-                n.child_by_field_name("right"),
-            ) {
-                pending.push(r);
-                pending.push(l);
+/// Whether the lvalue `node` names is reached through a pointer: a `*`
+/// dereference or a `->` anywhere on its path (`*rc`, `q->rc`,
+/// `(*q).rc`), so a callee handed that pointer can change it.
+fn reached_through_pointer(node: &Node, source: &str) -> bool {
+    let mut n = *node;
+    loop {
+        n = match n.kind() {
+            "parenthesized_expression" => match n.named_child(0) {
+                Some(inner) => inner,
+                None => return false,
+            },
+            "cast_expression" => match n.child_by_field_name("value") {
+                Some(inner) => inner,
+                None => return false,
+            },
+            "field_expression" => {
+                if n.child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "->")
+                {
+                    return true;
+                }
+                match n.child_by_field_name("argument") {
+                    Some(inner) => inner,
+                    None => return false,
+                }
             }
-        } else {
-            out.push(n);
+            "subscript_expression" => match n.child_by_field_name("argument") {
+                Some(inner) => inner,
+                None => return false,
+            },
+            "pointer_expression" => return !is_address_of(&n, source),
+            _ => return false,
+        };
+    }
+}
+
+/// A place that may change the value of storage rooted at the variable
+/// `root`: an assignment to it or into it, `++`/`--`, taking its address,
+/// or (`by_pointer_arg`) handing the variable itself to a call, which can
+/// change only what it points to.
+struct WriteSite {
+    root: String,
+    byte: usize,
+    by_pointer_arg: bool,
+}
+
+impl WriteSite {
+    /// Whether this site may change the value `pred` tests.
+    fn changes(&self, pred: &EqPred) -> bool {
+        self.root == pred.lv.root_var() && (!self.by_pointer_arg || pred.via_pointer)
+    }
+}
+
+/// The write sites `node` itself is, not counting its children: what
+/// [`write_sites`] collects one node at a time.
+fn node_write_sites(node: &Node, source: &str) -> Vec<WriteSite> {
+    let site = |target: Option<Node>, by_pointer_arg: bool| {
+        target
+            .and_then(|t| lvalue_of(&t, source))
+            .map(|lv| WriteSite {
+                root: lv.root_var().to_string(),
+                byte: node.start_byte(),
+                by_pointer_arg,
+            })
+    };
+    match node.kind() {
+        "assignment_expression" => site(node.child_by_field_name("left"), false)
+            .into_iter()
+            .collect(),
+        "update_expression" => site(node.child_by_field_name("argument"), false)
+            .into_iter()
+            .collect(),
+        "pointer_expression" => site(address_of_operand(node), false).into_iter().collect(),
+        "call_expression" => node
+            .child_by_field_name("arguments")
+            .map(|args| {
+                args.named_child_nodes()
+                    .filter_map(|arg| {
+                        let mut a = arg;
+                        loop {
+                            a = match a.kind() {
+                                "parenthesized_expression" => a.named_child(0)?,
+                                "cast_expression" => a.child_by_field_name("value")?,
+                                _ => break,
+                            };
+                        }
+                        (a.kind() == "identifier").then(|| site(Some(a), true))?
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The write sites of one function, by root, in source order: built once
+/// per function, so that whether a tested value changes inside some span
+/// (an arm, a loop, the rest of an arm) is a lookup rather than a walk of
+/// the span. A walk per `if` made 2000 nested `if`s around one free
+/// quadratic.
+#[derive(Default)]
+struct WriteIndex {
+    by_root: HashMap<String, Vec<(usize, bool)>>,
+}
+
+impl WriteIndex {
+    fn of(node: &Node, source: &str) -> Self {
+        let mut by_root: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+        let mut pending = vec![*node];
+        while let Some(n) = pending.pop() {
+            for site in node_write_sites(&n, source) {
+                by_root
+                    .entry(site.root)
+                    .or_default()
+                    .push((site.byte, site.by_pointer_arg));
+            }
+            pending.extend(n.child_nodes());
         }
+        for sites in by_root.values_mut() {
+            sites.sort_unstable();
+        }
+        WriteIndex { by_root }
+    }
+
+    /// Whether a site starting inside `span` may change the value `pred`
+    /// tests.
+    fn changes_within(&self, pred: &EqPred, span: std::ops::Range<usize>) -> bool {
+        let Some(sites) = self.by_root.get(pred.lv.root_var()) else {
+            return false;
+        };
+        let from = sites.partition_point(|(byte, _)| *byte < span.start);
+        sites[from..]
+            .iter()
+            .take_while(|(byte, _)| *byte < span.end)
+            .any(|(_, by_pointer_arg)| !by_pointer_arg || pred.via_pointer)
+    }
+}
+
+/// The spans of every loop enclosing `node` within its function: a value
+/// one iteration writes reaches the next iteration's tests.
+fn enclosing_loop_spans(node: Option<Node>) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut current = node.and_then(|n| n.parent());
+    while let Some(n) = current {
+        match n.kind() {
+            "for_statement" | "while_statement" | "do_statement" => {
+                out.push(n.start_byte()..n.end_byte());
+            }
+            "function_definition" => break,
+            _ => {}
+        }
+        current = n.parent();
     }
     out
 }
@@ -1949,6 +2081,7 @@ impl MemoryAnalyzer {
             noreturn_names,
             breakables: Vec::new(),
             macro_constants,
+            write_index: WriteIndex::default(),
         }
     }
 
@@ -1988,6 +2121,7 @@ impl MemoryAnalyzer {
         // Identify union-typed locals/params first so member-aliasing on free is
         // restricted to genuine unions (not struct fields). See an earlier fix.
         self.collect_union_typed_vars(node, source);
+        self.write_index = WriteIndex::of(node, source);
         self.analyze_function_body(node, source, violations);
     }
 
@@ -2277,113 +2411,131 @@ impl MemoryAnalyzer {
         let mut stack: Vec<Frame> = vec![Frame::Visit(*node)];
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::Visit(n) => match n.kind() {
-                    "if_statement" => {
-                        let consequence = n.child_by_field_name("consequence");
-                        let alternative = n.child_by_field_name("alternative");
-                        let condition = n.child_by_field_name("condition");
-                        stack.push(Frame::AfterCondition {
-                            if_node: n,
-                            consequence,
-                            alternative,
-                        });
-                        if let Some(condition) = condition {
-                            stack.push(Frame::Visit(condition));
+                Frame::Visit(n) => {
+                    if n.kind() != "assignment_expression" && !self.freed_under.is_empty() {
+                        let sites = node_write_sites(&n, source);
+                        self.forget_preds_changed_by(&sites);
+                    }
+                    match n.kind() {
+                        "if_statement" => {
+                            let consequence = n.child_by_field_name("consequence");
+                            let alternative = n.child_by_field_name("alternative");
+                            let condition = n.child_by_field_name("condition");
+                            stack.push(Frame::AfterCondition {
+                                if_node: n,
+                                consequence,
+                                alternative,
+                            });
+                            if let Some(condition) = condition {
+                                stack.push(Frame::Visit(condition));
+                            }
+                        }
+                        "switch_statement" => {
+                            // Each `case`/`default` arm is mutually exclusive with
+                            // its siblings — a free in one arm must not poison a
+                            // later arm's use of the same variable.
+                            // Collect the arms first, then visit the condition
+                            // before starting the first arm.
+                            stack.push(Frame::StartSwitchCases {
+                                cases: collect_switch_cases(&n),
+                            });
+                            if let Some(condition) = n.child_by_field_name("condition") {
+                                stack.push(Frame::Visit(condition));
+                            }
+                        }
+                        "call_expression" if self.call_reallocates(&n, source) => {
+                            stack.push(Frame::AfterReallocArgs(n));
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "call_expression" => {
+                            if let Some(targets) = self.freeing_call_targets(&n, source) {
+                                // The arguments the call releases are still
+                                // skipped: passing a pointer to be freed is the
+                                // release, not a use of it.
+                                stack.push(Frame::AfterFreeingCallArgs(n));
+                                push_children(&mut stack, &n, source, &targets);
+                                continue;
+                            }
+                            let freed_arg_ids =
+                                self.process_call_expression(&n, source, violations);
+                            self.clear_freed_args_overwritten_by_result(&n, source, &freed_arg_ids);
+                            self.clear_freed_paths_overwritten_by_clearing_call(&n, source);
+                            push_children(&mut stack, &n, source, &freed_arg_ids);
+                        }
+                        "assignment_expression" => {
+                            self.process_assignment(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "init_declarator" => {
+                            self.process_init_declarator(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "declaration" => {
+                            self.process_plain_declarators(&n, source);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "pointer_expression" => {
+                            // Check for dereference of freed memory (*ptr)
+                            self.check_pointer_dereference(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "subscript_expression" => {
+                            // Check for array access on freed memory (arr[i]).
+                            // Don't recurse into it — we already checked the
+                            // argument, which prevents double-checking field
+                            // expressions that are subscript arguments.
+                            self.check_subscript_access(&n, source, violations);
+                        }
+                        "binary_expression" => {
+                            // Check for pointer arithmetic on freed memory (ptr + n)
+                            self.check_binary_expression(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "return_statement" => {
+                            // Check for returning freed memory
+                            self.check_return_statement(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "for_statement" | "while_statement" | "do_statement" => {
+                            // A test of a value the loop changes holds on the first
+                            // iteration at most: later ones see the change through
+                            // the back edge.
+                            if !self.freed_under.is_empty() {
+                                let index = &self.write_index;
+                                let span = n.start_byte()..n.end_byte();
+                                for under in self.freed_under.values_mut() {
+                                    under.retain(|p| !index.changes_within(p, span.clone()));
+                                }
+                                self.freed_under.retain(|_, under| !under.is_empty());
+                            }
+                            if n.kind() == "for_statement" {
+                                // Check for dangerous loop free patterns
+                                self.check_for_loop_pattern(&n, source, violations);
+                            }
+                            self.breakables.push(Some(Vec::new()));
+                            stack.push(Frame::AfterLoop {
+                                body: n.child_by_field_name("body"),
+                                condition: n.child_by_field_name("condition"),
+                                pre_state: Box::new(BranchState::fork(self)),
+                            });
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "break_statement" => self.record_loop_exit(false),
+                        "continue_statement" => self.record_loop_exit(true),
+                        "labeled_statement" => {
+                            self.reset_state_if_label_unreachable_by_fallthrough(&n, source);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "field_expression" => {
+                            // Check for field access on freed memory (ptr->field)
+                            self.check_field_access(&n, source, violations);
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        _ => {
+                            push_children(&mut stack, &n, source, &no_skip);
                         }
                     }
-                    "switch_statement" => {
-                        // Each `case`/`default` arm is mutually exclusive with
-                        // its siblings — a free in one arm must not poison a
-                        // later arm's use of the same variable.
-                        // Collect the arms first, then visit the condition
-                        // before starting the first arm.
-                        stack.push(Frame::StartSwitchCases {
-                            cases: collect_switch_cases(&n),
-                        });
-                        if let Some(condition) = n.child_by_field_name("condition") {
-                            stack.push(Frame::Visit(condition));
-                        }
-                    }
-                    "call_expression" if self.call_reallocates(&n, source) => {
-                        stack.push(Frame::AfterReallocArgs(n));
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "call_expression" => {
-                        if let Some(targets) = self.freeing_call_targets(&n, source) {
-                            // The arguments the call releases are still
-                            // skipped: passing a pointer to be freed is the
-                            // release, not a use of it.
-                            stack.push(Frame::AfterFreeingCallArgs(n));
-                            push_children(&mut stack, &n, source, &targets);
-                            continue;
-                        }
-                        let freed_arg_ids = self.process_call_expression(&n, source, violations);
-                        self.clear_freed_args_overwritten_by_result(&n, source, &freed_arg_ids);
-                        self.clear_freed_paths_overwritten_by_clearing_call(&n, source);
-                        push_children(&mut stack, &n, source, &freed_arg_ids);
-                    }
-                    "assignment_expression" => {
-                        self.process_assignment(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "init_declarator" => {
-                        self.process_init_declarator(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "declaration" => {
-                        self.process_plain_declarators(&n, source);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "pointer_expression" => {
-                        // Check for dereference of freed memory (*ptr)
-                        self.check_pointer_dereference(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "subscript_expression" => {
-                        // Check for array access on freed memory (arr[i]).
-                        // Don't recurse into it — we already checked the
-                        // argument, which prevents double-checking field
-                        // expressions that are subscript arguments.
-                        self.check_subscript_access(&n, source, violations);
-                    }
-                    "binary_expression" => {
-                        // Check for pointer arithmetic on freed memory (ptr + n)
-                        self.check_binary_expression(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "return_statement" => {
-                        // Check for returning freed memory
-                        self.check_return_statement(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "for_statement" | "while_statement" | "do_statement" => {
-                        if n.kind() == "for_statement" {
-                            // Check for dangerous loop free patterns
-                            self.check_for_loop_pattern(&n, source, violations);
-                        }
-                        self.breakables.push(Some(Vec::new()));
-                        stack.push(Frame::AfterLoop {
-                            body: n.child_by_field_name("body"),
-                            condition: n.child_by_field_name("condition"),
-                            pre_state: Box::new(BranchState::fork(self)),
-                        });
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "break_statement" => self.record_loop_exit(false),
-                    "continue_statement" => self.record_loop_exit(true),
-                    "labeled_statement" => {
-                        self.reset_state_if_label_unreachable_by_fallthrough(&n, source);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    "field_expression" => {
-                        // Check for field access on freed memory (ptr->field)
-                        self.check_field_access(&n, source, violations);
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                    _ => {
-                        push_children(&mut stack, &n, source, &no_skip);
-                    }
-                },
+                }
                 Frame::AfterCondition {
                     if_node,
                     consequence,
@@ -2534,12 +2686,16 @@ impl MemoryAnalyzer {
         // arm and uses it under `rc == SQLITE_OK && ...`). The then arm only:
         // the else arm knows just that SOME conjunct failed, so none of them
         // becomes `then_pred`, which also names what the else arm negates.
-        for conjunct in condition
-            .map(|c| and_conjuncts(&c, source))
-            .unwrap_or_default()
-        {
-            if let Some(pred) = self.equality_predicate(&conjunct, source) {
-                self.drop_frees_disjoint_from(&pred);
+        // A negated conjunct (`!(rc != OK)`) is not read, which only keeps a
+        // free that a reading of it would have ruled out.
+        let conjuncts = condition
+            .map(|c| guard_dominance::conjuncts(&c))
+            .unwrap_or_default();
+        if conjuncts.len() > 1 {
+            for conjunct in conjuncts {
+                if let Some(pred) = self.equality_predicate(&conjunct, source) {
+                    self.drop_frees_disjoint_from(&pred);
+                }
             }
         }
         // `if (buf != staticbuf)`: on this arm the two are not the same
@@ -2665,39 +2821,70 @@ impl MemoryAnalyzer {
         alternative: Option<Node>,
         source: &str,
     ) {
-        let then_facts =
-            Self::branch_sibling_const_facts(consequence, source, &self.macro_constants);
-        for var in &then_state.freed_vars {
-            if !pre_state.freed_vars.contains(var)
-                && !else_state.freed_vars.contains(var)
-                && self.freed_vars.contains(var)
-            {
-                let new: Vec<&EqPred> = pred.iter().chain(then_facts.iter()).collect();
-                if !new.is_empty() {
-                    let preds = self.freed_under.entry(var.clone()).or_default();
-                    for p in new {
-                        if !preds.contains(p) {
-                            preds.push(p.clone());
-                        }
-                    }
-                }
-            }
+        // A free recorded under `rc != OK` is a free under that test only
+        // while `rc` still holds the value it was tested with. An arm that
+        // changes `rc` (`rc = g();`, `rc++`, `h(&rc)`) leaves it unknown, so
+        // its test is not recorded for that arm; a loop around the `if` that
+        // changes `rc` carries the change to the next test through the back
+        // edge, so nothing on `rc` is recorded at all. Each arm is read only
+        // when it freed something of its own: most `if`s record nothing.
+        let newly_freed = |arm: &BranchState, other: &BranchState| -> Vec<LValue> {
+            arm.freed_vars
+                .iter()
+                .filter(|var| {
+                    !pre_state.freed_vars.contains(*var)
+                        && !other.freed_vars.contains(*var)
+                        && self.freed_vars.contains(*var)
+                })
+                .cloned()
+                .collect()
+        };
+        let then_vars = newly_freed(then_state, else_state);
+        let else_vars = newly_freed(else_state, then_state);
+        if then_vars.is_empty() && else_vars.is_empty() {
+            return;
         }
-        let neg = pred.as_ref().map(EqPred::negation);
-        let else_facts =
-            Self::branch_sibling_const_facts(alternative, source, &self.macro_constants);
-        for var in &else_state.freed_vars {
-            if !pre_state.freed_vars.contains(var)
-                && !then_state.freed_vars.contains(var)
-                && self.freed_vars.contains(var)
-            {
-                let new: Vec<&EqPred> = neg.iter().chain(else_facts.iter()).collect();
-                if !new.is_empty() {
-                    let preds = self.freed_under.entry(var.clone()).or_default();
-                    for p in new {
-                        if !preds.contains(p) {
-                            preds.push(p.clone());
-                        }
+        let arms = [
+            (then_vars, consequence, pred.clone()),
+            (else_vars, alternative, pred.as_ref().map(EqPred::negation)),
+        ];
+        let mut loop_spans = None;
+        for (vars, arm, arm_pred) in arms {
+            if vars.is_empty() {
+                continue;
+            }
+            let facts = Self::branch_sibling_const_facts(
+                arm,
+                source,
+                &self.macro_constants,
+                &self.write_index,
+            );
+            if arm_pred.is_none() && facts.is_empty() {
+                continue;
+            }
+            let loop_spans =
+                loop_spans.get_or_insert_with(|| enclosing_loop_spans(consequence.or(alternative)));
+            let index = &self.write_index;
+            let in_loop = |p: &EqPred| {
+                loop_spans
+                    .iter()
+                    .any(|span| index.changes_within(p, span.clone()))
+            };
+            let arm_pred = arm_pred.filter(|p| {
+                let arm_span = arm.map(|a| a.start_byte()..a.end_byte()).unwrap_or(0..0);
+                !index.changes_within(p, arm_span) && !in_loop(p)
+            });
+            // A sibling fact already accounts for the writes in its own arm.
+            let facts: Vec<EqPred> = facts.into_iter().filter(|f| !in_loop(f)).collect();
+            let new: Vec<&EqPred> = arm_pred.iter().chain(facts.iter()).collect();
+            if new.is_empty() {
+                continue;
+            }
+            for var in vars {
+                let preds = self.freed_under.entry(var).or_default();
+                for p in &new {
+                    if !preds.contains(p) {
+                        preds.push((*p).clone());
                     }
                 }
             }
@@ -2716,6 +2903,7 @@ impl MemoryAnalyzer {
         branch: Option<Node>,
         source: &str,
         macro_constants: &const_eval::MacroConstantMap,
+        writes: &WriteIndex,
     ) -> Vec<EqPred> {
         let Some(branch) = branch else {
             return Vec::new();
@@ -2726,7 +2914,7 @@ impl MemoryAnalyzer {
         } else {
             vec![branch]
         };
-        let mut facts: Vec<EqPred> = Vec::new();
+        let mut facts: Vec<(EqPred, usize)> = Vec::new();
         for stmt in stmts {
             let assignment = if stmt.kind() == "expression_statement" {
                 stmt.child(0)
@@ -2762,14 +2950,39 @@ impl MemoryAnalyzer {
                 Some(v) => format!("#{v}"),
                 None => text.to_string(),
             };
-            facts.retain(|f| f.lv != lv);
-            facts.push(EqPred {
-                lv,
-                constants: [key].into_iter().collect(),
-                negated: false,
-            });
+            facts.retain(|(f, _)| f.lv != lv);
+            facts.push((
+                EqPred {
+                    lv,
+                    constants: [key].into_iter().collect(),
+                    negated: false,
+                    via_pointer: reached_through_pointer(&left, source),
+                },
+                assignment.start_byte(),
+            ));
         }
+        // A fact holds when the arm ends only if nothing after its own
+        // assignment changes the variable again: `rc = OK; rc++;`,
+        // `rc = OK; if (y) rc = g();` and `rc = OK; h(&rc);` all leave `rc`
+        // unknown.
+        let end = branch.end_byte();
         facts
+            .into_iter()
+            .filter(|(fact, at)| !writes.changes_within(fact, (*at + 1)..end))
+            .map(|(fact, _)| fact)
+            .collect()
+    }
+
+    /// Forget every predicate a free was recorded under that one of `sites`
+    /// may change: the free is then unconditional again.
+    fn forget_preds_changed_by(&mut self, sites: &[WriteSite]) {
+        if sites.is_empty() {
+            return;
+        }
+        for under in self.freed_under.values_mut() {
+            under.retain(|p| !sites.iter().any(|site| site.changes(p)));
+        }
+        self.freed_under.retain(|_, under| !under.is_empty());
     }
 
     /// Entering an arm on which `pred` holds: an object freed only under a
@@ -2838,7 +3051,7 @@ impl MemoryAnalyzer {
         fn is_constant(node: &Node, source: &str) -> bool {
             is_all_caps_or_literal_constant(node, source)
         }
-        fn one(node: &Node, source: &str) -> Option<(LValue, String, bool)> {
+        fn one(node: &Node, source: &str) -> Option<(LValue, String, bool, bool)> {
             let node = unwrap_parens(node);
             if node.kind() != "binary_expression" {
                 return None;
@@ -2851,14 +3064,19 @@ impl MemoryAnalyzer {
             };
             let l = unwrap_parens(&node.child_by_field_name("left")?);
             let r = unwrap_parens(&node.child_by_field_name("right")?);
-            let (lv, c) = if is_constant(&r, source) {
-                (lvalue_of(&l, source)?, r)
+            let (lv, c, tested) = if is_constant(&r, source) {
+                (lvalue_of(&l, source)?, r, l)
             } else if is_constant(&l, source) {
-                (lvalue_of(&r, source)?, l)
+                (lvalue_of(&r, source)?, l, r)
             } else {
                 return None;
             };
-            Some((lv, get_node_text(&c, source).to_string(), negated))
+            Some((
+                lv,
+                get_node_text(&c, source).to_string(),
+                negated,
+                reached_through_pointer(&tested, source),
+            ))
         }
         let cond = unwrap_parens(condition);
         // A disjunction of equalities on one lvalue, or a single test.
@@ -2876,13 +3094,14 @@ impl MemoryAnalyzer {
                 terms.push(one(&n, source)?);
             }
         }
-        let (lv, _, negated) = terms.first()?.clone();
+        let (lv, _, negated, _) = terms.first()?.clone();
+        let via_pointer = terms.iter().any(|t| t.3);
         if negated && terms.len() > 1 {
             // `x != A || x != B` is always true for A != B; not a partition.
             return None;
         }
         let mut constants = HashSet::new();
-        for (tlv, c, tneg) in terms {
+        for (tlv, c, tneg, _) in terms {
             if tlv != lv || tneg != negated {
                 return None;
             }
@@ -2896,6 +3115,7 @@ impl MemoryAnalyzer {
             lv,
             constants,
             negated,
+            via_pointer,
         })
     }
 
