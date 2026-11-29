@@ -3195,6 +3195,142 @@ fn nulls_param_indices_in(table: &dyn MacroLookup, name: &str) -> Vec<usize> {
     out
 }
 
+/// Parameter indices a function-like macro does nothing to but assign the
+/// null pointer constant: its WHOLE expansion, once wrapping parens, braces,
+/// a `do { } while (0)` and a trailing `;` are stripped, is exactly
+/// `(param) = NULL` (or `0`), so the parameter appears nowhere else and
+/// nothing decides whether the assignment happens. `#define CLEAR(x) ((x) =
+/// NULL)` and a macro that expands to it qualify. `#define MAYBE(x) if (f)
+/// x = NULL`, `(f ? (x) = NULL : 0)` and `(puts(x), (x) = NULL)` do not:
+/// the first two may leave the argument as it was, and the last reads it
+/// first. Unlike [`macro_nulls_param_indices`], which finds the null
+/// assignment anywhere in a macro already read as a release, this is what
+/// lets a call to the macro be read as that assignment and nothing else.
+pub fn macro_only_nulls_param_indices(
+    table: &HashMap<String, FunctionMacro>,
+    name: &str,
+    live: Live,
+) -> Vec<usize> {
+    let merge = match live {
+        Live::Any => Merge::Union,
+        Live::All => Merge::Intersect,
+    };
+    over_live_definitions(table, name, merge, only_nulls_param_indices_in)
+}
+
+fn only_nulls_param_indices_in(table: &dyn MacroLookup, name: &str) -> Vec<usize> {
+    let m = match table.lookup(name) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+    if m.params.is_empty() {
+        return Vec::new();
+    }
+    let sentinels: Vec<String> = (0..m.params.len())
+        .map(|i| format!("__SQC_MONLYNULL_{i}__"))
+        .collect();
+    let Some(expanded) = expand_in(table, name, &sentinels) else {
+        return Vec::new();
+    };
+    let Some((lhs, rhs)) = sole_assignment(&expanded) else {
+        return Vec::new();
+    };
+    if !is_null_constant_text(unwrap_cast_and_parens(rhs)) {
+        return Vec::new();
+    }
+    let target = unwrap_cast_and_parens(lhs);
+    sentinels
+        .iter()
+        .position(|s| s == target)
+        .into_iter()
+        .collect()
+}
+
+/// The two sides of `text` when, with its wrapping parens, braces,
+/// `do { } while (0)` and trailing `;` stripped, it is one simple
+/// assignment `lhs = rhs`: split at the first `=` outside any group,
+/// refused when that `=` is part of `==`, `<=`, `>=`, `!=` or a compound
+/// assignment. Whether the sides are all of it is the caller's to decide
+/// from what they hold.
+fn sole_assignment(text: &str) -> Option<(&str, &str)> {
+    let mut s = text.trim();
+    loop {
+        let before = s;
+        s = s.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+        if let Some(rest) = s.strip_prefix("do") {
+            if rest.starts_with(|c: char| c == '{' || c.is_whitespace()) {
+                if let Some(body) = strip_while_zero(rest) {
+                    s = body.trim();
+                }
+            }
+        }
+        if let Some(inner) = single_group(s, '{', '}') {
+            s = inner.trim();
+        }
+        if let Some(inner) = single_group(s, '(', ')') {
+            s = inner.trim();
+        }
+        if s == before {
+            break;
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+                if next == b'=' || b"=<>!+-*/%&|^".contains(&prev) {
+                    return None;
+                }
+                return Some((&s[..i], &s[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The body of a `do` statement whose tail is exactly `while (0)`, given
+/// the text after `do`.
+fn strip_while_zero(rest: &str) -> Option<&str> {
+    let t = rest.trim_end();
+    let t = t.strip_suffix(')')?.trim_end();
+    let t = t.strip_suffix('0')?.trim_end();
+    let t = t.strip_suffix('(')?.trim_end();
+    t.strip_suffix("while")
+}
+
+/// The text inside `s` when all of `s` is one `open`..`close` group.
+fn single_group(s: &str, open: char, close: char) -> Option<&str> {
+    if !s.starts_with(open) || !s.ends_with(close) || !s.is_ascii() {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return (i == s.len() - 1).then(|| &s[1..i]);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `s` is exactly the null pointer constant: `NULL`, or a zero
+/// literal with at most integer suffixes (`0`, `0L`, `0UL`).
+fn is_null_constant_text(s: &str) -> bool {
+    s == "NULL"
+        || s.strip_prefix('0')
+            .is_some_and(|tail| tail.chars().all(|c| matches!(c, 'u' | 'U' | 'l' | 'L')))
+}
+
 /// Parameter indices that a function-like macro **writes through**: either a
 /// whole-object assignment (`(param) = …`, same as
 /// [`macro_output_param_indices`]), a whole-object read-modify-write
@@ -5126,6 +5262,54 @@ mod tests {
         // Frees a, nulls b — only b is the nulled param.
         let t = table("#define FN(a, b) do { free(a); (b) = NULL; } while(0)\n");
         assert_eq!(macro_nulls_param_indices(&t, "FN", Live::All), vec![1]);
+    }
+
+    #[test]
+    fn only_nulls_param_needs_the_whole_expansion_to_be_the_assignment() {
+        let t = table(
+            "#define CLEAR(x) ((x) = NULL)\n\
+             #define CLR2(x) CLEAR(x)\n\
+             #define SETB(q, p) do { (p) = 0; } while (0)\n\
+             #define VOIDZ(x) { x = ((void *)0); }\n\
+             #define MAYBE(x) if (f) x = NULL\n\
+             #define PICK(x) (f ? (x) = NULL : 0)\n\
+             #define BOTH(x) (f && ((x) = NULL))\n\
+             #define EITHER(x) (f || ((x) = NULL))\n\
+             #define DO_IF(x) do { if (f) (x) = NULL; } while (0)\n\
+             #define USE_CLR(x) (puts(x), (x) = NULL)\n\
+             #define TWICE(x) do { (x) = NULL; (x) = NULL; } while (0)\n\
+             #define SELF(x) ((x) = (x))\n\
+             #define EQ(x) ((x) == NULL)\n\
+             #define ONE(x) ((x) = 1)\n\
+             #define FIELD(x) ((x)->next = NULL)\n\
+             #define CHAIN(a, b) ((a) = (b) = NULL)\n",
+        );
+        let only = |name: &str| macro_only_nulls_param_indices(&t, name, Live::All);
+        assert_eq!(only("CLEAR"), vec![0]);
+        assert_eq!(only("CLR2"), vec![0]);
+        assert_eq!(only("SETB"), vec![1]);
+        assert_eq!(only("VOIDZ"), vec![0]);
+        for name in [
+            "MAYBE", "PICK", "BOTH", "EITHER", "DO_IF", "USE_CLR", "TWICE", "SELF", "EQ", "ONE",
+            "FIELD", "CHAIN",
+        ] {
+            assert!(
+                only(name).is_empty(),
+                "{name} must not read as a sole null assignment"
+            );
+        }
+    }
+
+    #[test]
+    fn only_nulls_param_needs_every_live_definition() {
+        let t = table(
+            "#ifdef A\n#define CLEAR(x) ((x) = NULL)\n#else\n#define CLEAR(x) if (f) x = NULL\n#endif\n",
+        );
+        assert!(macro_only_nulls_param_indices(&t, "CLEAR", Live::All).is_empty());
+        assert_eq!(
+            macro_only_nulls_param_indices(&t, "CLEAR", Live::Any),
+            vec![0]
+        );
     }
 
     // ── Case-label macro detection ──────────────────────────────────────────

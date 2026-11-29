@@ -147,7 +147,7 @@ impl CertRule for Mem30C {
         // MEM31-C ownership an earlier fix). Collecting from the file is one AST
         // walk; the old "skip when the prescan table is empty" shortcut is
         // what hid the macro.
-        let (macro_null_params, macro_clear_params, function_macros) = {
+        let (macro_null_params, macro_only_null_params, macro_clear_params, function_macros) = {
             let mut macros = HashMap::clone(&self.function_macros.borrow());
             macros.extend(crate::analyze::macro_expand::collect_function_macros(
                 node, source,
@@ -155,6 +155,7 @@ impl CertRule for Mem30C {
             let mut invoked = HashSet::new();
             collect_invoked_macro_names(node, source, &macros, &mut invoked);
             let mut nulls: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut only_nulls: HashMap<String, Vec<usize>> = HashMap::new();
             let mut clears: HashMap<String, Vec<usize>> = HashMap::new();
             for name in invoked {
                 let idx = crate::analyze::macro_expand::macro_nulls_param_indices(
@@ -164,6 +165,17 @@ impl CertRule for Mem30C {
                 );
                 if !idx.is_empty() {
                     nulls.insert(name.clone(), idx);
+                }
+                // A macro whose whole expansion, in every build, is the
+                // null assignment of an argument: the call is that
+                // assignment and nothing else.
+                let idx = crate::analyze::macro_expand::macro_only_nulls_param_indices(
+                    &macros,
+                    &name,
+                    crate::analyze::macro_expand::Live::All,
+                );
+                if !idx.is_empty() {
+                    only_nulls.insert(name.clone(), idx);
                 }
                 // The macro half of clearing-call recognition, paired with
                 // `FunctionSummary::clears_params` (the function half)
@@ -179,7 +191,7 @@ impl CertRule for Mem30C {
                     clears.insert(name, idx);
                 }
             }
-            (nulls, clears, Arc::new(macros))
+            (nulls, only_nulls, clears, Arc::new(macros))
         };
 
         // Names of union typedefs in this file, so the analyzer can restrict
@@ -244,6 +256,7 @@ impl CertRule for Mem30C {
         // Second pass: per-function analysis
         let mut analyzer = MemoryAnalyzer::new(
             macro_null_params,
+            macro_only_null_params,
             macro_clear_params,
             function_macros,
             union_typedef_names,
@@ -1783,6 +1796,10 @@ struct MemoryAnalyzer {
     // nulled parameter indices. A call to one of these clears the freed state of
     // its argument, matching the macro's own `= NULL` (Phase 2c-iii).
     macro_null_params: HashMap<String, Vec<usize>>,
+    // Function-like macros whose whole expansion is the null assignment of a
+    // parameter (`#define CLEAR(x) ((x) = NULL)`): macro name -> that
+    // parameter's index. A call to one is that assignment and nothing else.
+    macro_only_null_params: HashMap<String, Vec<usize>>,
     // Function-like macros that overwrite a destination parameter (hostap's
     // `os_memset`): macro name -> destination parameter indices. The macro
     // half of `clear_freed_paths_overwritten_by_clearing_call`.
@@ -1836,9 +1853,35 @@ struct MemoryAnalyzer {
     macro_constants: const_eval::MacroConstantMap,
 }
 
+/// Whether `node`, inside any parens, is a variable or a chain of field
+/// accesses down to one (`p`, `c->buffer`, `(s.inner).next`): something an
+/// assignment replaces, not a place inside the block it points to, which
+/// `*p` and `a[0]` are.
+fn is_variable_or_field_chain(node: &Node) -> bool {
+    let mut n = *node;
+    loop {
+        match n.kind() {
+            "identifier" => return true,
+            "parenthesized_expression" | "field_expression" => {
+                let next = if n.kind() == "field_expression" {
+                    n.child_by_field_name("argument")
+                } else {
+                    n.named_child(0)
+                };
+                match next {
+                    Some(c) => n = c,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 impl MemoryAnalyzer {
     fn new(
         macro_null_params: HashMap<String, Vec<usize>>,
+        macro_only_null_params: HashMap<String, Vec<usize>>,
         macro_clear_params: HashMap<String, Vec<usize>>,
         function_macros: Arc<HashMap<String, FunctionMacro>>,
         union_typedef_names: HashSet<String>,
@@ -1861,6 +1904,7 @@ impl MemoryAnalyzer {
             realloc_source: HashMap::new(),
             union_members: HashMap::new(),
             macro_null_params,
+            macro_only_null_params,
             macro_clear_params,
             function_macros,
             union_typedef_names,
@@ -1885,6 +1929,7 @@ impl MemoryAnalyzer {
             // Analyze each function with fresh state to avoid cross-function pollution
             let mut func_analyzer = MemoryAnalyzer::new(
                 self.macro_null_params.clone(),
+                self.macro_only_null_params.clone(),
                 self.macro_clear_params.clone(),
                 Arc::clone(&self.function_macros),
                 self.union_typedef_names.clone(),
@@ -3566,6 +3611,13 @@ impl MemoryAnalyzer {
                         return freed_arg_ids;
                     }
 
+                    // A macro whose whole expansion is `(x) = NULL`, called
+                    // as a statement of its own, leaves the argument NULL.
+                    // Its base is still read, so `CLEAR(c->buffer)` after
+                    // `free(c)` is still checked below.
+                    if let Some(indices) = self.macro_only_null_params.get(spelled_name).cloned() {
+                        self.clear_freed_for_only_nulled_args(node, source, &indices);
+                    }
                     // Check if any argument is a freed pointer
                     self.check_function_args_for_freed(node, source, violations);
                     self.process_address_of_args(node, source, None, violations);
@@ -4149,6 +4201,41 @@ impl MemoryAnalyzer {
             let base = LValue::Var(lv.root_var().to_string());
             self.nullified_vars.insert(base.clone());
             self.freed_vars.remove(&base);
+        }
+    }
+
+    /// The argument at each of `indices` is assigned NULL by a macro that
+    /// does nothing else, so it holds nothing freed afterwards. Only that
+    /// lvalue is cleared: unlike a safe-free macro's release, the call frees
+    /// nothing, so `CLEAR(c->buffer)` after `free(c)` leaves `c` freed and a
+    /// later read of `c->len` is still a use after free. Aliases of the
+    /// argument and paths inside what it pointed to are left as they are.
+    ///
+    /// Nothing is cleared unless the call is a statement of its own: under
+    /// `c && CLEAR(p)` or `c ? CLEAR(p) : 0` the assignment may not happen.
+    /// Nor is an argument cleared unless it is a variable or a field
+    /// (inside any parens): `CLEAR(*pp)` or `CLEAR(a[0])` writes into the
+    /// freed block, and the walk would read it as clearing `pp` or `a`.
+    fn clear_freed_for_only_nulled_args(&mut self, call: &Node, source: &str, indices: &[usize]) {
+        let mut stmt = call.parent();
+        while let Some(p) = stmt.filter(|p| p.kind() == "parenthesized_expression") {
+            stmt = p.parent();
+        }
+        if stmt.map(|p| p.kind()) != Some("expression_statement") {
+            return;
+        }
+        let args = crate::analyze::macro_semantics::positional_args(call);
+        for &idx in indices {
+            let Some(arg) = args.get(idx) else { continue };
+            if !is_variable_or_field_chain(arg) {
+                continue;
+            }
+            let Some(lv) = lvalue_of(arg, source) else {
+                continue;
+            };
+            self.nullified_vars.insert(lv.clone());
+            self.freed_vars.remove(&lv);
+            self.realloc_invalidated.remove(&lv);
         }
     }
 
