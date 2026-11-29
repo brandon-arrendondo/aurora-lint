@@ -682,12 +682,12 @@ impl CertRule for Exp33C {
 /// a guard may be read through, and which comparisons convert a signed
 /// operand to an unsigned type (`x >= 0u`), which narrow nothing. Without
 /// the types it would narrow on those, and find in bounds a read the scan
-/// does not. What it lacks are the summaries the scan derives for this
-/// file (the ranges its own calls pass each parameter) and the file's own
-/// `#define` constants. Each is a bound it does not apply: a parameter
-/// keeps its type's whole range, and a guard against a constant only this
-/// file defines narrows nothing. Its ranges can only be wider than the
-/// scan's, so a read it finds in bounds the scan would find in bounds too.
+/// does not. It reads the file's own `#define` constants over the
+/// project's, as the scan does. What it lacks are the summaries the scan
+/// derives for this file: the ranges its own calls pass each parameter. That
+/// is a bound it does not apply, so a parameter keeps its type's whole
+/// range, and its ranges can only be wider than the scan's: a read it finds
+/// in bounds the scan would find in bounds too.
 struct IndexRanges<'l> {
     cfgs: Arc<HashMap<usize, FunctionCfg>>,
     vra: Arc<HashMap<usize, RangeAnalysisResult>>,
