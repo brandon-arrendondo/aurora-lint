@@ -49,6 +49,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -317,6 +318,56 @@ struct Budget {
     steps: u64,
     step_limit: Option<u64>,
     deadline: Option<Instant>,
+    /// The [`TICK`] this unit last read the clock at.
+    tick: u64,
+}
+
+/// How often the clock thread advances [`TICK`]: a deadline is noticed at
+/// most this long, plus one step, after it passes.
+const CLOCK_TICK: Duration = Duration::from_millis(250);
+
+/// Steps between clock reads when [`TICK`] does not move (its thread could
+/// not start): the cadence before the clock thread existed.
+const FALLBACK_CLOCK_STRIDE: u64 = 4096;
+
+/// A counter the clock thread ([`start_clock`]) advances every
+/// [`CLOCK_TICK`]. [`checkpoint`] reads the clock only when it has moved, so
+/// a fast step costs one relaxed load, and a deadline is noticed within a
+/// tick whatever one step costs. Counting steps alone could not do both: a
+/// unit whose steps turn slow (~70 ms each in value-range analysis of a
+/// large header) ran for minutes between two reads 4096 steps apart, past
+/// the watchdog's grace, which then ended the whole scan instead of the one
+/// unit (ADR-0017).
+static TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Start, once per process, the thread that advances [`TICK`]. Only a unit
+/// with a deadline needs it, so a process that never sets a time limit
+/// never starts it.
+fn start_clock() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::thread::Builder::new()
+            .name("aurora-lint-clock".into())
+            .spawn(|| loop {
+                std::thread::sleep(CLOCK_TICK);
+                TICK.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok();
+    });
+}
+
+/// Test hook, in debug builds only: `AURORA_LINT_TEST_STEP_DELAY_MS` makes
+/// every [`checkpoint`] inside a unit of work sleep that long, so a test can
+/// run a unit whose steps are slow without an input that makes them so.
+#[cfg(debug_assertions)]
+fn test_step_delay() -> Option<Duration> {
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        std::env::var("AURORA_LINT_TEST_STEP_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+    })
 }
 
 thread_local! {
@@ -338,7 +389,20 @@ pub fn checkpoint() {
         let Some(mut budget) = b.get() else {
             return;
         };
+        #[cfg(debug_assertions)]
+        if let Some(delay) = test_step_delay() {
+            std::thread::sleep(delay);
+        }
         budget.steps += 1;
+        // The clock is read when the clock thread's tick has moved since the
+        // last read, and every FALLBACK_CLOCK_STRIDE steps in case it never
+        // moves.
+        let tick = TICK.load(Ordering::Relaxed);
+        let read_clock = budget.deadline.is_some()
+            && (tick != budget.tick || budget.steps % FALLBACK_CLOCK_STRIDE == 0);
+        if read_clock {
+            budget.tick = tick;
+        }
         b.set(Some(budget));
         if budget.step_limit.is_some_and(|limit| budget.steps > limit) {
             panic::panic_any(BoundHit(
@@ -349,8 +413,7 @@ pub fn checkpoint() {
                 ),
             ));
         }
-        // The clock is read every 4096 steps, not on each one.
-        if budget.steps % 4096 == 0 && budget.deadline.is_some_and(|d| Instant::now() > d) {
+        if read_clock && budget.deadline.is_some_and(|d| Instant::now() > d) {
             panic::panic_any(BoundHit(
                 Cause::TimeLimit,
                 format!(
@@ -569,14 +632,22 @@ fn payload_text(payload: &(dyn Any + Send)) -> String {
 /// file's tree, source and shared context, none of which a check mutates
 /// except through the interior-mutability cases the module doc lists.
 pub fn contain<R>(label: &str, f: impl FnOnce() -> R) -> Result<R, Failure> {
+    contain_within(limits(), label, f)
+}
+
+/// [`contain`] under `limits` instead of the process's.
+fn contain_within<R>(limits: Limits, label: &str, f: impl FnOnce() -> R) -> Result<R, Failure> {
     install_hook();
-    let limits = limits();
+    if limits.time.is_some() {
+        start_clock();
+    }
     let started = Instant::now();
     let outer = BUDGET.with(|b| {
         b.replace(Some(Budget {
             steps: 0,
             step_limit: limits.steps,
             deadline: limits.time.map(|t| started + t),
+            tick: TICK.load(Ordering::Relaxed),
         }))
     });
     CONTAINING.with(|c| c.set(c.get() + 1));
@@ -747,6 +818,52 @@ impl Escalation {
 mod tests {
     use super::*;
 
+    /// A unit whose every step is slow stops at its deadline, a tick or so
+    /// after it, not thousands of steps later. With the clock read every
+    /// 4096 steps this unit (20 ms a step, 300 ms allowed) ran for ~80 s.
+    #[test]
+    fn a_unit_whose_steps_are_slow_stops_soon_after_its_deadline() {
+        let limits = Limits {
+            steps: None,
+            time: Some(Duration::from_millis(300)),
+        };
+        let started = Instant::now();
+        let steps = Cell::new(0u64);
+        let result = contain_within(limits, "slow", || loop {
+            checkpoint();
+            steps.set(steps.get() + 1);
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let ran = started.elapsed();
+        let steps = steps.get();
+        let failure = result.expect_err("the unit is stopped");
+        assert_eq!(failure.cause, Cause::TimeLimit, "{failure:?}");
+        // The deadline, plus at most a couple of ticks and one step: far
+        // below the watchdog's grace of at least a minute.
+        assert!(
+            ran < Duration::from_secs(5),
+            "ran {ran:?} over {steps} steps"
+        );
+        assert!(steps < FALLBACK_CLOCK_STRIDE, "{steps} steps");
+    }
+
+    /// Fast steps still stop at the deadline: the clock is read once a tick
+    /// moves, however many steps that takes.
+    #[test]
+    fn a_unit_whose_steps_are_fast_stops_at_its_deadline() {
+        let limits = Limits {
+            steps: None,
+            time: Some(Duration::from_millis(300)),
+        };
+        let started = Instant::now();
+        let result = contain_within(limits, "fast", || loop {
+            checkpoint();
+            std::hint::black_box(());
+        });
+        assert_eq!(result.err().map(|f| f.cause), Some(Cause::TimeLimit));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn a_cause_serializes_as_its_sarif_token() {
         for cause in [
@@ -815,6 +932,7 @@ mod tests {
                         steps: 0,
                         step_limit: Some(1000),
                         deadline: None,
+                        tick: 0,
                     }))
                 });
                 let mut n = 0u64;

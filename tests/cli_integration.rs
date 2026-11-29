@@ -12536,3 +12536,41 @@ fn int32_abs_is_the_library_s_where_nothing_in_reach_replaces_it() {
         vec!["other.c:4", "undo.c:6"]
     );
 }
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_unit_whose_steps_are_slow_ends_in_a_time_limit_refusal_not_a_watchdog_abort() {
+    // Every checkpoint sleeps 20 ms (a debug-build test hook), and each unit
+    // of work may run 1 s, so the watchdog's grace is a minute. The deadline
+    // must be noticed within a moment of passing: the unit is refused for
+    // its time limit and the scan reports INCOMPLETE with its findings. Read
+    // only every 4096 steps, the deadline went unnoticed: this unit ran
+    // ~40 s against its 1 s limit, and one with more steps ran past the
+    // grace, where the watchdog ends the whole scan with no findings.
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = String::from("int buf[64];\nint walk(int n) {\n    int total = 0;\n");
+    for i in 0..300 {
+        source.push_str(&format!(
+            "    if (n > {i}) {{ total += buf[n % 64]; }} else {{ total -= {i}; }}\n"
+        ));
+    }
+    source.push_str("    return total;\n}\n");
+    std::fs::write(dir.path().join("many_blocks.c"), source).unwrap();
+    let started = std::time::Instant::now();
+    let output = Command::new(aurora_lint_bin())
+        .args(["--rules", "ARR30-C", "--rule-time-limit", "1"])
+        .arg(dir.path())
+        .env("AURORA_LINT_TEST_STEP_DELAY_MS", "20")
+        .output()
+        .expect("failed to execute aurora-lint");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(!stderr.contains("hang:"), "{stderr}");
+    assert!(stderr.contains("(time limit)"), "{stderr}");
+    assert!(stderr.contains("scan INCOMPLETE"), "{stderr}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(45),
+        "took {:?}",
+        started.elapsed()
+    );
+}
