@@ -707,6 +707,82 @@ pub fn typedef_declared_in_reach(
     }
 }
 
+/// `real path -> typedef name -> definitions`:
+/// [`ProjectContext::array_typedefs_by_file`].
+pub type ArrayTypedefsByFile = HashMap<String, HashMap<String, Vec<ArrayTypedef>>>;
+
+/// One definition of an array typedef ([`ProjectContext::array_typedefs_by_file`]):
+/// the layers of the type its declarator spells, read outward from the
+/// name, and the typedef its specifiers name, if any, whose layers follow
+/// (`typedef M Rows[2];` is an array of two `M`s).
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct ArrayTypedef {
+    /// The layers the declarator spells, nearest the name first.
+    pub layers: Vec<TypedefLayer>,
+    /// The typedef name the specifiers give, whose layers follow these.
+    pub through: Option<String>,
+}
+
+/// One layer of an [`ArrayTypedef`]'s type: an array of the size written,
+/// or a pointer.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum TypedefLayer {
+    /// An array of the size written.
+    Array(TypedefSize),
+    /// A pointer.
+    Pointer,
+}
+
+/// An array size as an [`ArrayTypedef`] records it: a decimal integer
+/// literal's value, a name (a macro or an enumerator, for the reader to
+/// resolve with its own constants), or neither (`[]`, `[N + 1]`), which is
+/// no size the reader takes.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum TypedefSize {
+    /// A decimal integer literal's value.
+    Static(u64),
+    /// A name, resolved by the reader.
+    Name(String),
+    /// No size the record reads.
+    Unread,
+}
+
+/// The definitions of the typedef `name` that the translation unit of
+/// `file` (a real path) reaches through a header, by `by_file`
+/// ([`ProjectContext::array_typedefs_by_file`]) and the file's `closure`:
+/// those of the files the closure holds other than `file`, else, when none
+/// of those defines `name`, of the files it may include through an
+/// `#include` that resolved to no file ([`IncludeClosure::may_include`]).
+/// The file's own typedefs are left out: its tree answers for them, in the
+/// scope of the use. Each definition once, sorted; `None` when no admitted
+/// file defines `name`.
+pub fn array_typedefs_in_reach(
+    by_file: &ArrayTypedefsByFile,
+    file: &str,
+    closure: &IncludeClosure,
+    name: &str,
+) -> Option<Vec<ArrayTypedef>> {
+    let collect = |admit: &dyn Fn(&str) -> bool| {
+        let mut definitions: Vec<ArrayTypedef> = by_file
+            .iter()
+            .filter(|(f, _)| f.as_str() != file && admit(f))
+            .filter_map(|(_, m)| m.get(name))
+            .flatten()
+            .cloned()
+            .collect();
+        definitions.sort();
+        definitions.dedup();
+        (!definitions.is_empty()).then_some(definitions)
+    };
+    collect(&|f| closure.files.contains(f)).or_else(|| collect(&|f| closure.may_include(f)))
+}
+
 /// What a typedef the translation unit of `file` (a real path) can see
 /// aliases `name` to, each definition once and sorted, by `by_file`
 /// ([`ProjectContext::typedef_arms_by_file`]) and the file's `closure`: the
@@ -1467,6 +1543,17 @@ pub struct ProjectContext {
     /// a file it never includes is no definition there).
     #[serde(default)]
     pub typedef_arms_by_file: Arc<HashMap<String, HashMap<String, Vec<String>>>>,
+    /// `real path -> typedef name -> every live definition` of each
+    /// file-scope typedef that declares an array type, or that names
+    /// another typedef and so may be one through it (`typedef M MM;`), in
+    /// each scanned file and each project header an `#include` resolved to:
+    /// the rows a declaration through a header's array typedef has, which
+    /// the file's own tree does not show. Read through the translation
+    /// unit's include closure ([`array_typedefs_in_reach`]), since a typedef
+    /// in a file the unit does not include is no definition there
+    /// (ADR-0006). Each definition is read as `ArrayTypedef`.
+    #[serde(default)]
+    pub array_typedefs_by_file: Arc<ArrayTypedefsByFile>,
     /// Names of typedefs whose declared type is a function pointer -- e.g.
     /// sqlite's `typedef int (*RecordCompare)(void *, int);` in
     /// `sqliteInt.h`. `collect_from_simple_typedef` filed under
@@ -1949,7 +2036,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 107;
+const PRESCAN_CACHE_FORMAT: u32 = 111;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

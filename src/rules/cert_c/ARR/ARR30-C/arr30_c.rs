@@ -45,7 +45,10 @@ use super::super::{CertRule, RuleViolation};
 use crate::analyze::buffer_size::{self, BufferInfo, BufferSize};
 use crate::analyze::cfg::{BlockId, FunctionCfg};
 use crate::analyze::const_eval::{self, VarRangeMap};
-use crate::analyze::context::{IncludeClosure, ProjectContext};
+use crate::analyze::context::{
+    array_typedefs_in_reach, ArrayTypedefsByFile, IncludeClosure, ProjectContext, TypedefLayer,
+    TypedefSize,
+};
 use crate::analyze::dataflow::{
     compute_reaching_definitions, Definition, DefinitionKind, ReachingDefs,
 };
@@ -339,6 +342,12 @@ pub struct Arr30C {
     include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
     file_path: RefCell<Option<std::path::PathBuf>>,
     include_closure: RefCell<Option<Option<IncludeClosure>>>,
+    /// The array typedefs of the project's files
+    /// (`ProjectContext::array_typedefs_by_file`), and per typedef name the
+    /// layers its definitions in this file's headers agree on, looked up
+    /// once per file ([`Self::header_typedef_layers`]).
+    array_typedefs_by_file: RefCell<Arc<ArrayTypedefsByFile>>,
+    header_typedef_layers: RefCell<HashMap<String, Option<Vec<TypeLayer>>>>,
     /// Per function: the writes to the objects its subscripts name and the
     /// definitions reaching each block over its CFG. Cleared per file.
     function_reach_cache: RefCell<FunctionReachCache>,
@@ -572,6 +581,7 @@ impl CertRule for Arr30C {
         *self.project_names.borrow_mut() = Some(ProjectNameTables::of(context));
         *self.project_macro_arms.borrow_mut() = Arc::clone(&context.function_macro_arms);
         *self.include_edges.borrow_mut() = Arc::clone(&context.include_edges);
+        *self.array_typedefs_by_file.borrow_mut() = Arc::clone(&context.array_typedefs_by_file);
         *self.macro_constants.borrow_mut() = context.macro_constants.clone();
         *self.project_validated_params.borrow_mut() = context
             .function_summaries
@@ -594,6 +604,7 @@ impl CertRule for Arr30C {
     fn set_file_path(&self, path: &std::path::Path) {
         *self.file_path.borrow_mut() = Some(path.to_path_buf());
         *self.include_closure.borrow_mut() = None;
+        self.header_typedef_layers.borrow_mut().clear();
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
@@ -709,6 +720,8 @@ impl Arr30C {
             include_edges: RefCell::default(),
             file_path: RefCell::default(),
             include_closure: RefCell::default(),
+            array_typedefs_by_file: RefCell::default(),
+            header_typedef_layers: RefCell::default(),
             function_reach_cache: RefCell::default(),
             index_test_site_cache: RefCell::default(),
             static_macros: RefCell::new(HashSet::new()),
@@ -10763,7 +10776,28 @@ impl Arr30C {
                 // that happens to shadow a parameter name (rare, but valid
                 // C) is still tracked correctly.
                 for param_name in collect_param_names(node, source) {
-                    local_buffers.remove(&param_name);
+                    let rows = Self::dimension_key(&param_name, 1);
+                    local_buffers.retain(|key, _| key != &param_name && !key.starts_with(&rows));
+                }
+                // A parameter's own rows are its declaration's: in
+                // `int pa[][4]` and `int (*pa)[4]` the parameter is a pointer
+                // to rows of four (C11 6.7.6.3p7 adjusts only the outermost
+                // array), so `pa[0][4]` is past its row as surely as a
+                // local's would be.
+                if let Some(parameters) =
+                    crate::utility::cert_c::ast_utils::own_function_declarator(node)
+                        .and_then(|declarator| declarator.child_by_field_name("parameters"))
+                {
+                    for parameter in parameters.named_children(&mut parameters.walk()) {
+                        if parameter.kind() == "parameter_declaration" {
+                            self.extract_multidimensional_buffers(
+                                &parameter,
+                                source,
+                                &mut local_buffers,
+                                macro_constants,
+                            );
+                        }
+                    }
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     let typedefs = self.cached_typedefs.borrow();
@@ -11417,6 +11451,15 @@ impl Arr30C {
             let Some(typedef) = crate::utility::cert_c::ast_utils::typedef_definition_in_scope(
                 &named, type_name, source,
             ) else {
+                // No typedef of the name in this file is in scope: a header
+                // the file includes may define it.
+                let line = named.start_position().row + 1;
+                if let Some(header) = self.header_typedef_layers(type_name, macros) {
+                    layers.extend(header.into_iter().map(|layer| match layer {
+                        TypeLayer::Array(size, _) => TypeLayer::Array(size, line),
+                        pointer => pointer,
+                    }));
+                }
                 break;
             };
             let mut cursor = typedef.walk();
@@ -11431,6 +11474,84 @@ impl Arr30C {
             decl = typedef;
         }
         Some((name, layers))
+    }
+
+    /// The layers of the typedef `name` as the headers this file includes
+    /// define it, followed through a typedef of a typedef, when every
+    /// definition in reach agrees on them (one translation unit cannot
+    /// define a typedef two ways, C11 6.7p3, so differing ones are arms of
+    /// which this file sees one it cannot tell). Each array's line is left
+    /// 0 for the caller to place. `None` when the file's include closure is
+    /// unknown, no header in it defines the name, or none of its
+    /// definitions is an array. Memoized per file.
+    fn header_typedef_layers(
+        &self,
+        name: &str,
+        macros: &HashMap<String, i64>,
+    ) -> Option<Vec<TypeLayer>> {
+        if let Some(known) = self.header_typedef_layers.borrow().get(name) {
+            return known.clone();
+        }
+        let found = self
+            .find_header_typedef_layers(name, macros, 0)
+            .filter(|layers| layers.iter().any(|l| matches!(l, TypeLayer::Array(..))));
+        self.header_typedef_layers
+            .borrow_mut()
+            .insert(name.to_string(), found.clone());
+        found
+    }
+
+    fn find_header_typedef_layers(
+        &self,
+        name: &str,
+        macros: &HashMap<String, i64>,
+        depth: usize,
+    ) -> Option<Vec<TypeLayer>> {
+        // A typedef chain is finite; the bound only stops a cycle the
+        // headers' arms could spell.
+        if depth > 16 {
+            return None;
+        }
+        let closure = self.include_closure()?;
+        let file = self
+            .file_path
+            .borrow()
+            .as_deref()
+            .map(crate::analyze::compile_commands::real_path)?;
+        let definitions =
+            array_typedefs_in_reach(&self.array_typedefs_by_file.borrow(), &file, &closure, name)?;
+        let mut agreed: Option<Vec<TypeLayer>> = None;
+        for definition in definitions {
+            let mut layers: Vec<TypeLayer> = definition
+                .layers
+                .iter()
+                .map(|layer| match layer {
+                    TypedefLayer::Pointer => TypeLayer::Pointer,
+                    TypedefLayer::Array(TypedefSize::Static(n)) => {
+                        TypeLayer::Array(usize::try_from(*n).ok().map(BufferSize::Static), 0)
+                    }
+                    TypedefLayer::Array(TypedefSize::Name(sym)) => TypeLayer::Array(
+                        Some(macros.get(sym).map_or_else(
+                            || BufferSize::Symbolic(sym.clone()),
+                            |&value| BufferSize::Static(value as usize),
+                        )),
+                        0,
+                    ),
+                    TypedefLayer::Array(TypedefSize::Unread) => TypeLayer::Array(None, 0),
+                })
+                .collect();
+            if let Some(through) = &definition.through {
+                if let Some(more) = self.find_header_typedef_layers(through, macros, depth + 1) {
+                    layers.extend(more);
+                }
+            }
+            match &agreed {
+                None => agreed = Some(layers),
+                Some(first) if *first == layers => {}
+                Some(_) => return None,
+            }
+        }
+        agreed
     }
 
     /// The dimension a subscript of a struct or union member yields, read
@@ -11472,7 +11593,7 @@ impl Arr30C {
             };
             match &found {
                 None => found = Some((size.clone(), *line)),
-                Some((first, _)) if format!("{first:?}") == format!("{size:?}") => {}
+                Some((first, _)) if first == size => {}
                 Some(_) => return None,
             }
         }
@@ -11530,34 +11651,59 @@ impl Arr30C {
         (!members.is_empty()).then_some(members)
     }
 
-    /// Whether `node` lies in the type name the nearest enclosing `sizeof`
-    /// is given, `sizeof(int[z[0][5]])`. A subscript is never an integer
-    /// constant expression, so an array size it is part of makes the type
-    /// a variable length array, and `sizeof` evaluates that size (C11
-    /// 6.5.3.4p2). `_Alignof` never evaluates its operand.
+    /// Whether `node` is evaluated because it is part of an array size in
+    /// the type name a `sizeof` is given, `sizeof(int[z[0][5]])`, and every
+    /// unevaluated operand around it is one of those. A subscript is never
+    /// an integer constant expression, so an array size it is part of
+    /// makes the type a variable length array, and `sizeof` evaluates that
+    /// size (C11 6.5.3.4p2); the `sizeof` itself is then a value like any
+    /// other, evaluated only where its own context is. So the walk goes on
+    /// past such a `sizeof`, and stops with `false` at an operand that is
+    /// never evaluated: the expression operand of a `sizeof`, any operand
+    /// of `_Alignof`, and the controlling expression of `_Generic`
+    /// (`_Alignof(int[sizeof(int[z[0][5]])])`,
+    /// `sizeof(int[_Generic(z[0][5], int: 1, default: 2)])`).
     fn sizes_sizeof_type(node: &Node) -> bool {
-        let mut in_type = false;
+        let mut through_type = false;
+        let mut crossed_sizeof = false;
         let mut child = *node;
         while let Some(parent) = child.parent() {
             match parent.kind() {
-                "type_descriptor" => in_type = true,
-                "sizeof_expression" => return in_type,
+                "sizeof_expression" => {
+                    if !(through_type && child.kind() == "type_descriptor") {
+                        return false;
+                    }
+                    crossed_sizeof = true;
+                    through_type = false;
+                }
+                "type_descriptor" => through_type = true,
                 "alignof_expression" => return false,
+                "generic_expression"
+                    if parent
+                        .named_child(0)
+                        .is_some_and(|controlling| controlling.id() == child.id()) =>
+                {
+                    return false;
+                }
                 kind if kind.ends_with("_statement")
                     || matches!(kind, "declaration" | "function_definition") =>
                 {
-                    return false
+                    return crossed_sizeof;
                 }
                 _ => {}
             }
             child = parent;
         }
-        false
+        crossed_sizeof
     }
 
     /// Whether the subscript `node` yields a variable length array: some
     /// dimension of its array at or past the subscript's depth has a size
-    /// read from a variable. A member is never one.
+    /// read from a variable. A member is never one. Any symbolic size
+    /// counts, a macro no table here resolves included (`char b[4][BUFSZ]`
+    /// with `BUFSZ` from a header the scan did not read): such a size may
+    /// be a variable's, and taking it for one keeps the subscript reported,
+    /// as it was before `sizeof` operands were skipped.
     fn yields_variable_length_array(
         node: &Node,
         source: &str,
@@ -12760,16 +12906,16 @@ fn subtree_has_strict_less_bound(root: Node, source: &str) -> bool {
             .any(|cmp| binary_operator_text(cmp, source) == Some("<"))
 }
 
-/// The array operand of a `subscript_expression`, as written.
 /// One layer of a declared type, read outward from the declared name: an
 /// array of the size given (`None` when the size is not read) on its line,
 /// or a pointer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum TypeLayer {
     Array(Option<BufferSize>, usize),
     Pointer,
 }
 
+/// The array operand of a `subscript_expression`, as written.
 fn subscript_base<'s>(node: Node, source: &'s str) -> Option<&'s str> {
     let base = node.child_by_field_name("argument")?;
     Some(source[base.start_byte()..base.end_byte()].trim())

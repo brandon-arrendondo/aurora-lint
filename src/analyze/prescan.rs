@@ -79,6 +79,8 @@ struct FilePrescanResult {
     struct_typedef_aliases: HashMap<String, String>,
     typedef_types: HashMap<String, String>,
     typedef_arms: HashMap<String, Vec<String>>,
+    /// This file's array typedefs (`collect_array_typedefs`).
+    array_typedefs: HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
     /// Every name a file-scope `typedef` here declares
     /// (`typedef_names_declared`).
     typedef_names: HashSet<String>,
@@ -237,6 +239,7 @@ impl FilePrescanResult {
             struct_typedef_aliases: HashMap::new(),
             typedef_types: HashMap::new(),
             typedef_arms: HashMap::new(),
+            array_typedefs: HashMap::new(),
             typedef_names: HashSet::new(),
             function_pointer_typedef_names: HashSet::new(),
             function_typedef_names: HashSet::new(),
@@ -456,6 +459,7 @@ fn process_file(
         collect_struct_typedef_aliases(&root, &source, &mut result.struct_typedef_aliases);
         collect_typedef_aliases(&root, &source, &mut result.typedef_types);
         collect_typedef_arms(&root, &source, &mut result.typedef_arms);
+        collect_array_typedefs(&root, &source, &mut result.array_typedefs);
         result.typedef_names =
             crate::utility::cert_c::declarator_utils::typedef_names_declared(&root, &source);
         collect_function_pointer_typedef_names(
@@ -944,6 +948,7 @@ fn prescan_file_list(
     let mut typedef_types: HashMap<String, String> = HashMap::new();
     let mut typedef_arms: HashMap<String, Vec<String>> = HashMap::new();
     let mut typedef_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    let mut array_typedefs_by_file = crate::analyze::context::ArrayTypedefsByFile::new();
     let mut typedef_names_by_file: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any_header_typedef_names: HashSet<String> = HashSet::new();
     let mut function_pointer_typedef_names: HashSet<String> = HashSet::new();
@@ -1314,6 +1319,16 @@ fn prescan_file_list(
             merge_typedef_arms(file_arms, r.typedef_arms.clone());
         }
         merge_typedef_arms(&mut typedef_arms, r.typedef_arms);
+        if !r.array_typedefs.is_empty() {
+            merge_array_typedefs(
+                array_typedefs_by_file
+                    .entry(crate::analyze::compile_commands::real_path(Path::new(
+                        &r.display_path,
+                    )))
+                    .or_default(),
+                r.array_typedefs,
+            );
+        }
         // A typedef in a .c file is visible only in that translation unit
         // (and one that #includes the file), which its closure decides.
         if !r.typedef_names.is_empty() {
@@ -1944,6 +1959,7 @@ fn prescan_file_list(
         typedef_types: Arc::new(typedef_types),
         typedef_arms: Arc::new(typedef_arms),
         typedef_arms_by_file: Arc::new(typedef_arms_by_file),
+        array_typedefs_by_file: Arc::new(array_typedefs_by_file),
         function_pointer_typedef_names: Arc::new(function_pointer_typedef_names),
         function_typedef_names: Arc::new(function_typedef_names),
         pointer_typedef_names: Arc::new(pointer_typedef_names),
@@ -8401,6 +8417,148 @@ fn record_header_typedef_arms(
     merge_typedef_arms(file_arms, arms);
 }
 
+/// The array typedefs of a header an `#include` resolved to, under its key
+/// in [`ProjectContext::array_typedefs_by_file`], for a header inside the
+/// project, as [`record_header_typedef_arms`] records its arms.
+fn record_header_array_typedefs(
+    context: &mut ProjectContext,
+    root: &Node,
+    source: &str,
+    header_key: &str,
+) {
+    let mut definitions = HashMap::new();
+    collect_array_typedefs(root, source, &mut definitions);
+    if definitions.is_empty() {
+        return;
+    }
+    merge_array_typedefs(
+        Arc::make_mut(&mut context.array_typedefs_by_file)
+            .entry(header_key.to_string())
+            .or_default(),
+        definitions,
+    );
+}
+
+/// Adds `definitions` to one file's array typedefs, each name's kept
+/// sorted and without repeats.
+fn merge_array_typedefs(
+    file_definitions: &mut HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
+    definitions: HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
+) {
+    for (name, found) in definitions {
+        let all = file_definitions.entry(name).or_default();
+        all.extend(found);
+        all.sort();
+        all.dedup();
+    }
+}
+
+/// Every live file-scope typedef that declares an array type
+/// (`typedef int M[3][4];`, `typedef char *Names[3][8];`), or whose
+/// specifiers name another typedef, which may be one (`typedef M MM;`),
+/// for [`ProjectContext::array_typedefs_by_file`]: per name, each
+/// definition's layers read outward from the name, and the typedef it is
+/// declared through. A typedef in a block belongs to that block, and one in
+/// a platform-dead branch is skipped, as in [`collect_typedef_arms`].
+pub(crate) fn collect_array_typedefs(
+    node: &Node,
+    source: &str,
+    out: &mut HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
+) {
+    let dead = DeadRegions::of(source);
+    collect_array_typedefs_rec(node, source, &dead, out);
+    for definitions in out.values_mut() {
+        definitions.sort();
+        definitions.dedup();
+    }
+}
+
+fn collect_array_typedefs_rec(
+    node: &Node,
+    source: &str,
+    dead: &DeadRegions,
+    out: &mut HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
+) {
+    use crate::analyze::context::{ArrayTypedef, TypedefLayer};
+    for child in node.child_nodes() {
+        match child.kind() {
+            "type_definition"
+                if !dead.contains_node(&child)
+                    && !declarator_utils::typedef_head_was_swallowed(&child) =>
+            {
+                let through = child
+                    .child_by_field_name("type")
+                    .filter(|t| t.kind() == "type_identifier")
+                    .map(|t| get_node_text(&t, source).to_string());
+                let mut cursor = child.walk();
+                for declarator in child.children_by_field_name("declarator", &mut cursor) {
+                    let Some((name, layers)) = typedef_declarator_layers(&declarator, source)
+                    else {
+                        continue;
+                    };
+                    if through.is_some()
+                        || layers.iter().any(|l| matches!(l, TypedefLayer::Array(_)))
+                    {
+                        out.entry(name).or_default().push(ArrayTypedef {
+                            layers,
+                            through: through.clone(),
+                        });
+                    }
+                }
+            }
+            kind if kind.starts_with("preproc_")
+                || kind == "linkage_specification"
+                || kind == "declaration_list" =>
+            {
+                collect_array_typedefs_rec(&child, source, dead, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The name a typedef declarator defines and the layers of the type it
+/// spells, read outward from that name: `M[3][4]` is two arrays,
+/// `*Names[3][8]` two arrays and then a pointer. `None` for a function
+/// declarator, or any other this does not read.
+fn typedef_declarator_layers(
+    declarator: &Node,
+    source: &str,
+) -> Option<(String, Vec<crate::analyze::context::TypedefLayer>)> {
+    use crate::analyze::context::{TypedefLayer, TypedefSize};
+    match declarator.kind() {
+        "type_identifier" => Some((get_node_text(declarator, source).to_string(), Vec::new())),
+        "parenthesized_declarator" => {
+            let inner = declarator
+                .child_by_field_name("declarator")
+                .or_else(|| declarator.named_child(0))?;
+            typedef_declarator_layers(&inner, source)
+        }
+        "array_declarator" => {
+            let inner = declarator.child_by_field_name("declarator")?;
+            let (name, mut layers) = typedef_declarator_layers(&inner, source)?;
+            let size = match declarator.child_by_field_name("size") {
+                Some(n) if n.kind() == "number_literal" => get_node_text(&n, source)
+                    .parse::<u64>()
+                    .map_or(TypedefSize::Unread, TypedefSize::Static),
+                Some(n) if n.kind() == "identifier" => {
+                    TypedefSize::Name(get_node_text(&n, source).to_string())
+                }
+                _ => TypedefSize::Unread,
+            };
+            layers.push(TypedefLayer::Array(size));
+            Some((name, layers))
+        }
+        "pointer_declarator" => {
+            let inner = declarator.child_by_field_name("declarator")?;
+            let (name, mut layers) = typedef_declarator_layers(&inner, source)?;
+            layers.push(TypedefLayer::Pointer);
+            Some((name, layers))
+        }
+        _ => None,
+    }
+}
+
 /// Adds `arms` to one file's typedef arms, each name's kept sorted and
 /// without repeats, so a header read again, or both scanned and resolved,
 /// adds nothing.
@@ -9696,6 +9854,7 @@ pub fn resolve_includes_scoped(
                 // outrank it.
                 if !outside_project {
                     record_header_typedef_arms(context, &root, &hsource, &header_key);
+                    record_header_array_typedefs(context, &root, &hsource, &header_key);
                 }
                 let names = crate::utility::cert_c::declarator_utils::typedef_names_declared(
                     &root, &hsource,
@@ -10691,6 +10850,55 @@ mod tests {
         assert_eq!(unqualified_arm("_Atomic unsigned long"), "unsigned long");
         assert_eq!(unqualified_arm("long"), "long");
         assert_eq!(unqualified_arm(""), "");
+    }
+
+    #[test]
+    fn an_array_typedef_is_recorded_with_its_layers_and_the_typedef_it_names() {
+        use crate::analyze::context::{ArrayTypedef, TypedefLayer, TypedefSize};
+        let (tree, source) = parse_c(
+            "typedef int M[3][WIDTH];\n\
+             typedef char *Names[2][8];\n\
+             typedef M Ms[5];\n\
+             typedef M Alias;\n\
+             typedef long scalar_t;\n\
+             typedef int (*fn_t)(int);\n\
+             #if 0\n\
+             typedef int Dead[2][2];\n\
+             #endif\n\
+             #ifdef WIDE\n\
+             typedef int Arms[2][16];\n\
+             #else\n\
+             typedef int Arms[2][8];\n\
+             #endif\n\
+             void f(void) { typedef int Local[2][2]; }\n",
+        );
+        let mut found = HashMap::new();
+        collect_array_typedefs(&tree.root_node(), &source, &mut found);
+        let array = |size: TypedefSize| TypedefLayer::Array(size);
+        assert_eq!(
+            found["M"],
+            [ArrayTypedef {
+                layers: vec![
+                    array(TypedefSize::Static(3)),
+                    array(TypedefSize::Name("WIDTH".into()))
+                ],
+                through: None,
+            }]
+        );
+        assert_eq!(
+            found["Names"][0].layers,
+            [
+                array(TypedefSize::Static(2)),
+                array(TypedefSize::Static(8)),
+                TypedefLayer::Pointer
+            ]
+        );
+        assert_eq!(found["Ms"][0].through.as_deref(), Some("M"));
+        assert_eq!(found["Alias"][0].layers, []);
+        assert_eq!(found["Arms"].len(), 2);
+        for absent in ["scalar_t", "fn_t", "Dead", "Local"] {
+            assert!(!found.contains_key(absent), "{absent}");
+        }
     }
 
     fn parse_c(code: &str) -> (tree_sitter::Tree, String) {
@@ -11998,6 +12206,71 @@ no_mem:
             &search,
             &HeaderLookup::default()
         ));
+    }
+
+    /// An array typedef in a header reached only through another header is
+    /// filed under its own header's path, with its layers and the typedef a
+    /// typedef of it names, so a translation unit's include closure can
+    /// follow the chain from header to header.
+    #[test]
+    fn an_array_typedef_is_filed_under_each_header_of_a_chain() {
+        use crate::analyze::context::{ArrayTypedef, TypedefLayer, TypedefSize};
+        let root = tempfile::TempDir::new().unwrap();
+        let src = root.path().join("src");
+        let include = root.path().join("include");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::write(
+            include.join("rows.h"),
+            "#define WIDTH 4\ntypedef int Grid[3][WIDTH];\n",
+        )
+        .unwrap();
+        std::fs::write(
+            include.join("chain.h"),
+            "#include \"rows.h\"\ntypedef Grid Grids[2];\n",
+        )
+        .unwrap();
+        let c_file = src.join("use.c");
+        std::fs::write(&c_file, "#include <chain.h>\nGrids g;\n").unwrap();
+        let mut ctx = ProjectContext::new();
+        resolve_includes(
+            &[c_file.to_string_lossy().to_string()],
+            &[],
+            &[include.to_string_lossy().to_string()],
+            &[root.path().to_string_lossy().to_string()],
+            &mut ctx,
+            None,
+            Default::default(),
+            &HeaderLookup::default(),
+        )
+        .unwrap();
+        let filed = |header: &str, name: &str| {
+            let key = crate::analyze::compile_commands::real_path(&include.join(header));
+            ctx.array_typedefs_by_file
+                .get(&key)
+                .and_then(|m| m.get(name))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            filed("rows.h", "Grid"),
+            [ArrayTypedef {
+                layers: vec![
+                    TypedefLayer::Array(TypedefSize::Static(3)),
+                    TypedefLayer::Array(TypedefSize::Name("WIDTH".into())),
+                ],
+                through: None,
+            }]
+        );
+        assert_eq!(
+            filed("chain.h", "Grids"),
+            [ArrayTypedef {
+                layers: vec![TypedefLayer::Array(TypedefSize::Static(2))],
+                through: Some("Grid".into()),
+            }]
+        );
+        // Each typedef is filed under the header that defines it alone.
+        assert!(filed("chain.h", "Grid").is_empty());
     }
 
     /// A Windows source spells the SDK's `ShlObj.h` as `Shlobj.h`. cl finds

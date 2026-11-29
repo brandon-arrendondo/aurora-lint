@@ -185,6 +185,46 @@ impl ValueRange {
         })
     }
 
+    /// Bitwise OR range: `self | other`. Over non-negative operands no bit
+    /// above the larger operand's highest set bit can be set, so the result
+    /// is at most every bit through that one, and at least the larger
+    /// minimum, whose bits all survive. `None` when either operand may be
+    /// negative.
+    pub fn bitor(&self, other: &ValueRange) -> Option<Self> {
+        if self.min < 0 || other.min < 0 {
+            return None;
+        }
+        Some(Self {
+            min: self.min.max(other.min),
+            max: Self::bits_through(self.max.max(other.max)),
+        })
+    }
+
+    /// Bitwise exclusive OR range: `self ^ other`. As [`Self::bitor`], bounded
+    /// above by every bit through the larger operand's highest; equal
+    /// operands give zero, the least it can be. `None` when either operand
+    /// may be negative.
+    pub fn bitxor(&self, other: &ValueRange) -> Option<Self> {
+        if self.min < 0 || other.min < 0 {
+            return None;
+        }
+        Some(Self {
+            min: 0,
+            max: Self::bits_through(self.max.max(other.max)),
+        })
+    }
+
+    /// The value with every bit set through the highest set bit of the
+    /// non-negative `value`: 255 for anything in 128..=255, 0 for 0.
+    fn bits_through(value: i64) -> i64 {
+        let bits = 64 - (value as u64).leading_zeros();
+        if bits >= 63 {
+            i64::MAX
+        } else {
+            (1i64 << bits) - 1
+        }
+    }
+
     /// The range of `self / other`, or `None` when the divisor range spans
     /// zero (a possible division by zero bounds nothing) or a corner overflows
     /// `i64`.
@@ -3154,7 +3194,10 @@ fn truth_range(
 }
 
 /// The range of `c ? a : b`: one of its two branches, so their union, or
-/// the one a condition built from integer constants alone selects.
+/// the one a condition built from integer constants alone selects. The
+/// branches are not converted to their common type (C11 6.5.15p5), so
+/// `c ? -1 : 0u` reads as [-1, 0] rather than {0, UINT_MAX}; the
+/// evaluator reads every operator's operands that way.
 fn conditional_range(
     node: &Node,
     source: &str,
@@ -3297,6 +3340,8 @@ fn try_evaluate_range_uncached(
                 "%" => lr.rem(&rr),
                 "<<" => lr.shl(&rr),
                 ">>" => lr.shr(&rr),
+                "|" => lr.bitor(&rr),
+                "^" => lr.bitxor(&rr),
                 _ => None,
             }
         }
@@ -3322,6 +3367,8 @@ fn try_evaluate_range_uncached(
                 "%=" => lr.rem(&rr),
                 "<<=" => lr.shl(&rr),
                 "&=" => lr.bitand(&rr),
+                "|=" => lr.bitor(&rr),
+                "^=" => lr.bitxor(&rr),
                 _ => None,
             }
         }
@@ -6468,6 +6515,25 @@ int f(unsigned long s) { return LINEBITS(s); }
         assert_eq!(not_range("0 ? 2 : 7", None), Some(ValueRange::exact(7)));
         // A branch with no range leaves the whole unknown.
         assert_eq!(not_range("f ? g : 1", None), None);
+    }
+
+    /// An OR or exclusive OR of non-negative operands sets no bit above the
+    /// larger one's highest.
+    #[test]
+    fn an_or_of_masked_values_stays_within_their_bits() {
+        assert_eq!(
+            not_range("(n & 0xff) ^ ((c >> 8) & 0xff)", None),
+            Some(ValueRange::new(0, 255))
+        );
+        assert_eq!(
+            not_range("(n & 0xf) | 0x10", None),
+            Some(ValueRange::new(16, 31))
+        );
+        assert_eq!(not_range("0 ^ 0", None), Some(ValueRange::new(0, 0)));
+        // A possibly negative operand bounds nothing.
+        assert_eq!(not_range("(n & 0xff) | -1", None), None);
+        let wide = ValueRange::new(0, i64::MAX);
+        assert_eq!(wide.bitor(&wide), Some(wide));
     }
 
     // --- Tests for expression_fits_in_signed/unsigned ---

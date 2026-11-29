@@ -31,7 +31,7 @@ pub struct BufferInfo {
 }
 
 /// Represents the size of a buffer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum BufferSize {
     /// `char arr[10]`

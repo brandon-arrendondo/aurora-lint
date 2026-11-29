@@ -4914,6 +4914,53 @@ fn unvalidated_index_findings(out: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// ARR30-C's out-of-bounds lines ("file:line") scanning `file` with `-d`
+/// over `project`.
+fn arr30_findings(project: &std::path::Path, file: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let (code, _, stderr) = run_aurora_lint(&[
+        project.join(file).to_str().unwrap(),
+        "-m",
+        manifest_arr30().to_str().unwrap(),
+        "-d",
+        project.to_str().unwrap(),
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let violations: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let mut lines: Vec<String> = violations
+        .iter()
+        .filter(|v| v["rule_id"] == "ARR30-C")
+        .map(|v| format!("{file}:{}", v["line"]))
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// A row of an array typedef an included header defines is as long as the
+/// header says: the typedef itself, an alias of it in another header, and
+/// an array of another, each indexed one past a row.
+#[test]
+fn arr30_rows_of_an_included_header_array_typedef_are_checked() {
+    let project = fixtures().join("crossfile_arr30_header_typedef");
+    assert_eq!(
+        arr30_findings(&project, "use.c"),
+        ["use.c:12", "use.c:18", "use.c:24", "use.c:25", "use.c:6"],
+    );
+}
+
+/// No row is reported where the header's typedef is indexed in bounds,
+/// where its arms give the row two lengths, where a block's typedef hides
+/// it, or where the typedef is in a header the file does not include.
+#[test]
+fn arr30_header_array_typedef_rows_in_bounds_or_out_of_reach_are_clean() {
+    let project = fixtures().join("crossfile_arr30_header_typedef");
+    assert!(arr30_findings(&project, "clean.c").is_empty());
+}
+
 #[test]
 fn arr30_unvalidated_index_flagged_without_d_flag() {
     let dir = tempfile::tempdir().unwrap();
