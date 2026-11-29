@@ -1853,6 +1853,38 @@ struct MemoryAnalyzer {
     macro_constants: const_eval::MacroConstantMap,
 }
 
+/// The operands of a `&&` chain, through parentheses (`a && (b && c)` gives
+/// `a`, `b`, `c`); empty when `node` is not a `&&` at all, so a lone test is
+/// left to the caller's own reading of the whole condition.
+fn and_conjuncts<'a>(node: &Node<'a>, source: &str) -> Vec<Node<'a>> {
+    let is_and = |n: &Node| {
+        n.kind() == "binary_expression"
+            && n.child_by_field_name("operator")
+                .is_some_and(|op| get_node_text(&op, source) == "&&")
+    };
+    let top = unwrap_parens(node);
+    if !is_and(&top) {
+        return Vec::new();
+    }
+    let mut pending = vec![top];
+    let mut out = Vec::new();
+    while let Some(n) = pending.pop() {
+        let n = unwrap_parens(&n);
+        if is_and(&n) {
+            if let (Some(l), Some(r)) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) {
+                pending.push(r);
+                pending.push(l);
+            }
+        } else {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// Whether `node`, inside any parens, is a variable or a chain of field
 /// accesses down to one (`p`, `c->buffer`, `(s.inner).next`): something an
 /// assignment replaces, not a place inside the block it points to, which
@@ -2495,6 +2527,20 @@ impl MemoryAnalyzer {
         let then_pred = condition.and_then(|c| self.equality_predicate(&c, source));
         if let Some(pred) = &then_pred {
             self.drop_frees_disjoint_from(pred);
+        }
+        // `if (rc == OK && other)`: every conjunct holds on the then arm, so
+        // an equality test among them rules out a free made only under a
+        // disjoint one (sqlite's os_win.c frees `p` on the `rc != SQLITE_OK`
+        // arm and uses it under `rc == SQLITE_OK && ...`). The then arm only:
+        // the else arm knows just that SOME conjunct failed, so none of them
+        // becomes `then_pred`, which also names what the else arm negates.
+        for conjunct in condition
+            .map(|c| and_conjuncts(&c, source))
+            .unwrap_or_default()
+        {
+            if let Some(pred) = self.equality_predicate(&conjunct, source) {
+                self.drop_frees_disjoint_from(&pred);
+            }
         }
         // `if (buf != staticbuf)`: on this arm the two are not the same
         // object, whatever `char *buf = staticbuf;` recorded earlier --
