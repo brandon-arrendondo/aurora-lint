@@ -12,7 +12,9 @@ The full report, for IDEs, CI code-scanning and anything downstream:
 - `tool.driver.rules[]`: each rule's CERT description and SEI wiki `helpUri`,
   and its verified CWE ids as `properties.tags` in the `external/cwe/cwe-NNN`
   form code-scanning tools and CWE-scored benchmarks read: the rule TOML's
-  `[references].cwe` list (ADR-0013), never its unverified `related_cwe`
+  `[references].cwe` list (ADR-0013), never its unverified `related_cwe`.
+  Only the cert_c and cwe rulesets are tagged; entries for the opt-in brules
+  rules carry no tags, nor does a rule with no mapped CWE (never an empty list)
 - `results[]`: rule, level, message, location (`startColumn` converted from
   the finding's byte column to the UTF-16 code units the run's `columnKind`
   declares, and omitted when the rule reports no column or the export cannot
