@@ -12,9 +12,11 @@
 //! (`rules_templates/rules-all.toml`), and must end with exit 0 or 1 and no
 //! line marking the scan incomplete -- a crash, a step or time limit, an
 //! analysis cap, the watchdog's hang, or any cause not yet known here
-//! ([`classify`] is an allowlist). A file refused by the input guard (not
-//! source text) is allowed only for the cases built to be refused, and exit 3
-//! only when such a refusal is all that is incomplete.
+//! ([`classify`] is an allowlist). A file refused by the input guard is
+//! allowed only for the cases built to be refused, and for a mutant whose
+//! damage nests it past `--max-nesting-depth` or runs its parse past the work
+//! budget ([`Refuse::Damaged`]); exit 3 only when such refusals are all that
+//! is incomplete.
 //!
 //! The cases come from two generators, not from a list of hand-picked files:
 //!
@@ -155,6 +157,32 @@ enum Refuse {
     Must,
     /// Either refused (too large) or analysed within budget.
     May,
+    /// Source text damaged at random (a mutant): analysed, or refused for
+    /// the depth or the parse work the damage produced. Deleting one bracket
+    /// from a long braced list can leave the grammar reading the list as an
+    /// expression nested one level per element, and refusing that tree is
+    /// the guard containing a stack overflow (ADR-0017), not a crash. A
+    /// refusal for any other cause (not source text, too large) is a
+    /// failure, as for [`Refuse::Never`].
+    Damaged,
+}
+
+/// The causes [`Refuse::Damaged`] tolerates: limits that damage to source
+/// text can reach, not ones that say it is not source text.
+const DAMAGE_CAUSES: [&str; 2] = ["too deep", "over parse budget"];
+
+impl Refuse {
+    /// Whether the refusal `line` (a [`Line::Refused`]) is allowed for a
+    /// case expected to be treated this way.
+    fn allows(self, line: &str) -> bool {
+        match self {
+            Refuse::Never => false,
+            Refuse::Must | Refuse::May => true,
+            Refuse::Damaged => DAMAGE_CAUSES
+                .iter()
+                .any(|cause| line.contains(&format!("input skipped ({cause}): "))),
+        }
+    }
 }
 
 /// One input to scan.
@@ -724,11 +752,13 @@ fn mutant_cases(rng: &mut Rng, count: usize) -> Vec<Case> {
         }
         let rel = path.strip_prefix(repo()).unwrap_or(&path);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("c");
-        out.push(Case::new(
+        let mut case = Case::new(
             format!("m{n:04}.{ext}"),
             bytes,
             format!("mutant of {}: {}", rel.display(), recipe.join("; ")),
-        ));
+        );
+        case.refuse = Refuse::Damaged;
+        out.push(case);
     }
     out
 }
@@ -961,7 +991,7 @@ fn assert_scans_cleanly_with(
     for line in scan.stderr.lines() {
         let case = case_named(cases, line);
         match classify(line) {
-            Line::Refused if case.is_some_and(|c| c.refuse != Refuse::Never) => refusals += 1,
+            Line::Refused if case.is_some_and(|c| c.refuse.allows(line)) => refusals += 1,
             Line::Refused => {
                 problems.push(format!("refused a source file: {line}"));
                 failed.extend(case);
@@ -1069,6 +1099,61 @@ fn mutated_rule_fixtures_scan_without_a_crash() {
         &cases,
         &format!("AURORA_LINT_ROBUSTNESS_SEED={seed} AURORA_LINT_ROBUSTNESS_MUTANTS={count}"),
         wall_limit(SCAN_WALL_LIMIT),
+    );
+}
+
+/// A mutant may be refused for the limits damage can reach, its depth or
+/// its parse work, and for nothing else; source text that is not a mutant
+/// may not be refused at all.
+#[test]
+fn a_damaged_case_may_be_refused_only_for_a_limit_damage_can_reach() {
+    let refused = |cause: &str| format!("Error: input skipped ({cause}): m0001.c: detail");
+    for cause in DAMAGE_CAUSES {
+        assert!(Refuse::Damaged.allows(&refused(cause)), "{cause}");
+        assert!(!Refuse::Never.allows(&refused(cause)), "{cause}");
+    }
+    for cause in ["not source text", "too large", "a cause not known yet"] {
+        assert!(!Refuse::Damaged.allows(&refused(cause)), "{cause}");
+    }
+    assert!(Refuse::May.allows(&refused("too large")));
+}
+
+/// One deleted bracket in a rule fixture's 5120-entry table, `firmware[`
+/// for `firmware[]`, leaves the grammar reading the braced list as a comma
+/// expression nested one level per entry, past `--max-nesting-depth`. A
+/// seeded mutant of exactly this shape failed the mutant scan. The scan
+/// refuses it for its depth, contained and reported, and the suite accepts
+/// that for a mutant.
+#[test]
+fn a_fixture_damaged_past_the_nesting_limit_is_refused_and_accepted() {
+    let _runner = untimed();
+    let path = repo()
+        .join("src/rules/cert_c/DCL/DCL15-C/tests/fail/function_after_a_large_attributed_table.c");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let at = source.find("firmware[]").unwrap() + "firmware[".len();
+    let mut damaged = source.clone();
+    damaged.remove(at);
+    let mut case = Case::new(
+        "m_table.c",
+        damaged,
+        format!("{}: delete bracket at {at}", path.display()),
+    );
+    case.refuse = Refuse::Damaged;
+    let scan = assert_scans_cleanly(
+        "damaged-table",
+        std::slice::from_ref(&case),
+        "the damaged large table",
+        wall_limit(SCAN_WALL_LIMIT),
+    );
+    // If the parser comes to read this damage flat, the case is analysed,
+    // which is as clean, but it no longer shows the policy: damage another
+    // deep input instead.
+    assert!(
+        scan.stderr
+            .lines()
+            .any(|l| l.starts_with("Error: input skipped (too deep): ") && l.contains("m_table.c")),
+        "the damaged table was not refused for its depth:\n{}",
+        scan.stderr
     );
 }
 
