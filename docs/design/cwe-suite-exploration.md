@@ -5,6 +5,9 @@ The ADR references are to the set accepted at aurora-lint `72b8f734`.
 Exploration only: no rules, manifests or mappings are changed. If the
 answer is anything but "no", it becomes an ADR on the scope of the rule set,
 followed by individual rule tasks.
+Since 2026-11-30 the direction is a CWE ruleset after v0.8, with its own
+oracle; see [`cert-cwe-readings.md`](cert-cwe-readings.md) for where the two
+readings disagree. §4 and §5 below still apply.
 
 **The objection under test:** "cppcheck can detect X, and aurora-lint can't."
 The cppcheck `-j 1` re-run in the competitor comparison series added mostly `unusedFunction` (CWE-561).

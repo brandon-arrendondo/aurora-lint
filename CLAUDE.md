@@ -270,6 +270,7 @@ release sections are curated by hand and the generator never touches them.
 | `docs/design/*.md` | Scoping docs, not in the Sphinx toctree — read directly. **Their "Status" headers go stale once work ships**; ask the maintainer for current status instead, and check whether the feature needs a mention in `docs/cli-usage.rst`/`docs/architecture.rst`. |
 | `docs/design/internal-capability-catalog.md` | Catalog of every reusable primitive in `src/utility/cert_c/*.rs` and `src/analyze/*.rs`. **Read before writing any new AST/text heuristic.** |
 | `docs/design/realworld-corpus-scope.md` | Per-codebase oracle scope: which trees count as the shipped product and why. **Read its project section before batching a delta-adjudication or changing a runner `--exclude`.** |
+| `docs/design/cert-cwe-readings.md` | Where CERT C and CWE read the same code differently, and the rule for using a CWE-labelled benchmark for CERT (only where both agree on what to flag). **Read before scoring aurora-lint against CWE labels, or adding or changing a rule's `[references].cwe`.** |
 | `../sqc_paper/` | The paper, in its own repo. Numbers in it must trace to Postgres via `benchmarking_db`. Its backlog and figure generator went with it. |
 
 ## Project Structure
