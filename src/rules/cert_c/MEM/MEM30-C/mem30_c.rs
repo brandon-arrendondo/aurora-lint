@@ -2015,6 +2015,10 @@ impl MemoryAnalyzer {
             /// pointer inside them (`pvInsertAt(pv, elem, pvLen(pv))`) comes
             /// before the release, not after it.
             AfterReallocArgs(Node<'a>),
+            /// A call that releases memory, once its arguments have been
+            /// walked: the same order for the same reason. `release(ap->er,
+            /// ap)` reads `ap->er` before `release` frees `ap`.
+            AfterFreeingCallArgs(Node<'a>),
             AfterCondition {
                 if_node: Node<'a>,
                 consequence: Option<Node<'a>>,
@@ -2273,6 +2277,14 @@ impl MemoryAnalyzer {
                         push_children(&mut stack, &n, source, &no_skip);
                     }
                     "call_expression" => {
+                        if let Some(targets) = self.freeing_call_targets(&n, source) {
+                            // The arguments the call releases are still
+                            // skipped: passing a pointer to be freed is the
+                            // release, not a use of it.
+                            stack.push(Frame::AfterFreeingCallArgs(n));
+                            push_children(&mut stack, &n, source, &targets);
+                            continue;
+                        }
                         let freed_arg_ids = self.process_call_expression(&n, source, violations);
                         self.clear_freed_args_overwritten_by_result(&n, source, &freed_arg_ids);
                         self.clear_freed_paths_overwritten_by_clearing_call(&n, source);
@@ -2446,6 +2458,11 @@ impl MemoryAnalyzer {
                 } => self.finish_loop(body, condition, &pre_state, source),
                 Frame::AfterReallocArgs(call) => {
                     self.process_call_expression(&call, source, violations);
+                }
+                Frame::AfterFreeingCallArgs(call) => {
+                    let freed_arg_ids = self.process_call_expression(&call, source, violations);
+                    self.clear_freed_args_overwritten_by_result(&call, source, &freed_arg_ids);
+                    self.clear_freed_paths_overwritten_by_clearing_call(&call, source);
                 }
             }
         }
@@ -3625,6 +3642,91 @@ impl MemoryAnalyzer {
             }
         }
         HashSet::new()
+    }
+
+    /// When `call` releases memory -- `free`, a declared deallocator, a
+    /// function whose summary frees an argument or a field of one at this
+    /// call, or a macro that expands to such a release -- the node ids of the
+    /// arguments it releases, which [`Self::mark_arg_freed`] would report.
+    /// `None` for any other call. Classified as
+    /// [`Self::process_call_expression`] classifies it, without changing
+    /// any state, so the walk can read the arguments before the release.
+    fn freeing_call_targets(&self, call: &Node, source: &str) -> Option<HashSet<usize>> {
+        let spelled = get_node_text(&call.child_by_field_name("function")?, source);
+        let name = self.callee(spelled);
+        let args = Self::release_args(call);
+        let at = |indices: &mut dyn Iterator<Item = usize>| -> HashSet<usize> {
+            indices
+                .filter_map(|k| args.get(k))
+                .filter(|arg| Self::release_is_tracked(arg, source))
+                .map(|arg| arg.id())
+                .collect()
+        };
+        match name {
+            "free" => {
+                let arg = args.last()?;
+                let k = args.len() - 1;
+                Some(if self.arg_can_be_freed(*arg, source) {
+                    at(&mut std::iter::once(k))
+                } else {
+                    HashSet::new()
+                })
+            }
+            declared if call_roles::frees_argument(declared).is_some() => {
+                let k = call_roles::frees_argument(declared)?;
+                let arg = args.get(k)?;
+                Some(if self.arg_can_be_freed(*arg, source) {
+                    at(&mut std::iter::once(k))
+                } else {
+                    HashSet::new()
+                })
+            }
+            "malloc" | "calloc" => None,
+            realloc if call_roles::is_realloc_like(realloc) => None,
+            _ if self.releases_like_realloc(name) => None,
+            _ => {
+                let line = call.start_position().row + 1;
+                if let Some(summary) = self.function_summaries.get(name) {
+                    let must_free = summary.unconditional_frees_at(source, line);
+                    let frees_fields = !summary
+                        .at(source, line)
+                        .unconditional_frees_param_fields
+                        .is_empty();
+                    return (!must_free.is_empty() || frees_fields)
+                        .then(|| at(&mut must_free.into_iter()));
+                }
+                if self.ambiguous_macros.contains(spelled) {
+                    return None;
+                }
+                let macro_frees = self.macro_freed_param_indices(spelled, call, source);
+                (!macro_frees.is_empty()).then(|| at(&mut macro_frees.into_iter()))
+            }
+        }
+    }
+
+    /// The argument nodes of `call` as the release paths count positions:
+    /// every child of the argument list but its punctuation.
+    fn release_args<'t>(call: &Node<'t>) -> Vec<Node<'t>> {
+        call.child_by_field_name("arguments")
+            .map(|a| {
+                a.child_nodes()
+                    .filter(|arg| !matches!(arg.kind(), "," | "(" | ")"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether [`Self::mark_arg_freed`] tracks a release of `arg`, so
+    /// reports its id: an identifier or a field path with no subscript,
+    /// possibly under a cast.
+    fn release_is_tracked(arg: &Node, source: &str) -> bool {
+        let actual = match arg.kind() {
+            "cast_expression" => arg.child_by_field_name("value").unwrap_or(*arg),
+            _ => *arg,
+        };
+        matches!(actual.kind(), "identifier" | "field_expression")
+            && !path_has_subscript(&actual)
+            && lvalue_of(&actual, source).is_some()
     }
 
     /// Process free() call - mark variable as freed
