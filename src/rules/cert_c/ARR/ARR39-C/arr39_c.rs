@@ -6,7 +6,6 @@ use crate::analyze::context::{ProjectContext, VisibleTypes};
 use crate::manifest::Severity;
 use crate::settings::{AnalysisSettings, IntFacts};
 use crate::utility::cert_c::ast_utils;
-use crate::utility::cert_c::declarator_utils;
 use crate::utility::cert_c::expr_type::{self, CType, Rank, TypeEnv};
 use crate::utility::cert_c::overflow_helpers;
 use crate::utility::cert_c::pointer_typing::{self, PointerFacts};
@@ -308,11 +307,18 @@ impl<'a> OperandTypes<'a> {
     /// function's block, a definition later in the file than the use, and an
     /// outer definition a block hides behind `struct s;` each leave it
     /// incomplete, and a file-scope pointer declared before its tag's
-    /// definition and used after it is complete. A tag the file declares at
-    /// file scope only bodiless (`struct s;`), or declares in no scope around
-    /// the declaration, is the file-scope tag a header or another file may
-    /// define: the project's field tables answer for it, which file every
-    /// file-scope struct and union.
+    /// definition and used after it is complete. A definition in a
+    /// preprocessor arm counts whether or not the use is in it. A tag the
+    /// file declares at file scope only bodiless (`struct s;`), or declares
+    /// in no scope around the declaration, is the file-scope tag a header or
+    /// another file may define: the project's field tables answer for it,
+    /// which file every file-scope struct and union.
+    ///
+    /// Known limitation: the tag is bound where the operand's own object is
+    /// declared, or at the use for any operand that is not a name (`h->p`,
+    /// `*pp`, `a[i]`). A pointer typedef or a member fixes its tag where the
+    /// typedef or member is written, so a block's `struct s;` between that
+    /// point and the use makes such an operand look incomplete.
     fn defines_record(&self, operand: &Node, tag: &str) -> bool {
         let operand = Arr39C::unparenthesized(*operand);
         let declared_at = if operand.kind() == "identifier" {
@@ -349,19 +355,22 @@ impl<'a> OperandTypes<'a> {
             // block never completes, at file scope the type a header may.
             return scope == self.root.id() && in_tables();
         }
-        // A definition of that type the use sees, with the preprocessor arms
-        // `record_definitions_in_scope` reads.
-        ["struct_specifier", "union_specifier"].iter().any(|kind| {
-            declarator_utils::record_definitions_in_scope(&operand, kind, tag, self.source)
-                .iter()
-                .any(|definition| self.scope_of(definition) == scope)
+        // A definition of that type before the use, in whatever
+        // preprocessor arm: arithmetic on the pointer compiles only in a
+        // configuration that takes one (ADR-0010), and an inner block's own
+        // same-named tag at the use does not hide it.
+        declarations.iter().any(|(at, defines)| {
+            *defines && self.scope_of(at) == scope && at.start_byte() < operand.start_byte()
         })
     }
 
     /// Every struct or union specifier in the file that declares `tag` in
     /// its scope, with whether it defines it: one with a body, or a bodiless
     /// `struct tag;` standing alone as a declaration. A specifier only used
-    /// as a type (`struct tag *p;`) declares nothing here.
+    /// as a type (`struct tag *p;`) declares nothing here. Struct and union
+    /// specifiers share one list: C puts both kinds of tag in one name space
+    /// (C11 6.2.3), and only code that does not compile (6.7.2.3p2) declares
+    /// one tag as both, so this is resolution by scope, not by spelling.
     fn tag_declarations(&self, tag: &str) -> Vec<(Node<'a>, bool)> {
         self.tag_declarations
             .get_or_init(|| {
@@ -399,9 +408,11 @@ impl<'a> OperandTypes<'a> {
             .unwrap_or_default()
     }
 
-    /// The id of the block `node` is in, or of the file when it is in none. A tag declared
-    /// inside a structure's body belongs to the scope around that structure
-    /// (C11 6.2.1p4), which this is too.
+    /// The id of the block `node` is in, or of the file when it is in none.
+    /// A tag declared inside a structure's body belongs to the scope around
+    /// that structure (C11 6.2.1p4), which this is too. A `for` statement's
+    /// own scope (C11 6.8.5p5) is not modelled: a tag can be declared in a
+    /// for-init only by code that does not compile (6.8.5p3).
     fn scope_of(&self, node: &Node) -> usize {
         ast_utils::ancestors(node)
             .find(|a| a.kind() == "compound_statement")
