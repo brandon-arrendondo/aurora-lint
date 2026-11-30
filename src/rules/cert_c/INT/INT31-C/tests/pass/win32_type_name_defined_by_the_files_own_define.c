@@ -27,7 +27,16 @@
  * `#else`, and an `#ifdef` and its `#elif`. Nor does a `#define` under
  * `#ifdef WIDE_A` reach a use under `#if !defined(WIDE_B) &&
  * !defined(WIDE_A)`: whatever `WIDE_B` is, that condition is false
- * wherever `WIDE_A` is defined.
+ * wherever `WIDE_A` is defined. Nor under `#if !defined(WIDE_A) &&
+ * __has_include(<limits.h>)`, whatever the header search finds.
+ *
+ * A later `#define` or `#undef` of a name in a conditional arm ends the
+ * earlier `#define` in every build that takes the arm: `QWORD` is `int`
+ * until `#ifdef WIDE_QWORD` makes it `unsigned long`, so a use under
+ * `#ifdef WIDE_QWORD` keeps its sign; and `ULONG64`, `int` until
+ * `#ifdef NO_ULONG64` `#undef`s it, is the SDK's unsigned `ULONG64` again
+ * under `#ifdef NO_ULONG64`, so widening it to `size_t` keeps its sign
+ * there.
  */
 
 #include <stddef.h>
@@ -124,6 +133,38 @@ size_t in_the_elif_arm(USHORT v)
 
 #if !defined(WIDE_B) && !defined(WIDE_A)
 size_t after_a_conjunction(DWORD32 v)
+{
+    return (size_t)v;
+}
+#endif
+
+#if !defined(WIDE_A) && __has_include(<limits.h>)
+size_t after_a_has_include(DWORD32 v)
+{
+    return (size_t)v;
+}
+#endif
+
+#define QWORD int
+#ifdef WIDE_QWORD
+#undef QWORD
+#define QWORD unsigned long
+#endif
+
+#ifdef WIDE_QWORD
+size_t after_a_redefine(QWORD v)
+{
+    return (size_t)v;
+}
+#endif
+
+#define ULONG64 int
+#ifdef NO_ULONG64
+#undef ULONG64
+#endif
+
+#ifdef NO_ULONG64
+size_t after_an_undef(ULONG64 v)
 {
     return (size_t)v;
 }

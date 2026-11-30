@@ -80,6 +80,12 @@ pub struct Int31C {
     /// list and where it sits among the conditionals, which say whether it
     /// can compile with a given line (ADR-0010 D4).
     define_sites: RefCell<HashMap<String, Vec<DefineSite>>>,
+    /// Every `#define` and `#undef` of the file, by name, in file order: a
+    /// later one in a conditional arm ends an earlier `#define` in the
+    /// builds that take that arm ([`Int31C::escapes_overrides`]).
+    name_directives: RefCell<HashMap<String, Vec<crate::analyze::check_macros::NameDirective>>>,
+    /// Whether this file's bound-reached warning has been given.
+    bound_warned: Cell<bool>,
     /// The file's own live, literal `#include` lines, and where each sits.
     include_sites: RefCell<Vec<(crate::analyze::check_macros::IncludeLine, Placement)>>,
     /// What each header the file reaches leaves a type name `#define`d as,
@@ -145,6 +151,8 @@ impl Int31C {
             file_typedef_arms: RefCell::default(),
             macro_timeline: RefCell::default(),
             define_sites: RefCell::default(),
+            name_directives: RefCell::default(),
+            bound_warned: Cell::new(false),
             include_sites: RefCell::default(),
             header_defines: RefCell::default(),
             preproc_arms: RefCell::default(),
@@ -855,6 +863,10 @@ const DEFINITIONS_DISAGREE: &str = "__aurora_lint_definitions_disagree";
 /// warning (ADR-0017).
 const MAX_CONFIGURATION_RUNS: usize = 16;
 
+/// The most combinations of macro states [`Int31C::escapes_overrides`]
+/// tries for one definition and line.
+const MAX_OVERRIDE_CHOICES: usize = 64;
+
 /// Where a directive sits among the file's conditionals: its line, its
 /// byte offset, and the macro states its enclosing arms fix
 /// ([`crate::analyze::dead_regions::arm_assumptions`]).
@@ -896,6 +908,9 @@ enum Reach {
     /// Another arm of a conditional that holds the line: no build compiles
     /// both ([`PreprocArms::exclusive`]).
     Exclusive,
+    /// Every build that compiles both takes a later `#define` or `#undef`
+    /// of the name in a conditional arm ([`Int31C::escapes_overrides`]).
+    Overridden,
     /// The macro states the directive's arms fix rule the line out
     /// ([`Int31C::compiles_under`]), which reads arms that test the same
     /// macro in two conditionals, and can misread.
@@ -1004,41 +1019,49 @@ type Builds = std::collections::BTreeMap<String, std::collections::BTreeSet<Opti
 
 /// The most condition sets [`conditioned_reach`] keeps for one file; a
 /// path past them is not followed, so a header it alone reaches is not
-/// read there.
+/// read there, and a warning says so.
 const MAX_PATH_CONDITIONS: usize = 8;
+
+/// Per file, the macro states under which some path of `#include`s reaches
+/// it ([`conditioned_reach`]).
+type Reached = HashMap<String, Vec<Vec<(String, bool)>>>;
 
 /// The files `start` reaches through `layers` of the include graph, itself
 /// included, each with the macro states under which a path of `#include`s
 /// reaches it: one set per path, the states the arms of each `#include` on
-/// it fix (`include_arms`), and an empty set where some path is
+/// it fix ([`edge_conditions`]), and an empty set where some path is
 /// unconditional. A set that fixes one name both ways describes no build,
-/// and one holding another set is that set's narrower case.
+/// and one holding another set is that set's narrower case, so it is
+/// dropped before the cap is counted. Also whether a path was left out at
+/// [`MAX_PATH_CONDITIONS`] to a file no unconditional path reaches.
 fn conditioned_reach(
     layers: &[&HashMap<String, Vec<String>>],
     include_arms: &HashMap<String, Vec<crate::analyze::context::IncludeArms>>,
     start: &str,
-) -> HashMap<String, Vec<Vec<(String, bool)>>> {
-    let mut reach: HashMap<String, Vec<Vec<(String, bool)>>> =
-        HashMap::from([(start.to_string(), vec![Vec::new()])]);
+) -> (Reached, bool) {
+    let subset = |a: &[(String, bool)], b: &[(String, bool)]| a.iter().all(|t| b.contains(t));
+    let mut reach: Reached = HashMap::from([(start.to_string(), vec![Vec::new()])]);
+    let mut overflowed: HashSet<String> = HashSet::new();
     let mut stack = vec![start.to_string()];
     while let Some(file) = stack.pop() {
         let here = reach.get(&file).cloned().unwrap_or_default();
         for edges in layers {
             for next in edges.get(&file).into_iter().flatten() {
-                let edge = edge_conditions(include_arms.get(&file), next);
+                let edge = edge_conditions(layers, &file, include_arms.get(&file), next);
                 let sets = reach.entry(next.clone()).or_default();
                 let mut changed = false;
                 for set in here
                     .iter()
                     .flat_map(|a| edge.iter().map(move |e| joined(a, e)))
                 {
-                    if contradicts(&set)
-                        || sets.iter().any(|s| s.iter().all(|t| set.contains(t)))
-                        || sets.len() >= MAX_PATH_CONDITIONS
-                    {
+                    if contradicts(&set) || sets.iter().any(|s| subset(s, &set)) {
                         continue;
                     }
-                    sets.retain(|s| !set.iter().all(|t| s.contains(t)));
+                    sets.retain(|s| !subset(&set, s));
+                    if sets.len() >= MAX_PATH_CONDITIONS {
+                        overflowed.insert(next.clone());
+                        continue;
+                    }
                     sets.push(set);
                     changed = true;
                 }
@@ -1049,32 +1072,63 @@ fn conditioned_reach(
         }
     }
     reach.retain(|_, sets| !sets.is_empty());
-    reach
+    // A path left out loses nothing where an unconditional one, which
+    // holds every other, reached the file after all.
+    let lost = overflowed.iter().any(|file| {
+        !reach
+            .get(file)
+            .is_some_and(|sets| sets.iter().any(Vec::is_empty))
+    });
+    (reach, lost)
 }
 
-/// The macro states under which a file whose `#include` lines are `lines`
-/// takes in `target`: those of each line whose spelling `target`'s path
-/// ends with. Unconditional (one empty set) where the file has no
-/// conditional `#include` (`lines` is `None`), where one such line is
-/// unconditional, or where no line's spelling matches.
+/// The macro states under which `file`, whose literal `#include` lines are
+/// `lines`, takes in `target`: those of each line that surely names it, as
+/// [`targets_among`] reads the file's own lines (a quoted spelling found
+/// beside `file` names only that header, and an edge another line spells
+/// more fully, or as long but differently, is not this line's). One empty
+/// set where `file` has no conditional `#include` (`lines` is `None`), as
+/// every build reading it then takes in each header it includes. None where
+/// no line surely names `target` (a computed `#include`, or two lines
+/// either of which may have resolved to it): that edge is not followed.
+///
+/// [`targets_among`]: crate::utility::cert_c::include_targets::targets_among
 fn edge_conditions(
+    layers: &[&HashMap<String, Vec<String>>],
+    file: &str,
     lines: Option<&Vec<crate::analyze::context::IncludeArms>>,
     target: &str,
 ) -> Vec<Vec<(String, bool)>> {
-    use crate::utility::cert_c::include_targets::{ends_with_path, normalized_spelling};
-    let naming: Vec<&Vec<(String, bool)>> = lines
-        .into_iter()
-        .flatten()
-        .filter(|(spelling, _)| {
-            let spelling = normalized_spelling(spelling);
-            !spelling.is_empty() && ends_with_path(target, &spelling)
-        })
-        .map(|(_, arms)| arms)
-        .collect();
-    if naming.is_empty() || naming.iter().any(|arms| arms.is_empty()) {
+    let Some(lines) = lines else {
         return vec![Vec::new()];
+    };
+    let includes: Vec<crate::analyze::check_macros::IncludeLine> = lines
+        .iter()
+        .map(|l| crate::analyze::check_macros::IncludeLine {
+            line: l.line,
+            spelling: l.spelling.clone(),
+            quoted: l.quoted,
+            computed: false,
+            conditional: !l.arms.is_empty(),
+        })
+        .collect();
+    let mut out: Vec<Vec<(String, bool)>> = Vec::new();
+    for (i, include) in includes.iter().enumerate() {
+        let others: Vec<&crate::analyze::check_macros::IncludeLine> = includes
+            .iter()
+            .enumerate()
+            .filter(|(j, other)| *j != i && other.line != include.line)
+            .map(|(_, other)| other)
+            .collect();
+        let names =
+            crate::utility::cert_c::include_targets::targets_among(layers, file, &others, include)
+                .into_iter()
+                .any(|(t, sure)| sure && t == target);
+        if names && !out.contains(&lines[i].arms) {
+            out.push(lines[i].arms.clone());
+        }
     }
-    naming.into_iter().cloned().collect()
+    out
 }
 
 /// The byte offset where 1-based `line` starts, in a file whose lines
@@ -1281,6 +1335,9 @@ impl CertRule for Int31C {
         *self.macro_timeline.borrow_mut() =
             crate::analyze::check_macros::ObjectMacroTimeline::of(source);
         *self.define_sites.borrow_mut() = define_sites(node, source);
+        *self.name_directives.borrow_mut() =
+            crate::analyze::check_macros::name_directives(node, source);
+        self.bound_warned.set(false);
         // The file's live, literal `#include` lines
         // ([`ObjectMacroTimeline::includes`]), each where its directive sits.
         let directives: HashMap<usize, Node> =
@@ -1411,7 +1468,7 @@ impl Int31C {
         let timeline = self.macro_timeline.borrow();
         let dir = std::path::Path::new(&own).parent();
         let sites = self.include_sites.borrow();
-        type Reached = HashMap<String, Vec<Vec<(String, bool)>>>;
+        let mut overflowed = false;
         let reached: Vec<(String, Reached, &Placement)> = sites
             .iter()
             .flat_map(|(include, at)| {
@@ -1431,17 +1488,28 @@ impl Int31C {
                 .map(move |(target, _)| (target, at))
             })
             .map(|(target, at)| {
-                let files = conditioned_reach(&layers, &include_arms, &target);
+                let (files, over) = conditioned_reach(&layers, &include_arms, &target);
+                overflowed |= over;
                 (target, files, at)
             })
             .collect();
         // The build's forced includes, filed under the empty name, and what
         // they include: in force from the top of every file.
         let forced: Reached = if layers.iter().any(|e| e.contains_key("")) {
-            conditioned_reach(&layers, &include_arms, "")
+            let (files, over) = conditioned_reach(&layers, &include_arms, "");
+            overflowed |= over;
+            files
         } else {
             HashMap::new()
         };
+        if overflowed {
+            self.warn_bound(&format!(
+                "INT31-C followed at most {MAX_PATH_CONDITIONS} sets of conditions on the \
+                 `#include`s reaching one header from {}; a header reached only past them was \
+                 not read there",
+                self.display_file()
+            ));
+        }
         for (file, macros) in by_file.iter() {
             if own == *file || !closure.files.contains(file) {
                 continue;
@@ -1518,6 +1586,116 @@ impl Int31C {
         !dead.regions.contains_line(line) && !dead.excluded.get(line).copied().unwrap_or(false)
     }
 
+    /// Whether some build that compiles `line` with the macro states `held`
+    /// fixed escapes every later `#define` and `#undef` of `name` that ends
+    /// a definition there: those in `header` (each the states its arms fix,
+    /// as [`DefinedUnder::overridden_under`] holds them), and the file's own
+    /// between line `after` and `line` in an arm that fixes some state. A
+    /// build escapes one where some state it fixes does not hold:
+    /// `#define SOCKLEN int` followed by `#ifdef B` / `#undef SOCKLEN` leaves
+    /// `SOCKLEN` `int` on a line under `#ifndef B`, and on none under
+    /// `#ifdef B`. One in arms nothing reads ends the definition in no
+    /// build. Past [`MAX_OVERRIDE_CHOICES`] combinations tried, a warning
+    /// names the file and the definition is read as escaping (ADR-0017).
+    ///
+    /// [`DefinedUnder::overridden_under`]: crate::analyze::check_macros::DefinedUnder::overridden_under
+    fn escapes_overrides(
+        &self,
+        name: &str,
+        held: &[(String, bool)],
+        header: &[Vec<(String, bool)>],
+        after: usize,
+        line: usize,
+        source: &str,
+    ) -> bool {
+        let directives = self.name_directives.borrow();
+        let mut overrides: Vec<&[(String, bool)]> = header
+            .iter()
+            .map(Vec::as_slice)
+            .chain(
+                directives
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d.line > after && d.line < line && !d.arms.is_empty())
+                    .map(|d| d.arms.as_slice()),
+            )
+            .collect();
+        overrides.sort();
+        overrides.dedup();
+        let mut tried = 0;
+        let escapes = self.escape_from(held.to_vec(), &overrides, line, source, &mut tried);
+        if tried > MAX_OVERRIDE_CHOICES {
+            self.warn_bound(&format!(
+                "INT31-C tried at most {MAX_OVERRIDE_CHOICES} builds of `{name}` against its \
+                 later conditional `#define`s and `#undef`s in {}; a definition past them was \
+                 read as in force",
+                self.display_file()
+            ));
+        }
+        escapes
+    }
+
+    /// [`Self::escapes_overrides`] from the states `held`, for the
+    /// overrides `rest` still to escape.
+    fn escape_from(
+        &self,
+        held: Vec<(String, bool)>,
+        rest: &[&[(String, bool)]],
+        line: usize,
+        source: &str,
+        tried: &mut usize,
+    ) -> bool {
+        let Some((first, rest)) = rest.split_first() else {
+            return self.compiles_under(&held, line, source);
+        };
+        // An override whose states `held` already contradicts is not taken.
+        if first
+            .iter()
+            .any(|(n, d)| held.iter().any(|(m, e)| m == n && e != d))
+        {
+            return self.escape_from(held, rest, line, source, tried);
+        }
+        for (n, d) in first.iter() {
+            *tried += 1;
+            if *tried > MAX_OVERRIDE_CHOICES {
+                return true;
+            }
+            let next = joined(&held, &[(n.clone(), !d)]);
+            if contradicts(&next) || !self.compiles_under(&next, line, source) {
+                continue;
+            }
+            if self.escape_from(next, rest, line, source, tried) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The scanned file as findings show it: relative to the working
+    /// directory when it is under it.
+    fn display_file(&self) -> String {
+        self.file_path
+            .borrow()
+            .as_deref()
+            .map(|path| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| path.strip_prefix(cwd).ok().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(|| path.to_path_buf())
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Gives `message` as a bound-reached warning, once per file.
+    fn warn_bound(&self, message: &str) {
+        if !self.bound_warned.replace(true) {
+            crate::analyze::containment::bound_reached(message.to_string());
+        }
+    }
+
     /// What the headers the file has included above `line` leave the type
     /// name `name` defined as, in builds that compile the line
     /// ([`Self::header_defines`]): their bodies, and whether some build
@@ -1564,10 +1742,21 @@ impl Int31C {
                     }
                     let covers = !define.left.inherits && !via.at.conditional && nested.is_empty();
                     for body in &define.left.bodies {
-                        let made = define.left.conditions.get(body).is_none_or(|sets| {
-                            sets.iter()
-                                .any(|arms| self.compiles_under(&joined(&path, arms), line, source))
-                        });
+                        let made = match define.left.conditions.get(body) {
+                            None => {
+                                self.escapes_overrides(name, &path, &[], via.at.line, line, source)
+                            }
+                            Some(sites) => sites.iter().any(|site| {
+                                self.escapes_overrides(
+                                    name,
+                                    &joined(&path, &site.arms),
+                                    &site.overridden_under,
+                                    via.at.line,
+                                    line,
+                                    source,
+                                )
+                            }),
+                        };
                         if made {
                             out.push(HeaderReach {
                                 header: define.header.clone(),
@@ -1741,7 +1930,21 @@ impl Int31C {
             .into_iter()
             .flatten()
             .filter(|site| site.at.line < line && same_replacement(&site.body, body))
-            .map(|site| self.reach_in(&site.at, line, source))
+            .map(|site| match self.reach_in(&site.at, line, source) {
+                Reach::Compiles
+                    if !self.escapes_overrides(
+                        name,
+                        &site.at.arms,
+                        &[],
+                        site.at.line,
+                        line,
+                        source,
+                    ) =>
+                {
+                    Reach::Overridden
+                }
+                reach => reach,
+            })
             .max()
             .unwrap_or(Reach::Compiles)
     }
@@ -1815,21 +2018,7 @@ impl Int31C {
         if dropped.is_empty() {
             return;
         }
-        // The file as findings show it: relative to the working directory
-        // when it is under it.
-        let file = self
-            .file_path
-            .borrow()
-            .as_deref()
-            .map(|path| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|cwd| path.strip_prefix(cwd).ok().map(|p| p.to_path_buf()))
-                    .unwrap_or_else(|| path.to_path_buf())
-                    .display()
-                    .to_string()
-            })
-            .unwrap_or_default();
+        let file = self.display_file();
         for (function, names) in dropped {
             let names: Vec<&str> = names.into_iter().collect();
             crate::analyze::containment::bound_reached(format!(
@@ -1857,6 +2046,7 @@ impl Int31C {
                 site.at.line < line
                     && same_replacement(&site.body, body)
                     && self.reach_in(&site.at, line, source) != Reach::Exclusive
+                    && self.escapes_overrides(name, &site.at.arms, &[], site.at.line, line, source)
             })
             .max_by_key(|site| (self.reach_in(&site.at, line, source), site.at.line))
             .map(|site| site.at.line);

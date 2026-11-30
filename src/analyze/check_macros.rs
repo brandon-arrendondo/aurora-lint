@@ -573,14 +573,104 @@ pub struct MacroLeftInForce {
     /// Whether some build leaves the file with none of its definitions of
     /// the name applying, so what the name was before the file stands.
     pub inherits: bool,
-    /// For a body every `#define` of which sits in conditional arms, the
-    /// macro states each one's arms fix
-    /// ([`crate::analyze::dead_regions::arm_assumptions`]): `#ifdef _WIN32`
-    /// / `#define SOCKLEN int` makes `SOCKLEN` `int` only in a build with
-    /// `_WIN32` defined. A body absent here is made in every build that
-    /// reaches its `#define`, or under arms nothing reads.
+    /// For a body no `#define` of which is made in every build that reaches
+    /// the file's end, each of its `#define`s ([`DefinedUnder`]):
+    /// `#ifdef _WIN32` / `#define SOCKLEN int` makes `SOCKLEN` `int` only in
+    /// a build with `_WIN32` defined, and `#define SOCKLEN int` followed by
+    /// `#ifdef B` / `#undef SOCKLEN` leaves it `int` only where `B` is not.
+    /// A body absent here is made in every build that reaches one of its
+    /// `#define`s, or under arms nothing reads.
     #[serde(default)]
-    pub conditions: std::collections::BTreeMap<String, Vec<Vec<(String, bool)>>>,
+    pub conditions: std::collections::BTreeMap<String, Vec<DefinedUnder>>,
+}
+
+/// The builds one `#define` of a body leaves the name standing for it in
+/// at the file's end ([`MacroLeftInForce::conditions`]): those its own arms
+/// admit, less those taking a later `#define` or `#undef` of the name.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DefinedUnder {
+    /// The macro states the `#define`'s arms fix
+    /// ([`crate::analyze::dead_regions::arm_assumptions`]).
+    pub arms: Vec<(String, bool)>,
+    /// For each later `#define` or `#undef` of the name in a conditional
+    /// arm that fixes some state, the states it fixes: a build keeps this
+    /// definition only where, for each, one of them does not hold. One in
+    /// arms nothing reads is not listed, so it does not end the definition
+    /// in any build.
+    pub overridden_under: Vec<Vec<(String, bool)>>,
+}
+
+/// One `#define` or `#undef` of a name ([`name_directives`]).
+#[derive(Debug, Clone)]
+pub struct NameDirective {
+    /// Its start byte.
+    pub byte: usize,
+    /// Its line, from 1.
+    pub line: usize,
+    /// An object-like `#define`'s replacement list, white space collapsed;
+    /// `None` for a function-like `#define` or an `#undef`.
+    pub body: Option<String>,
+    /// The macro states its arms fix
+    /// ([`crate::analyze::dead_regions::arm_assumptions`]).
+    pub arms: Vec<(String, bool)>,
+}
+
+/// Every `#define` (object-like or function-like) and `#undef` under
+/// `root`, by the name it defines or undefines, each name's in file order:
+/// a later one of a name ends an earlier `#define` of it in the builds that
+/// compile it.
+pub fn name_directives(
+    root: &tree_sitter::Node,
+    source: &str,
+) -> HashMap<String, Vec<NameDirective>> {
+    let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or("");
+    let mut out: HashMap<String, Vec<NameDirective>> = HashMap::new();
+    for node in lang_parsing_substrate::query::find_descendants_of_kinds(
+        *root,
+        &["preproc_def", "preproc_function_def", "preproc_call"],
+    ) {
+        let (name, body) = match node.kind() {
+            "preproc_def" => {
+                let Some(name) = node.child_by_field_name("name") else {
+                    continue;
+                };
+                let body = node
+                    .child_by_field_name("value")
+                    .map(|v| text(v).split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
+                (text(name).to_string(), Some(body))
+            }
+            "preproc_function_def" => {
+                let Some(name) = node.child_by_field_name("name") else {
+                    continue;
+                };
+                (text(name).to_string(), None)
+            }
+            _ => {
+                let undefines = node
+                    .child_by_field_name("directive")
+                    .is_some_and(|d| text(d).trim() == "#undef");
+                let Some(argument) = node.child_by_field_name("argument").filter(|_| undefines)
+                else {
+                    continue;
+                };
+                (text(argument).trim().to_string(), None)
+            }
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.entry(name).or_default().push(NameDirective {
+            byte: node.start_byte(),
+            line: node.start_position().row + 1,
+            body,
+            arms: crate::analyze::dead_regions::arm_assumptions(&node, source),
+        });
+    }
+    for directives in out.values_mut() {
+        directives.sort_by_key(|d| d.byte);
+    }
+    out
 }
 
 /// The names `source` leaves defined, at its end, by an object-like
@@ -600,22 +690,7 @@ pub fn type_macros_left_in_force(
         return HashMap::new();
     }
     let timeline = ObjectMacroTimeline::of(source);
-    // Each name's `#define` sites: body, and the states their arms fix.
-    type Site = (String, Vec<(String, bool)>);
-    let mut sites: HashMap<String, Vec<Site>> = HashMap::new();
-    for def in lang_parsing_substrate::query::find_descendants_of_kind(*root, "preproc_def") {
-        let (Some(name), Some(value)) = (
-            def.child_by_field_name("name"),
-            def.child_by_field_name("value"),
-        ) else {
-            continue;
-        };
-        let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or("");
-        sites.entry(text(name).to_string()).or_default().push((
-            text(value).split_whitespace().collect::<Vec<_>>().join(" "),
-            crate::analyze::dead_regions::arm_assumptions(&def, source),
-        ));
-    }
+    let directives = name_directives(root, source);
     timeline
         .names()
         .filter_map(|name| {
@@ -634,19 +709,30 @@ pub fn type_macros_left_in_force(
                     }
                 })
                 .collect();
+            let of_name = directives.get(name).map(Vec::as_slice).unwrap_or_default();
             let conditions = bodies
                 .iter()
                 .filter(|b| !b.is_empty())
                 .filter_map(|body: &String| {
                     let spelled = body.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let arms: Vec<Vec<(String, bool)>> = sites
-                        .get(name)?
+                    let sites: Vec<DefinedUnder> = of_name
                         .iter()
-                        .filter(|(b, _)| *b == spelled)
-                        .map(|(_, arms)| arms.clone())
+                        .enumerate()
+                        .filter(|(_, d)| d.body.as_deref() == Some(spelled.as_str()))
+                        .map(|(i, d)| DefinedUnder {
+                            arms: d.arms.clone(),
+                            overridden_under: of_name[i + 1..]
+                                .iter()
+                                .filter(|later| !later.arms.is_empty())
+                                .map(|later| later.arms.clone())
+                                .collect(),
+                        })
                         .collect();
-                    (!arms.is_empty() && arms.iter().all(|a| !a.is_empty()))
-                        .then(|| (body.clone(), arms))
+                    (!sites.is_empty()
+                        && sites
+                            .iter()
+                            .all(|s| !s.arms.is_empty() || !s.overridden_under.is_empty()))
+                    .then(|| (body.clone(), sites))
                 })
                 .collect();
             Some((

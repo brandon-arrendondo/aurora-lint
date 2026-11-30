@@ -1015,10 +1015,21 @@ pub fn unresolved_project_headers_reached(
     reached
 }
 
-/// One `#include` line of a file: its spelling, between the quotes or angle
-/// brackets, and the macro states its arms fix
+/// One literal `#include` line of a file, and the macro states its arms fix
 /// ([`ProjectContext::include_arms_by_file`]).
-pub type IncludeArms = (String, Vec<(String, bool)>);
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncludeArms {
+    /// Its line, from 1.
+    pub line: usize,
+    /// The header as spelled, between its quotes or angle brackets.
+    pub spelling: String,
+    /// Whether it is spelled `"quoted"`, so it is looked for beside the
+    /// including file first.
+    pub quoted: bool,
+    /// The states its arms fix
+    /// ([`crate::analyze::dead_regions::marked_arm_assumptions`]).
+    pub arms: Vec<(String, bool)>,
+}
 
 /// Cross-file context gathered by pre-scanning additional directories.
 ///
@@ -2063,7 +2074,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 114;
+const PRESCAN_CACHE_FORMAT: u32 = 115;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

@@ -8698,13 +8698,15 @@ fn include_line_arms(root: &Node, source: &str) -> Vec<crate::analyze::context::
                 }
                 let text = path.utf8_text(source.as_bytes()).ok()?;
                 let spelling = text.get(1..text.len().checked_sub(1)?)?.to_string();
-                Some((
+                Some(crate::analyze::context::IncludeArms {
+                    line: include.start_position().row + 1,
                     spelling,
-                    crate::analyze::dead_regions::marked_arm_assumptions(&include, source),
-                ))
+                    quoted: path.kind() == "string_literal",
+                    arms: crate::analyze::dead_regions::marked_arm_assumptions(&include, source),
+                })
             })
             .collect();
-    if lines.iter().all(|(_, arms)| arms.is_empty()) {
+    if lines.iter().all(|line| line.arms.is_empty()) {
         return Vec::new();
     }
     lines

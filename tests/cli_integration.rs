@@ -12850,7 +12850,10 @@ fn int31_header_condition_findings(file: &str, extra: &[&str]) -> Vec<(u64, bool
 /// !defined(Y)`, whatever `X` is. An unresolved `<cfg.h>` above
 /// `"../cfg.h"`, which the search path resolves, could be the line the
 /// header came from, so neither line surely names it; alone, the quoted
-/// line does.
+/// line does. A header's own `#include "cfg.h"` names the cfg.h beside it,
+/// not the a/cfg.h it includes only under `#ifdef Y`. A later `#define` or
+/// `#undef` of a name in a conditional arm, the header's or the file's own,
+/// ends the earlier `#define` in every build that takes the arm.
 #[test]
 fn int31_reads_a_headers_own_conditions() {
     assert_eq!(int31_header_condition_findings("sock.c", &[]), [(6, true)]);
@@ -12862,6 +12865,11 @@ fn int31_reads_a_headers_own_conditions() {
         int31_header_condition_findings("ladder.c", &[]),
         [(9, true)]
     );
+    assert_eq!(
+        int31_header_condition_findings("nest/f.c", &[]),
+        [(7, true)]
+    );
+    assert_eq!(int31_header_condition_findings("over.c", &[]), [(6, true)]);
     let project = fixtures().join("int31_header_conditions");
     let search = project.join("spell/inc/sub");
     let search = ["-I", search.to_str().unwrap()];

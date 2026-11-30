@@ -1095,6 +1095,30 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
             let (w, r) = split_word(rest);
             out.push(Tok::Ident(w.to_string()));
             rest = r;
+            // `__has_include(<x.h>)`, `__has_attribute(...)` and the like
+            // take an operand no expression spells: read the call whole, as
+            // one whose value is not known ([`Parser::unary`]), so that
+            // `0 && __has_include(<x.h>)` is still 0.
+            if w.starts_with("__has_") && rest.trim_start().starts_with('(') {
+                let call = rest.trim_start();
+                let mut depth = 0usize;
+                let end = call.char_indices().find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                })?;
+                out.push(Tok::Op("("));
+                out.push(Tok::Op(")"));
+                rest = &call[end..];
+            }
             continue;
         }
         let op = OPS.iter().find(|op| rest.starts_with(**op))?;
@@ -1678,6 +1702,21 @@ mod tests {
         assert!(ex[5], "? && 0 is 0");
         assert!(!ex[8], "1 || ? is 1");
         assert!(ex[10], "the else of 1 || ?");
+    }
+
+    #[test]
+    fn a_has_include_operand_is_unknown_and_does_not_hide_a_known_one() {
+        let src = "#if !defined(A) && __has_include(<x.h>)\nint a;\n#endif\n\
+                   #if __has_include(\"x.h\") && !defined(A)\nint b;\n#endif\n\
+                   #if defined(A) || __has_attribute(packed)\nint c;\n#else\nint d;\n#endif\n\
+                   #if __has_include_next(<x.h>)\nint e;\n#endif\n";
+        let ex = excluded_lines_under(src, &fixed(&[("A", true)]));
+        assert!(ex[2], "0 && __has_include(...) is 0");
+        assert!(ex[5], "__has_include(...) && 0 is 0");
+        assert!(!ex[8] && ex[10], "1 || __has_attribute(...) is 1");
+        assert!(!ex[13], "__has_include_next(...) alone is unknown");
+        let ex = excluded_lines_under(src, &fixed(&[("A", false)]));
+        assert!(!ex[2] && !ex[5], "1 && ? is unknown");
     }
 
     #[test]

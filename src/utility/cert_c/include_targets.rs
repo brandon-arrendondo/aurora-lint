@@ -25,6 +25,26 @@ pub fn targets_of(
     timeline: &ObjectMacroTimeline,
     include: &IncludeLine,
 ) -> Vec<(String, bool)> {
+    let others: Vec<&IncludeLine> = timeline
+        .includes()
+        .iter()
+        .chain(timeline.dead_includes())
+        .filter(|other| !other.computed && other.line != include.line)
+        .collect();
+    targets_among(layers, file, &others, include)
+}
+
+/// [`targets_of`] for a file read only as its literal `#include` lines:
+/// `others` is every other such line of `file`, in live arms and dead ones,
+/// none computed. A header the scan resolved is read this way, from the
+/// lines the prescan keeps of it
+/// ([`crate::analyze::context::ProjectContext::include_arms_by_file`]).
+pub fn targets_among(
+    layers: &[&HashMap<String, Vec<String>>],
+    file: &str,
+    others: &[&IncludeLine],
+    include: &IncludeLine,
+) -> Vec<(String, bool)> {
     let edges: Vec<&String> = layers
         .iter()
         .filter_map(|edges| edges.get(file))
@@ -43,12 +63,6 @@ pub fn targets_of(
     if spelling.is_empty() {
         return Vec::new();
     }
-    let others: Vec<&IncludeLine> = timeline
-        .includes()
-        .iter()
-        .chain(timeline.dead_includes())
-        .filter(|other| !other.computed && other.line != include.line)
-        .collect();
     let longer: Vec<String> = others
         .iter()
         .map(|other| normalized_spelling(&other.spelling))
