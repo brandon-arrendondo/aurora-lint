@@ -788,6 +788,24 @@ impl IntFacts {
         Some(self.wchar_bits()? / self.get(Fact::CharBits)?)
     }
 
+    /// Whether `sizeof(wchar_t)` exceeds one byte at some conforming width
+    /// the facts allow: exactly when both `wchar_t_bits` and `CHAR_BIT` are
+    /// known, and by the floor otherwise (`docs/configuration.rst`), which
+    /// reports a defect that occurs at some conforming width. An undeclared
+    /// `wchar_t` may be wider than any `CHAR_BIT`, so it may be wider than a
+    /// byte; a declared one is wider than a byte of `CHAR_BIT`'s 8-bit floor
+    /// when it has more than 8 bits.
+    pub fn wchar_may_exceed_a_byte(&self) -> bool {
+        let Some(wchar_bits) = self.wchar_bits() else {
+            return true;
+        };
+        let char_bits = self
+            .get(Fact::CharBits)
+            .or(Fact::CharBits.minimum_bits())
+            .unwrap_or(8);
+        wchar_bits > char_bits
+    }
+
     /// The value of a `<limits.h>` or `<stdint.h>` limit macro when it is
     /// fixed. The exact-width macros (`INT32_MAX`, `UINT8_MAX`, ...) are
     /// fixed always (C11 7.20.2.1); the others when the facts fix the width.
@@ -877,6 +895,23 @@ impl IntFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wchar_t_of_undeclared_width_may_exceed_a_byte() {
+        assert!(IntFacts::ISO.wchar_may_exceed_a_byte());
+        assert!(IntFacts::LP64.wchar_may_exceed_a_byte());
+        assert!(IntFacts::LLP64.wchar_may_exceed_a_byte());
+        let mut one_byte = IntFacts::LP64;
+        one_byte.set(Fact::WcharBits, 8, FactSource::Config);
+        assert!(!one_byte.wchar_may_exceed_a_byte());
+        // CHAR_BIT unknown: its 8-bit floor makes a 16-bit wchar_t two bytes
+        // on some conforming implementation.
+        let mut iso = IntFacts::ISO;
+        iso.set(Fact::WcharBits, 16, FactSource::Config);
+        assert!(iso.wchar_may_exceed_a_byte());
+        iso.set(Fact::CharBits, 16, FactSource::Config);
+        assert!(!iso.wchar_may_exceed_a_byte());
+    }
 
     #[test]
     fn iso_knows_only_the_minimums_and_the_exact_width_types() {

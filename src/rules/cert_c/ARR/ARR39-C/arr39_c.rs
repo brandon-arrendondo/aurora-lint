@@ -259,8 +259,9 @@ impl<'a> OperandTypes<'a> {
     /// declarations leave unknown, or an integer type that may be a single
     /// byte, gives no finding: like [`Self::is_pointer`], this answers only
     /// what the declarations show. So does a struct or union whose
-    /// definition the file does not see, as when its header is missing. A `wchar_t` element steps by
-    /// `sizeof(wchar_t)`, which only a declared `wchar_t_bits` fixes.
+    /// definition the file does not see, as when its header is missing. A
+    /// `wchar_t` element steps by `sizeof(wchar_t)`, more than one byte unless
+    /// the declared widths make it exactly one.
     fn steps_by_elements(&self, operand: &Node) -> bool {
         if let Some(&known) = self.element_steps.borrow().get(&operand.id()) {
             return known;
@@ -429,13 +430,15 @@ impl<'a> OperandTypes<'a> {
     }
 
     /// Whether `operand` names an object its declaration gives `wchar_t`
-    /// elements (`wchar_t *p`, `wchar_t buf[N]`) and the data model makes a
-    /// `wchar_t` wider than a byte. The typer leaves `wchar_t` untyped, since
-    /// its width is a platform fact the integer widths do not carry.
+    /// elements (`wchar_t *p`, `wchar_t buf[N]`) and a `wchar_t` may be
+    /// wider than a byte: a declared width decides exactly, and an undeclared
+    /// one is read at the floor, where some conforming width makes the count
+    /// scale twice. The typer leaves `wchar_t` untyped, since its width is a
+    /// platform fact the integer widths do not carry.
     fn declares_wide_char_elements(&self, operand: &Node) -> bool {
         let operand = Arr39C::unparenthesized(*operand);
         operand.kind() == "identifier"
-            && self.model.wchar_bytes().is_some_and(|bytes| bytes > 1)
+            && self.model.wchar_may_exceed_a_byte()
             && ast_utils::resolve_identifier_declared_type(
                 &operand,
                 ast_utils::get_node_text(&operand, self.source),
