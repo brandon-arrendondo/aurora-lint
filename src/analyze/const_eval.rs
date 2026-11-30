@@ -3330,6 +3330,16 @@ fn try_evaluate_range_uncached(
                 };
             }
 
+            if op_text == "%" {
+                let rr =
+                    try_evaluate_range_inner(&right, source, macros, var_ranges, fmacros, memo)?;
+                return match try_evaluate_range_inner(
+                    &left, source, macros, var_ranges, fmacros, memo,
+                ) {
+                    Some(lr) => lr.rem(&rr),
+                    None => remainder_of_unknown(&left, node, &rr, source),
+                };
+            }
             let lr = try_evaluate_range_inner(&left, source, macros, var_ranges, fmacros, memo)?;
             let rr = try_evaluate_range_inner(&right, source, macros, var_ranges, fmacros, memo)?;
             match op_text {
@@ -3358,7 +3368,12 @@ fn try_evaluate_range_uncached(
             if op_text == "=" {
                 return Some(rr);
             }
-            let lr = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo)?;
+            let Some(lr) = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo)
+            else {
+                return (op_text == "%=")
+                    .then(|| remainder_of_unknown(&left, node, &rr, source))
+                    .flatten();
+            };
             match op_text.as_str() {
                 "+=" => lr.add(&rr),
                 "-=" => lr.sub(&rr),
@@ -3458,6 +3473,54 @@ fn try_evaluate_range_uncached(
         }
         _ => None,
     }
+}
+
+/// The range of `x % c`, or of `x %= c`, when the range of `x` is not known
+/// but `c` is a positive integer constant: the remainder's magnitude is below
+/// the divisor's and it has the sign of the dividend (C11 6.5.5p6, the
+/// quotient truncating toward zero), so it is in `[-(c - 1), c - 1]`, and in
+/// `[0, c - 1]` when the dividend cannot be negative. That holds when `x`
+/// has an unsigned type, or when the operation's type after the usual
+/// arithmetic conversions does (`x % 8u` for an `int x`): `whole` is the `%`
+/// or `%=` expression. A type is read off this file's declarations
+/// ([`expr_type`] with no project tables), so an operand whose type is in a
+/// header the file does not show, or a plain `char`, counts as possibly
+/// negative. A divisor that may be 0 (undefined) or negative, or that is
+/// not one constant, gives no bound.
+///
+/// [`expr_type`]: crate::utility::cert_c::expr_type::expr_type
+fn remainder_of_unknown(
+    dividend: &Node,
+    whole: &Node,
+    divisor: &ValueRange,
+    source: &str,
+) -> Option<ValueRange> {
+    use crate::utility::cert_c::expr_type::{expr_type, TypeEnv};
+    if divisor.min != divisor.max || divisor.min <= 0 {
+        return None;
+    }
+    let bound = divisor.min - 1;
+    let (typedefs, fields, shapes, aliases) = (
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let env = TypeEnv::new(
+        &typedefs,
+        &fields,
+        &shapes,
+        &aliases,
+        crate::utility::cert_c::data_model::IntFacts::ISO,
+    );
+    let unsigned =
+        |n: &Node| expr_type(n, source, &env).and_then(|t| t.is_unsigned()) == Some(true);
+    let min = if unsigned(dividend) || unsigned(whole) {
+        0
+    } else {
+        -bound
+    };
+    Some(ValueRange::new(min, bound))
 }
 
 /// The range a standard library function's return value is confined to by
@@ -6564,6 +6627,62 @@ int f(unsigned long s) { return LINEBITS(s); }
         assert_eq!(not_range("(n & 0xff) | -1", None), None);
         let wide = ValueRange::new(0, i64::MAX);
         assert_eq!(wide.bitor(&wide), Some(wide));
+    }
+
+    /// The range of the last `return` operand in `code`, with no macros and
+    /// no variable ranges: its operands are typed by their declarations.
+    fn returned_range(code: &str) -> Option<ValueRange> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parser::c_language()).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let ret = lang_parsing_substrate::query::find_descendants_of_kind(
+            tree.root_node(),
+            "return_statement",
+        )
+        .into_iter()
+        .max_by_key(|n| n.start_byte())
+        .unwrap();
+        try_evaluate_range(
+            &ret.named_child(0).unwrap(),
+            code,
+            &MacroConstantMap::new(),
+            &VarRangeMap::new(),
+        )
+    }
+
+    /// A remainder by a positive constant is smaller than it in magnitude,
+    /// whatever the dividend, and not negative when the dividend's type or
+    /// the operation's is unsigned.
+    #[test]
+    fn a_remainder_by_a_positive_constant_is_bounded_by_it() {
+        let ret = |decls: &str, expr: &str| {
+            returned_range(&format!("int f({decls}) {{ return {expr}; }}"))
+        };
+        assert_eq!(ret("unsigned x", "x % 8"), Some(ValueRange::new(0, 7)));
+        assert_eq!(ret("int x", "x % 8"), Some(ValueRange::new(-7, 7)));
+        assert_eq!(ret("int x", "x % 8u"), Some(ValueRange::new(0, 7)));
+        assert_eq!(ret("unsigned char x", "x % 8"), Some(ValueRange::new(0, 7)));
+        assert_eq!(
+            ret("unsigned i, int w", "(w * i) % 8"),
+            Some(ValueRange::new(0, 7))
+        );
+        // A dividend of a type this file does not show may be negative.
+        assert_eq!(
+            ret("struct h *p, unsigned i", "(p->w * i) % 8"),
+            Some(ValueRange::new(-7, 7))
+        );
+        assert_eq!(ret("char x", "x % 8"), Some(ValueRange::new(-7, 7)));
+        // No bound by 0 (undefined), a negative constant or a non-constant.
+        assert_eq!(ret("unsigned x", "x % 0"), None);
+        assert_eq!(ret("unsigned x", "x % -8"), None);
+        assert_eq!(ret("unsigned x, unsigned y", "x % y"), None);
+        // A known dividend's range is read before its type: a masked
+        // `int` is not negative.
+        assert_eq!(ret("int x", "(x & 0xff) % 8"), Some(ValueRange::new(0, 7)));
+        // `%=` is bounded the same way.
+        assert_eq!(ret("unsigned x", "x %= 16"), Some(ValueRange::new(0, 15)));
+        assert_eq!(ret("long x", "x %= 16"), Some(ValueRange::new(-15, 15)));
+        assert_eq!(ret("long x", "x %= 0"), None);
     }
 
     // --- Tests for expression_fits_in_signed/unsigned ---
