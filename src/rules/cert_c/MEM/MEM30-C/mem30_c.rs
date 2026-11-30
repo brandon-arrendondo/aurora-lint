@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 BISSELL Homecare, Inc.
 
 use super::super::{CertRule, RuleViolation};
+use crate::analyze::check_macros::ObjectMacroTimeline;
 use crate::analyze::const_eval;
 use crate::analyze::context::ProjectContext;
 use crate::analyze::context::ScopedTable;
@@ -21,7 +22,7 @@ use crate::utility::cert_c::overflow_helpers;
 use lang_parsing_substrate::query;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tree_sitter::Node;
 
 #[derive(Default)]
@@ -1870,6 +1871,9 @@ struct MemoryAnalyzer {
     /// What each function-like macro invoked in this function writes; see
     /// [`MacroWriteTable`].
     macro_writes: RefCell<HashMap<String, MacroWrites>>,
+    /// The file's object-like macros, shared by its functions' walks; see
+    /// [`MacroWriteTable`].
+    object_macros: Arc<OnceLock<ObjectMacroTimeline>>,
 }
 
 /// Whether the lvalue `node` names is reached through a pointer: a `*`
@@ -1974,6 +1978,10 @@ type MacroWrites = Option<(Vec<usize>, Vec<String>)>;
 struct MacroWriteTable<'a> {
     table: &'a HashMap<String, FunctionMacro>,
     cache: &'a RefCell<HashMap<String, MacroWrites>>,
+    /// The file's object-like `#define`s, read the first time a bare
+    /// identifier statement asks.
+    objects: &'a OnceLock<ObjectMacroTimeline>,
+    source: &'a str,
 }
 
 impl MacroWriteTable<'_> {
@@ -1989,6 +1997,9 @@ impl MacroWriteTable<'_> {
                 name,
                 crate::analyze::macro_expand::Live::Any,
             );
+            // Every free identifier of the body counts, function names and
+            // constants included: naming more than the body writes only
+            // forgets more, never records a free.
             let free: Vec<String> = crate::analyze::macro_expand::body_identifiers(&m.body)
                 .into_iter()
                 .filter(|id| !m.params.iter().any(|p| p == id))
@@ -2006,9 +2017,126 @@ impl MacroWriteTable<'_> {
             .insert(name.to_string(), found.clone());
         Some(found)
     }
+
+    /// The identifiers the object-like macros this file defines as `name`
+    /// on `line` (from 1) name: `RETRY;` under `#define RETRY rc = retry()`
+    /// writes `rc`. Empty when the file defines no such macro.
+    fn object_writes(&self, name: &str, line: usize) -> Vec<String> {
+        let timeline = self
+            .objects
+            .get_or_init(|| ObjectMacroTimeline::of(self.source));
+        timeline
+            .in_force(name, line)
+            .bodies
+            .iter()
+            .flat_map(|body| crate::analyze::macro_expand::body_identifiers(body))
+            .filter(|id| id != name)
+            .collect()
+    }
 }
 
-/// `SETRC`, `RETRY2`: a name spelled the way C spells macros.
+/// The object-like macro a bare identifier statement (`RETRY;`) invokes,
+/// when the file defines one of that name.
+fn object_macro_statement<'a>(
+    node: &Node<'a>,
+    source: &str,
+    macros: &MacroWriteTable,
+) -> Option<(String, Vec<String>)> {
+    if node.kind() != "expression_statement" || node.named_child_count() != 1 {
+        return None;
+    }
+    let ident = node.named_child(0).filter(|c| c.kind() == "identifier")?;
+    let name = get_node_text(&ident, source);
+    let writes = macros.object_writes(name, node.start_position().row + 1);
+    (!writes.is_empty()).then(|| (name.to_string(), writes))
+}
+
+/// Whether `n` is a call, or an object-like macro statement, that may run
+/// code which writes through a pointer an earlier call kept. `free` runs
+/// none: the release a test was recorded for is no write to the status.
+fn may_run_caller_code(n: &Node, source: &str, macros: &MacroWriteTable) -> bool {
+    match n.kind() {
+        "call_expression" => n
+            .child_by_field_name("function")
+            .is_none_or(|f| get_node_text(&f, source) != "free"),
+        _ => object_macro_statement(n, source, macros).is_some(),
+    }
+}
+
+/// The call `node` (inside any parens and casts) is an argument of.
+fn enclosing_call<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    let mut n = *node;
+    while let Some(parent) = n.parent() {
+        match parent.kind() {
+            "parenthesized_expression" | "cast_expression" => n = parent,
+            "argument_list" => return parent.parent().filter(|c| c.kind() == "call_expression"),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the value `call` returns may reach anything that outlives the
+/// statement, so may be a pointer it was handed (`int *q = keep(&rc);`). Not
+/// so for a call whose value is discarded (a full expression statement, a
+/// `(void)` cast), or only tested (an `if`, `while` or `switch` condition,
+/// an operand of a comparison, `&&`, `||` or `!`).
+fn call_result_may_carry_pointer(call: &Node, source: &str) -> bool {
+    let mut n = *call;
+    while let Some(parent) = n.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => n = parent,
+            "expression_statement"
+            | "if_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "condition_clause" => return false,
+            "cast_expression" => {
+                return parent
+                    .child_by_field_name("type")
+                    .is_none_or(|t| get_node_text(&t, source).trim() != "void");
+            }
+            "unary_expression" => {
+                return parent
+                    .child_by_field_name("operator")
+                    .is_none_or(|op| get_node_text(&op, source) != "!");
+            }
+            "binary_expression" => {
+                return parent.child_by_field_name("operator").is_none_or(|op| {
+                    !matches!(
+                        get_node_text(&op, source),
+                        "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
+                    )
+                });
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// Whether `node`, inside any parens and casts, is itself an argument of a
+/// call.
+fn is_call_argument(node: &Node) -> bool {
+    let mut n = *node;
+    while let Some(parent) = n.parent() {
+        match parent.kind() {
+            "parenthesized_expression" | "cast_expression" => n = parent,
+            "argument_list" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `SETRC`, `RETRY2`: a name spelled the way C spells macros. An
+/// undefined callee spelled so is read as a macro that may write any of its
+/// arguments; one spelled otherwise (`setrc(rc)` with no declaration in
+/// sight, which could equally be a macro from a header the scan does not
+/// see) is read as a function, which gets its arguments by value. The
+/// spelling only ever widens the writes, so it can drop a recorded free but
+/// never record one.
 fn is_all_caps_name(name: &str) -> bool {
     name.chars().any(|c| c.is_ascii_uppercase())
         && name
@@ -2046,24 +2174,13 @@ fn node_write_sites(
     shadowed: &HashSet<String>,
 ) -> Vec<WriteSite> {
     let site = |target: Option<Node>, by_pointer_arg: bool| {
-        let target = target?;
-        let lv = lvalue_of(&target, source)?;
-        let root = lv.root_var().to_string();
-        let binding = if shadowed.contains(&root) {
-            root_identifier(&target).and_then(|ident| binding_of(&ident, source))
-        } else {
-            None
-        };
-        let within = (by_pointer_arg && target.kind() != "identifier").then(|| lv.clone());
-        Some(WriteSite {
-            root,
-            write: IndexedWrite {
-                byte: node.start_byte(),
-                by_pointer_arg,
-                binding,
-                within,
-            },
-        })
+        write_site_at(
+            &target?,
+            node.start_byte(),
+            by_pointer_arg,
+            source,
+            shadowed,
+        )
     };
     match node.kind() {
         "assignment_expression" => site(node.child_by_field_name("left"), false)
@@ -2125,8 +2242,51 @@ fn node_write_sites(
             }
             out
         }
+        "expression_statement" => object_macro_statement(node, source, macros)
+            .map(|(_, written)| {
+                written
+                    .into_iter()
+                    .map(|name| WriteSite {
+                        root: name,
+                        write: IndexedWrite {
+                            byte: node.start_byte(),
+                            by_pointer_arg: false,
+                            binding: None,
+                            within: None,
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// A write at `byte` to the storage `target` names (see [`WriteSite`]).
+fn write_site_at(
+    target: &Node,
+    byte: usize,
+    by_pointer_arg: bool,
+    source: &str,
+    shadowed: &HashSet<String>,
+) -> Option<WriteSite> {
+    let lv = lvalue_of(target, source)?;
+    let root = lv.root_var().to_string();
+    let binding = if shadowed.contains(&root) {
+        root_identifier(target).and_then(|ident| binding_of(&ident, source))
+    } else {
+        None
+    };
+    let within = (by_pointer_arg && target.kind() != "identifier").then(|| lv.clone());
+    Some(WriteSite {
+        root,
+        write: IndexedWrite {
+            byte,
+            by_pointer_arg,
+            binding,
+            within,
+        },
+    })
 }
 
 /// The names a function's parameters and declarations declare more than
@@ -2167,10 +2327,23 @@ fn shadowed_names(function: &Node, source: &str) -> HashSet<String> {
 #[derive(Default)]
 struct WriteIndex {
     by_root: HashMap<String, Vec<IndexedWrite>>,
-    /// Variables whose address the function takes (`&rc`, `&s.rc`)
-    /// anywhere: a pointer made before a test can change the value after it
-    /// without naming it.
+    /// Variables whose address the function keeps (`q = &rc`, `&s.rc` in an
+    /// initializer, `q = keep(&rc)`) anywhere: a pointer made before a test
+    /// can change the value after it without naming it.
     address_taken: HashSet<String>,
+    /// Pointers the function copies (`int *q = rc;`, `q = s->next`)
+    /// anywhere, or hands to a call whose value it keeps: what they point
+    /// to may change through the copy, unseen, wherever it was made.
+    copied: HashMap<String, Vec<IndexedWrite>>,
+    /// Storage a call was handed a pointer to (`reg(&rc)`, `setup(&c, s)`)
+    /// with the call's value discarded or only tested: the callee may have
+    /// kept the pointer, so from that call on (from the start of a loop or
+    /// backward `goto` around it) every call may change what it points to.
+    /// `byte` is where that starts.
+    escaped: HashMap<String, Vec<IndexedWrite>>,
+    /// Where each call and each object-like macro statement starts, in
+    /// order: a call [`Self::escaped`] storage may change.
+    calls: Vec<usize>,
     /// From each label a later `goto` returns to, to the end of the last
     /// such `goto`: a loop by another name.
     back_edges: Vec<std::ops::Range<usize>>,
@@ -2183,6 +2356,9 @@ impl WriteIndex {
         let shadowed = shadowed_names(node, source);
         let mut by_root: HashMap<String, Vec<IndexedWrite>> = HashMap::new();
         let mut address_taken = HashSet::new();
+        let mut copied: HashMap<String, Vec<IndexedWrite>> = HashMap::new();
+        let mut escapes: Vec<(WriteSite, Node)> = Vec::new();
+        let mut calls = Vec::new();
         let mut labels: HashMap<String, usize> = HashMap::new();
         let mut gotos: Vec<(String, usize, usize)> = Vec::new();
         let mut pending = vec![*node];
@@ -2190,8 +2366,16 @@ impl WriteIndex {
             for site in node_write_sites(&n, source, macros, &shadowed) {
                 by_root.entry(site.root).or_default().push(site.write);
             }
-            if let Some(lv) = address_of_operand(&n).and_then(|a| lvalue_of(&a, source)) {
-                address_taken.insert(lv.root_var().to_string());
+            Self::note_pointer_flow(
+                &n,
+                source,
+                &shadowed,
+                &mut address_taken,
+                &mut copied,
+                &mut escapes,
+            );
+            if may_run_caller_code(&n, source, macros) {
+                calls.push(n.start_byte());
             }
             match n.kind() {
                 "labeled_statement" => {
@@ -2224,12 +2408,90 @@ impl WriteIndex {
                 }
             }
         }
-        WriteIndex {
+        calls.sort_unstable();
+        let mut index = WriteIndex {
             by_root,
             address_taken,
+            copied,
+            escaped: HashMap::new(),
+            calls,
             back_edges: back_edges.into_iter().map(|(s, e)| s..e).collect(),
             shadowed,
+        };
+        for (mut site, call) in escapes {
+            let loops = enclosing_loop_spans(Some(call), &index);
+            site.write.byte = loops
+                .iter()
+                .map(|span| span.start)
+                .fold(call.start_byte(), usize::min);
+            index.escaped.entry(site.root).or_default().push(site.write);
         }
+        index
+    }
+
+    /// Where `n` hands a pointer on: `&x` anywhere but straight to a call
+    /// keeps `x`'s address; a pointer copied into a variable keeps what it
+    /// points to; `&x` or a pointer handed to a call escapes to the callee,
+    /// which may keep it, and through the call's value when that is kept.
+    fn note_pointer_flow<'t>(
+        n: &Node<'t>,
+        source: &str,
+        shadowed: &HashSet<String>,
+        address_taken: &mut HashSet<String>,
+        copied: &mut HashMap<String, Vec<IndexedWrite>>,
+        escapes: &mut Vec<(WriteSite, Node<'t>)>,
+    ) {
+        let at = n.start_byte();
+        if let Some(operand) = address_of_operand(n) {
+            let Some(lv) = lvalue_of(&operand, source) else {
+                return;
+            };
+            match enclosing_call(n) {
+                Some(call) if !call_result_may_carry_pointer(&call, source) => {
+                    let operand = unwrap_parens_and_casts(&operand);
+                    escapes.extend(write_site_at(&operand, at, false, source, shadowed).map(
+                        |mut site| {
+                            site.write.within =
+                                (operand.kind() != "identifier").then(|| lv.clone());
+                            (site, call)
+                        },
+                    ));
+                }
+                _ => {
+                    address_taken.insert(lv.root_var().to_string());
+                }
+            }
+            return;
+        }
+        let value = match n.kind() {
+            "init_declarator" => n.child_by_field_name("value"),
+            "assignment_expression" => n.child_by_field_name("right"),
+            _ => None,
+        };
+        if let Some(value) = value.map(|v| unwrap_parens_and_casts(&v)) {
+            if is_variable_or_field_chain(&value) {
+                if let Some(site) = write_site_at(&value, at, true, source, shadowed) {
+                    copied.entry(site.root).or_default().push(site.write);
+                }
+            }
+            return;
+        }
+        if !is_call_argument(n) || !is_variable_or_field_chain(n) {
+            return;
+        }
+        let Some(call) = enclosing_call(n) else {
+            return;
+        };
+        let Some(site) = write_site_at(n, at, true, source, shadowed) else {
+            return;
+        };
+        if call_result_may_carry_pointer(&call, source) {
+            copied
+                .entry(site.root.clone())
+                .or_default()
+                .push(site.write.clone());
+        }
+        escapes.push((site, call));
     }
 
     /// Whether a site starting inside `span` may change the value `pred`
@@ -2243,14 +2505,42 @@ impl WriteIndex {
             .iter()
             .take_while(|w| w.byte < span.end)
             .any(|w| write_may_change(w, pred))
+            || self.escaped_changes_within(pred, span)
+    }
+
+    /// Whether a call inside `span` may change what `pred` tests through a
+    /// pointer an earlier call kept (see [`Self::escaped`]).
+    fn escaped_changes_within(&self, pred: &EqPred, span: std::ops::Range<usize>) -> bool {
+        let Some(escapes) = self.escaped.get(pred.lv.root_var()) else {
+            return false;
+        };
+        escapes
+            .iter()
+            .filter(|e| write_may_change(e, pred))
+            .any(|e| {
+                let start = span.start.max(e.byte);
+                let first = self.calls.partition_point(|&c| c < start);
+                self.calls.get(first).is_some_and(|&c| c < span.end)
+            })
+    }
+
+    /// Whether the call or object-like macro statement starting at `at` may
+    /// change what `pred` tests through a pointer an earlier call kept.
+    fn escaped_changes_at(&self, pred: &EqPred, at: usize) -> bool {
+        self.calls.binary_search(&at).is_ok() && self.escaped_changes_within(pred, at..at + 1)
     }
 
     /// Whether a free may be recorded under `pred` at all: it tests a
     /// parameter or a non-`static` local (anything else a call can change
-    /// unseen) whose address the function never takes (a pointer to it
-    /// can).
+    /// unseen) whose address the function never keeps, through a pointer
+    /// the function never copies (a pointer to it can change it).
     fn can_record(&self, pred: &EqPred) -> bool {
-        pred.decl.is_some() && !self.address_taken.contains(pred.lv.root_var())
+        pred.decl.is_some()
+            && !self.address_taken.contains(pred.lv.root_var())
+            && !self
+                .copied
+                .get(pred.lv.root_var())
+                .is_some_and(|copies| copies.iter().any(|w| write_may_change(w, pred)))
     }
 }
 
@@ -2342,6 +2632,7 @@ impl MemoryAnalyzer {
             macro_constants,
             write_index: WriteIndex::default(),
             macro_writes: RefCell::new(HashMap::new()),
+            object_macros: Arc::new(OnceLock::new()),
         }
     }
 
@@ -2366,6 +2657,7 @@ impl MemoryAnalyzer {
                 self.typedef_types.clone(),
                 self.macro_constants.clone(),
             );
+            func_analyzer.object_macros = Arc::clone(&self.object_macros);
             func_analyzer.analyze_function(node, source, violations);
             return; // Don't recurse further - function handled completely
         }
@@ -2376,10 +2668,12 @@ impl MemoryAnalyzer {
         }
     }
 
-    fn macro_write_table(&self) -> MacroWriteTable<'_> {
+    fn macro_write_table<'s>(&'s self, source: &'s str) -> MacroWriteTable<'s> {
         MacroWriteTable {
             table: &self.function_macros,
             cache: &self.macro_writes,
+            objects: &self.object_macros,
+            source,
         }
     }
 
@@ -2388,7 +2682,7 @@ impl MemoryAnalyzer {
         // Identify union-typed locals/params first so member-aliasing on free is
         // restricted to genuine unions (not struct fields). See an earlier fix.
         self.collect_union_typed_vars(node, source);
-        self.write_index = WriteIndex::of(node, source, &self.macro_write_table());
+        self.write_index = WriteIndex::of(node, source, &self.macro_write_table(source));
         self.analyze_function_body(node, source, violations);
     }
 
@@ -2680,13 +2974,7 @@ impl MemoryAnalyzer {
             match frame {
                 Frame::Visit(n) => {
                     if !self.freed_under.is_empty() {
-                        let sites = node_write_sites(
-                            &n,
-                            source,
-                            &self.macro_write_table(),
-                            &self.write_index.shadowed,
-                        );
-                        self.forget_preds_changed_by(&sites);
+                        self.forget_preds_changed_at(&n, source);
                     }
                     match n.kind() {
                         "if_statement" => {
@@ -3095,10 +3383,10 @@ impl MemoryAnalyzer {
         // changes `rc` carries the change to the next test through the back
         // edge (a backward `goto` too), so nothing on `rc` is recorded at
         // all. Nor is a test of anything but a parameter or non-`static`
-        // local whose address the function never takes: a global, a static,
-        // or a variable a pointer can reach changes where the walk does not
-        // see it. Each arm is read only when it freed something of its own:
-        // most `if`s record nothing.
+        // local whose address the function never keeps beyond a call: a
+        // global, a static, or a variable a pointer can reach changes where
+        // the walk does not see it. Each arm is read only when it freed
+        // something of its own: most `if`s record nothing.
         let newly_freed = |arm: &BranchState, other: &BranchState| -> Vec<LValue> {
             arm.freed_vars
                 .iter()
@@ -3276,14 +3564,22 @@ impl MemoryAnalyzer {
         }
     }
 
-    /// Forget every predicate a free was recorded under that one of `sites`
-    /// may change: the free is then unconditional again.
-    fn forget_preds_changed_by(&mut self, sites: &[WriteSite]) {
-        if sites.is_empty() {
-            return;
-        }
+    /// Forget every predicate a free was recorded under that `n` itself may
+    /// change: a write it is, or a call that may write through a pointer an
+    /// earlier call kept. The free is then unconditional again.
+    fn forget_preds_changed_at(&mut self, n: &Node, source: &str) {
+        let sites = node_write_sites(
+            n,
+            source,
+            &self.macro_write_table(source),
+            &self.write_index.shadowed,
+        );
+        let index = &self.write_index;
+        let at = n.start_byte();
         for under in self.freed_under.values_mut() {
-            under.retain(|p| !sites.iter().any(|site| site.changes(p)));
+            under.retain(|p| {
+                !sites.iter().any(|site| site.changes(p)) && !index.escaped_changes_at(p, at)
+            });
         }
         self.freed_under.retain(|_, under| !under.is_empty());
     }

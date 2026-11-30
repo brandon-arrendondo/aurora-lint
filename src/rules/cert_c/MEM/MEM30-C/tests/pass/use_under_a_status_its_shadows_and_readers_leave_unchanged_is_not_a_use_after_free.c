@@ -7,7 +7,10 @@
  * that it is, with nothing in between able to change the tested status: a
  * write to an inner block's own `int rc` is a write to another variable, a
  * macro that only reads `rc` leaves it as it was, a forward `goto` is no
- * loop, and freeing one member through `rep` leaves `rep->type` alone.
+ * loop, and freeing one member through `rep` leaves `rep->type` alone. A
+ * callee handed `&rc` in a test before the free may have kept the pointer,
+ * but no call that could write through it comes between the arm's last
+ * store of the status and the use.
  */
 
 #include <stdlib.h>
@@ -24,6 +27,8 @@ struct reply {
     int *v;
 };
 
+int append(struct obj **pp, int *rc);
+int insert(struct obj *p);
 void report(int rc);
 void work(void);
 void use(int a);
@@ -86,5 +91,18 @@ void member_freed_under_the_type_beside_it(struct reply *rep) {
     }
     if (rep->type == 2) {
         use(rep->v[0]);
+    }
+}
+
+void status_address_handed_to_a_call_before_the_free(struct obj *p, int x) {
+    int rc = RC_OK;
+    if (append(&p, &rc)) {
+        if (insert(p)) {
+            free(p);
+            rc = 7;
+        }
+    }
+    if (rc == RC_OK) {
+        use(p->a);
     }
 }
