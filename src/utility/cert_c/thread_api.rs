@@ -35,6 +35,7 @@ use crate::analyze::context::ScopedTable;
 use crate::analyze::dead_regions::DeadRegions;
 use crate::analyze::function_summary::FunctionSummary;
 use crate::analyze::points_to::{lvalue_of, LValue};
+use crate::analyze::source_identity::SourceIdentity;
 use crate::settings::threads::{
     declared, Blocking, Profile, Role, ThreadDeclarations, ThreadOp, ThreadOpKind, ThreadTypeKind,
 };
@@ -45,7 +46,10 @@ use crate::utility::cert_c::ast_utils::{
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::pp_tokens;
 use lang_parsing_substrate::query;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 use tree_sitter::Node;
 
 use ThreadOpKind as K;
@@ -808,40 +812,206 @@ fn defined_elsewhere(project: &ProjectFunctions, name: &str) -> bool {
 /// declares the library's function. File-scope declarations only, through
 /// preprocessor groups, never into a body. A macro of that name in force
 /// at `node` is the project's own definition too ([`macro_replaces`]).
+///
+/// What the file defines is read once per text ([`FileDefinitions`]); a
+/// call asks a table, not the tree.
 fn file_defines(node: &Node, name: &str, source: &str) -> bool {
     let mut root = *node;
     while let Some(parent) = root.parent() {
         root = parent;
     }
-    if macro_replaces(&root, node, name, source) {
-        return true;
+    let file = FileDefinitions::of(&root, source);
+    file.macro_replaces(&root, node, name, source) || file.functions.contains(name)
+}
+
+/// The definitions of one file that [`file_defines`] asks about: the
+/// functions it defines at file scope, and the macro directives
+/// [`macro_replaces`] reads, built from the text and its tree on the first
+/// question and kept per thread ([`FILE_DEFINITIONS`]).
+struct FileDefinitions {
+    /// Each name a file-scope `function_definition`'s declarator, or a
+    /// file-scope `static` declaration, declares as a function
+    /// ([`declares_function`]), through preprocessor groups.
+    functions: HashSet<String>,
+    /// Whether the text names each name asked about right after a
+    /// `define` ([`named_after_define`]).
+    named: RefCell<HashMap<String, bool>>,
+    /// The directives, built on the first name the text names after a
+    /// `define`.
+    directives: OnceCell<MacroDirectives>,
+}
+
+/// The `#define`s and `#undef`s of one file, by name, in the order
+/// [`macro_replaces`] reads them.
+struct MacroDirectives {
+    /// For each directive in tree order, the greatest start byte of it
+    /// and every one before it: the first directive at or after a node is
+    /// where a reading in tree order stops.
+    reach: Vec<usize>,
+    /// For each name, the live directives that decide whether a macro of
+    /// that name is in force after them, by index in tree order: `true`
+    /// after a `#define` that replaces the name, `false` after one whose
+    /// replacement names itself and after an `#undef`.
+    by_name: HashMap<String, Vec<(usize, bool)>>,
+    /// [`collect_conditional_macro_names`] of the text.
+    conditional: HashSet<String>,
+}
+
+/// Texts [`FILE_DEFINITIONS`] keeps before it drops the oldest.
+const FILE_DEFINITIONS_KEPT: usize = 4;
+
+thread_local! {
+    /// The [`FileDefinitions`] of the texts read last on this thread, each
+    /// with its text's [`SourceIdentity`]: a reparse or another file can
+    /// reuse a buffer's address.
+    static FILE_DEFINITIONS: RefCell<Vec<(SourceIdentity, Rc<FileDefinitions>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a [`FileDefinitions`] table and a
+    /// [`MacroDirectives`] table.
+    static DEFINITION_BUILDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl FileDefinitions {
+    /// The definitions of the file `root` was parsed from, built on the
+    /// first question about its text.
+    fn of(root: &Node, source: &str) -> Rc<FileDefinitions> {
+        if let Some(found) = FILE_DEFINITIONS.with(|kept| {
+            kept.borrow()
+                .iter()
+                .find(|(text, _)| text.is(source))
+                .map(|(_, f)| f.clone())
+        }) {
+            return found;
+        }
+        let built = Rc::new(Self::build(root, source));
+        FILE_DEFINITIONS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.len() >= FILE_DEFINITIONS_KEPT {
+                kept.remove(0);
+            }
+            kept.push((SourceIdentity::of(source), built.clone()));
+        });
+        built
     }
-    let mut stack = vec![root];
-    while let Some(scope) = stack.pop() {
-        for child in scope.child_nodes() {
-            match child.kind() {
-                "function_definition"
-                    if child
-                        .child_by_field_name("declarator")
-                        .is_some_and(|d| declares_function(&d, name, source)) =>
-                {
-                    return true;
-                }
-                "declaration"
-                    if declares_function(&child, name, source)
-                        && child.child_nodes().any(|c| {
+
+    fn build(root: &Node, source: &str) -> FileDefinitions {
+        #[cfg(test)]
+        DEFINITION_BUILDS.with(|n| n.set((n.get().0 + 1, n.get().1)));
+        let mut functions = HashSet::new();
+        let mut stack = vec![*root];
+        while let Some(scope) = stack.pop() {
+            for child in scope.child_nodes() {
+                match child.kind() {
+                    "function_definition" => {
+                        if let Some(declarator) = child.child_by_field_name("declarator") {
+                            functions.extend(
+                                function_names(&declarator, source)
+                                    .into_iter()
+                                    .map(String::from),
+                            );
+                        }
+                    }
+                    "declaration"
+                        if child.child_nodes().any(|c| {
                             c.kind() == "storage_class_specifier"
                                 && get_node_text(&c, source).trim() == "static"
                         }) =>
-                {
-                    return true;
+                    {
+                        functions
+                            .extend(function_names(&child, source).into_iter().map(String::from));
+                    }
+                    kind if kind.starts_with("preproc_") => stack.push(child),
+                    _ => {}
                 }
-                kind if kind.starts_with("preproc_") => stack.push(child),
-                _ => {}
             }
         }
+        FileDefinitions {
+            functions,
+            named: RefCell::new(HashMap::new()),
+            directives: OnceCell::new(),
+        }
     }
-    false
+
+    /// [`macro_replaces`], from this file's tables.
+    fn macro_replaces(&self, root: &Node, node: &Node, name: &str, source: &str) -> bool {
+        let named = *self
+            .named
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(|| named_after_define(name, source));
+        if !named {
+            return false;
+        }
+        let directives = self
+            .directives
+            .get_or_init(|| MacroDirectives::build(root, source));
+        let Some(decisions) = directives.by_name.get(name) else {
+            return false;
+        };
+        let before = directives
+            .reach
+            .partition_point(|&reach| reach < node.start_byte());
+        let decided = decisions.partition_point(|&(at, _)| at < before);
+        decided > 0 && decisions[decided - 1].1 && !directives.conditional.contains(name)
+    }
+}
+
+impl MacroDirectives {
+    fn build(root: &Node, source: &str) -> MacroDirectives {
+        #[cfg(test)]
+        DEFINITION_BUILDS.with(|n| n.set((n.get().0, n.get().1 + 1)));
+        let dead = DeadRegions::of(source);
+        let mut reach = Vec::new();
+        let mut by_name: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+        for (at, directive) in query::find_descendants_of_kinds(
+            *root,
+            &["preproc_def", "preproc_function_def", "preproc_call"],
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let start = directive.start_byte();
+            reach.push(reach.last().map_or(start, |&r: &usize| r.max(start)));
+            if dead.contains_node(&directive) {
+                continue;
+            }
+            if directive.kind() == "preproc_call" {
+                let undefines = directive
+                    .child_by_field_name("directive")
+                    .is_some_and(|d| get_node_text(&d, source).trim() == "#undef");
+                if let Some(argument) = directive
+                    .child_by_field_name("argument")
+                    .filter(|_| undefines)
+                {
+                    let name = get_node_text(&argument, source).trim();
+                    by_name
+                        .entry(name.to_string())
+                        .or_default()
+                        .push((at, false));
+                }
+                continue;
+            }
+            if let Some(define) = pp_tokens::define_at(&directive, source) {
+                let replaces = !define
+                    .tokens()
+                    .iter()
+                    .any(|t| t.kind == pp_tokens::PpKind::Identifier && t.text == define.name);
+                by_name
+                    .entry(define.name.to_string())
+                    .or_default()
+                    .push((at, replaces));
+            }
+        }
+        MacroDirectives {
+            reach,
+            by_name,
+            conditional: collect_conditional_macro_names(source),
+        }
+    }
 }
 
 /// Whether a macro named `name`, `#define`d in this file before `node` and
@@ -859,17 +1029,13 @@ fn file_defines(node: &Node, name: &str, source: &str) -> bool {
 /// not when the file defines the name only inside a live `#if`/`#ifdef` arm
 /// ([`collect_conditional_macro_names`]), since a build without that arm
 /// calls the library function.
+///
+/// [`FileDefinitions::macro_replaces`] answers it from tables read once
+/// per text; this reading, every directive before `node` in tree order, is
+/// the one they reproduce.
+#[cfg(test)]
 fn macro_replaces(root: &Node, node: &Node, name: &str, source: &str) -> bool {
-    // Most files never define the name: settle that from the text before
-    // walking the tree for directives. White space and line continuations
-    // may separate `define` from the name.
-    let named_after_define = source.match_indices("define").any(|(at, _)| {
-        let rest = source[at + "define".len()..]
-            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\\');
-        rest.strip_prefix(name)
-            .is_some_and(|after| !after.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
-    });
-    if !named_after_define {
+    if !named_after_define(name, source) {
         return false;
     }
     let dead = DeadRegions::of(source);
@@ -908,6 +1074,19 @@ fn macro_replaces(root: &Node, node: &Node, name: &str, source: &str) -> bool {
     replaces && !collect_conditional_macro_names(source).contains(name)
 }
 
+/// Whether `source` spells `name` right after a `define`, the text's
+/// answer to whether the file can define a macro of that name. Most files
+/// never do, which settles [`macro_replaces`] without the tree. White space
+/// and line continuations may separate `define` from the name.
+fn named_after_define(name: &str, source: &str) -> bool {
+    source.match_indices("define").any(|(at, _)| {
+        let rest = source[at + "define".len()..]
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\\');
+        rest.strip_prefix(name)
+            .is_some_and(|after| !after.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+    })
+}
+
 /// The function `call` (a `call_expression`) calls, by name: its callee
 /// when that is a plain identifier resolving to a function, not to a local,
 /// a parameter or a file-scope function pointer (ADR-0006). `None` for a
@@ -931,6 +1110,25 @@ fn names_a_function(callee: &Node, name: &str, source: &str) -> bool {
         Some(IdentifierBinding::Local(_) | IdentifierBinding::Parameter(_)) => false,
         Some(IdentifierBinding::Global(decl)) => declares_function(&decl, name, source),
     }
+}
+
+/// Every name `decl` declares as a function, in the sense of
+/// [`declares_function`]: the `identifier` a `function_declarator` within
+/// it names directly.
+fn function_names<'s>(decl: &Node, source: &'s str) -> Vec<&'s str> {
+    let mut names = Vec::new();
+    let mut stack = vec![*decl];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_declarator" {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                if inner.kind() == "identifier" {
+                    names.push(get_node_text(&inner, source));
+                }
+            }
+        }
+        stack.extend(node.child_nodes());
+    }
+    names
 }
 
 /// Whether `decl` declares `name` as a function: a declarator that is
@@ -1277,5 +1475,192 @@ mod tests {
         let tree = parse(source);
         let calls = query::find_descendants_of_kind(tree.root_node(), "call_expression");
         assert!(calls.iter().all(|c| thread_op(c, source, None).is_none()));
+    }
+
+    /// [`file_defines`] as it read before its tables: every file-scope item
+    /// and every directive before the call, at each question.
+    fn file_defines_by_walk(node: &Node, name: &str, source: &str) -> bool {
+        let mut root = *node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        if macro_replaces(&root, node, name, source) {
+            return true;
+        }
+        let mut stack = vec![root];
+        while let Some(scope) = stack.pop() {
+            for child in scope.child_nodes() {
+                match child.kind() {
+                    "function_definition"
+                        if child
+                            .child_by_field_name("declarator")
+                            .is_some_and(|d| declares_function(&d, name, source)) =>
+                    {
+                        return true;
+                    }
+                    "declaration"
+                        if declares_function(&child, name, source)
+                            && child.child_nodes().any(|c| {
+                                c.kind() == "storage_class_specifier"
+                                    && get_node_text(&c, source).trim() == "static"
+                            }) =>
+                    {
+                        return true;
+                    }
+                    kind if kind.starts_with("preproc_") => stack.push(child),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// For every call of `source` and every identifier, the tables answer
+    /// as the walk does; `questions` counts the calls asked about.
+    fn assert_tables_agree_with_the_walk(source: &str) -> usize {
+        let tree = parse(source);
+        let root = tree.root_node();
+        let names: HashSet<&str> = query::find_descendants_of_kind(root, "identifier")
+            .iter()
+            .map(|n| get_node_text(n, source))
+            .collect();
+        let calls = query::find_descendants_of_kind(root, "call_expression");
+        for call in &calls {
+            let callee = call
+                .child_by_field_name("function")
+                .map(|f| get_node_text(&f, source));
+            for name in names.iter().copied().chain(callee) {
+                assert_eq!(
+                    file_defines(call, name, source),
+                    file_defines_by_walk(call, name, source),
+                    "`{name}` at byte {} of:\n{source}",
+                    call.start_byte()
+                );
+            }
+        }
+        calls.len()
+    }
+
+    #[test]
+    fn the_tables_answer_as_the_walk_does_on_definitions_and_directives() {
+        let source = "\
+#define take(x) mine(x)\n\
+#define keep(x) (n++, keep(x))\n\
+#ifdef SOME_PORT\n\
+#define maybe(x) mine(x)\n\
+#endif\n\
+#if 0\n\
+#define never(x) mine(x)\n\
+#endif\n\
+static int own(void);\n\
+int proto(void);\n\
+#ifdef HAVE_IT\n\
+int shim(int a) { return a; }\n\
+#endif\n\
+void outer(int param(void)) { take(1); keep(2); maybe(3); never(4); own(); proto(); shim(5); later(6); }\n\
+#undef take\n\
+#define later(x) mine(x)\n\
+void after(void) { take(1); later(6); own(); }\n\
+# define \\\n spaced(x) mine(x)\n\
+void last(void) { spaced(1); take(2); }\n";
+        assert!(assert_tables_agree_with_the_walk(source) >= 10);
+        // And the walk itself reads these as the comments of
+        // `file_defines` say.
+        let tree = parse(source);
+        let calls = query::find_descendants_of_kind(tree.root_node(), "call_expression");
+        let callee = |c: &Node| {
+            get_node_text(&c.child_by_field_name("function").unwrap(), source).to_string()
+        };
+        let defined: Vec<(String, bool)> = calls
+            .iter()
+            .map(|c| (callee(c), file_defines(c, &callee(c), source)))
+            .collect();
+        let expect = [
+            ("take", true),
+            ("keep", false),
+            ("maybe", false),
+            ("never", false),
+            ("own", true),
+            ("proto", false),
+            ("shim", true),
+            ("later", false),
+            ("take", false),
+            ("later", true),
+            ("own", true),
+            ("spaced", true),
+            ("take", false),
+        ];
+        let expect: Vec<(String, bool)> = expect.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+        assert_eq!(defined, expect);
+    }
+
+    /// The tables answer as the walk does for every call in every rule
+    /// fixture. Slow in a debug build; run with `--ignored` after changing
+    /// [`FileDefinitions`].
+    #[test]
+    #[ignore]
+    fn the_tables_answer_as_the_walk_does_on_every_fixture() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        let mut pending = vec![root];
+        let (mut files, mut calls) = (0, 0);
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if crate::files::is_c_file(&path) {
+                    let Ok(code) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    calls += assert_tables_agree_with_the_walk(&code);
+                    files += 1;
+                }
+            }
+        }
+        assert!(files > 1000, "only {files} fixtures found");
+        assert!(calls > 10_000, "only {calls} calls asked about");
+    }
+
+    /// A file's definitions and directives are read once however many
+    /// calls ask about them: on the walk, each of 300 library calls read
+    /// every file-scope item and every directive again.
+    #[test]
+    fn a_file_is_read_once_for_every_library_call() {
+        let mut source = String::from("#define wrap(x) mine(x)\n#include <stdio.h>\n");
+        for k in 0..100 {
+            source.push_str(&format!("static int helper{k}(void) {{ return {k}; }}\n"));
+        }
+        source.push_str("void run(void) {\n");
+        for k in 0..100 {
+            source.push_str(&format!("  puts(\"x\"); wrap({k}); helper{k}();\n"));
+        }
+        source.push_str("}\n");
+        let tree = parse(&source);
+        FILE_DEFINITIONS.with(|kept| kept.borrow_mut().clear());
+        DEFINITION_BUILDS.with(|n| n.set((0, 0)));
+        let calls = query::find_descendants_of_kind(tree.root_node(), "call_expression");
+        let library: Vec<_> = calls
+            .iter()
+            .filter_map(|c| library_call(c, &source, None))
+            .collect();
+        assert_eq!(calls.len(), 300);
+        assert_eq!(library.len(), 100);
+        assert!(library.iter().all(|name| *name == "puts"));
+        assert_eq!(DEFINITION_BUILDS.with(|n| n.get()), (1, 1));
+    }
+
+    /// The tables answer for the text and not the buffer: another text in
+    /// a buffer of the same address and length is read afresh.
+    #[test]
+    fn the_tables_answer_for_the_text_and_not_the_buffer() {
+        let first = String::from("int mine(void) { return 0; }\nvoid f(void) { mine(); }\n");
+        let tree = parse(&first);
+        let call = query::find_descendants_of_kind(tree.root_node(), "call_expression")[0];
+        assert!(library_call(&call, &first, None).is_none());
+        let mut second = first;
+        second.replace_range(4..8, "ours");
+        let tree = parse(&second);
+        let call = query::find_descendants_of_kind(tree.root_node(), "call_expression")[0];
+        assert_eq!(library_call(&call, &second, None), Some("mine"));
     }
 }

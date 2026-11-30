@@ -1,6 +1,7 @@
 // Declarator utilities for CERT C rules
 // This module provides reusable functions for analyzing C declarators (arrays, pointers, function pointers)
 
+use crate::analyze::source_identity::SourceIdentity;
 use crate::utility::cert_c::node_children::NodeChildren;
 use tree_sitter::Node;
 
@@ -1134,6 +1135,61 @@ impl TypedefShape {
     }
 }
 
+/// Whether the file holding `node` declares `name` as a typedef anywhere:
+/// the name a [`TypedefShape`] of some `type_definition`'s declarator
+/// defines, at any scope. The names are read once per text and kept per
+/// thread ([`FILE_TYPEDEF_NAMES`]).
+pub fn file_declares_typedef(node: &Node, name: &str, source: &str) -> bool {
+    let mut root = *node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let names = FILE_TYPEDEF_NAMES.with(|kept| {
+        kept.borrow()
+            .iter()
+            .find(|(text, _)| text.is(source))
+            .map(|(_, names)| names.clone())
+    });
+    let names = names.unwrap_or_else(|| {
+        let built = std::rc::Rc::new(typedef_names(&root, source));
+        FILE_TYPEDEF_NAMES.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.len() >= FILE_TYPEDEF_NAMES_KEPT {
+                kept.remove(0);
+            }
+            kept.push((SourceIdentity::of(source), built.clone()));
+        });
+        built
+    });
+    names.contains(name)
+}
+
+/// Texts [`FILE_TYPEDEF_NAMES`] keeps before it drops the oldest.
+const FILE_TYPEDEF_NAMES_KEPT: usize = 4;
+
+thread_local! {
+    /// The typedef names of the texts [`file_declares_typedef`] read last
+    /// on this thread, each with its text's [`SourceIdentity`].
+    static FILE_TYPEDEF_NAMES: std::cell::RefCell<
+        Vec<(SourceIdentity, std::rc::Rc<std::collections::HashSet<String>>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TYPEDEF_NAME_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn typedef_names(root: &Node, source: &str) -> std::collections::HashSet<String> {
+    #[cfg(test)]
+    TYPEDEF_NAME_SCANS.with(|n| n.set(n.get() + 1));
+    lang_parsing_substrate::query::find_descendants_of_kind(*root, "type_definition")
+        .iter()
+        .flat_map(typedef_declarators)
+        .filter_map(|d| TypedefShape::of(&d, source).name)
+        .collect()
+}
+
 /// Whether the parser swallowed the head of this `type_definition` into an
 /// ERROR, so that its `type` and `declarator` fields are not the typedef's
 /// at all. In miniaudio's
@@ -1371,5 +1427,108 @@ mod tests {
         used.sort();
         assert_eq!(declared, ["a", "b", "c", "f", "k", "n"]);
         assert_eq!(used, ["a", "k", "n"]);
+    }
+
+    /// Whether the file holding `node` declares `name` as a typedef, read
+    /// from the tree at each question, as INT12-C read it before
+    /// [`file_declares_typedef`] kept the names.
+    fn declares_typedef_by_walk(node: &Node, name: &str, source: &str) -> bool {
+        let mut root = *node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        lang_parsing_substrate::query::find_descendants_of_kind(root, "type_definition")
+            .iter()
+            .any(|typedef| {
+                typedef_declarators(typedef)
+                    .iter()
+                    .any(|d| TypedefShape::of(d, source).name.as_deref() == Some(name))
+            })
+    }
+
+    fn assert_typedef_names_agree(source: &str) -> usize {
+        let tree = parse_c_code(source);
+        let root = tree.root_node();
+        let uses = lang_parsing_substrate::query::find_descendants_of_kinds(
+            root,
+            &["type_identifier", "identifier"],
+        );
+        let names: std::collections::HashSet<&str> =
+            uses.iter().map(|n| &source[n.byte_range()]).collect();
+        let at = uses.first().copied().unwrap_or(root);
+        for name in names.iter().copied().chain(["", "int"]) {
+            assert_eq!(
+                file_declares_typedef(&at, name, source),
+                declares_typedef_by_walk(&at, name, source),
+                "`{name}` in:\n{source}"
+            );
+        }
+        names.len()
+    }
+
+    #[test]
+    fn typedef_names_are_the_ones_a_walk_finds() {
+        let source = "typedef int a_t, *b_t, (*c_t)(void), d_t[4];\n\
+            typedef struct s { int x; } s_t;\n\
+            void f(void) { typedef unsigned inner_t; inner_t v = 0; (void)v; }\n\
+            #ifdef X\ntypedef long arm_t;\n#endif\n\
+            typedef int (paren_t)(int);\nint not_a_type;\n";
+        assert!(assert_typedef_names_agree(source) > 8);
+        let tree = parse_c_code(source);
+        let root = tree.root_node();
+        for name in ["a_t", "b_t", "c_t", "d_t", "s_t", "inner_t", "arm_t"] {
+            assert!(file_declares_typedef(&root, name, source), "{name}");
+        }
+        assert!(!file_declares_typedef(&root, "not_a_type", source));
+        assert!(!file_declares_typedef(&root, "s", source));
+    }
+
+    /// Every rule fixture, through [`assert_typedef_names_agree`]. Run with
+    /// `--ignored` after changing [`file_declares_typedef`].
+    #[test]
+    #[ignore]
+    fn typedef_names_are_the_ones_a_walk_finds_on_every_fixture() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        let mut pending = vec![root];
+        let mut files = 0;
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if crate::files::is_c_file(&path) {
+                    let Ok(code) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    assert_typedef_names_agree(&code);
+                    files += 1;
+                }
+            }
+        }
+        assert!(files > 1000, "only {files} fixtures found");
+    }
+
+    /// A file's typedefs are read once however many names are asked
+    /// about: on the walk, each of 300 questions read every
+    /// `type_definition` again.
+    #[test]
+    fn a_text_is_read_once_for_every_typedef_question() {
+        let mut source = String::new();
+        for k in 0..300 {
+            source.push_str(&format!("typedef int t{k};\n"));
+        }
+        let tree = parse_c_code(&source);
+        let root = tree.root_node();
+        FILE_TYPEDEF_NAMES.with(|kept| kept.borrow_mut().clear());
+        TYPEDEF_NAME_SCANS.with(|n| n.set(0));
+        assert!((0..300).all(|k| file_declares_typedef(&root, &format!("t{k}"), &source)));
+        assert!(!file_declares_typedef(&root, "t300", &source));
+        assert_eq!(TYPEDEF_NAME_SCANS.with(|n| n.get()), 1);
+        // Another text in a buffer of the same length is read afresh.
+        let mut other = source.clone();
+        other.replace_range(12..14, "u0");
+        let tree = parse_c_code(&other);
+        assert!(!file_declares_typedef(&tree.root_node(), "t0", &other));
+        assert!(file_declares_typedef(&tree.root_node(), "u0", &other));
     }
 }

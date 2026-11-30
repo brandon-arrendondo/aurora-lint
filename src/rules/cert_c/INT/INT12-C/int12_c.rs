@@ -26,7 +26,7 @@ use super::super::{CertRule, RuleViolation};
 use crate::analyze::context::ProjectContext;
 use crate::manifest::Severity;
 use crate::utility::cert_c::ast_utils::{get_node_text, typedef_definition_in_scope};
-use crate::utility::cert_c::declarator_utils::{typedef_declarators, TypedefShape};
+use crate::utility::cert_c::declarator_utils::{file_declares_typedef, typedef_declarators};
 use lang_parsing_substrate::query;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -170,7 +170,7 @@ impl Int12C {
                         .child_by_field_name("type")
                         .is_some_and(|t| self.designates_plain_int(&t, source, depth - 1));
                 }
-                !file_defines_typedef(ty, name, source)
+                !file_declares_typedef(ty, name, source)
                     && self.project_typedef_is_plain_int(name, depth)
             }
             _ => false,
@@ -196,19 +196,4 @@ impl Int12C {
                     && self.project_typedef_is_plain_int(text, depth - 1))
         })
     }
-}
-
-/// Whether the file holding `node` declares `name` as a typedef anywhere.
-fn file_defines_typedef(node: &Node, name: &str, source: &str) -> bool {
-    let mut root = *node;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    query::find_descendants_of_kind(root, "type_definition")
-        .iter()
-        .any(|typedef| {
-            typedef_declarators(typedef)
-                .iter()
-                .any(|d| TypedefShape::of(d, source).name.as_deref() == Some(name))
-        })
 }
