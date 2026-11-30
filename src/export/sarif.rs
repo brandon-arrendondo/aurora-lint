@@ -53,6 +53,28 @@ fn collect_artifacts<'a>(
     (infos, artifacts)
 }
 
+/// Each rule's verified CWE ids (`[references].cwe` in its TOML, ADR-0013),
+/// sorted by rule id; built by `build.rs`. `related_cwe` is not in it.
+static RULE_CWES: &[(&str, &[u32])] = include!(concat!(env!("OUT_DIR"), "/rule_cwe_table.rs"));
+
+/// The rule's verified CWE ids, empty for a rule with none.
+fn rule_cwes(rule_id: &str) -> &'static [u32] {
+    RULE_CWES
+        .binary_search_by(|(id, _)| (*id).cmp(rule_id))
+        .map(|i| RULE_CWES[i].1)
+        .unwrap_or(&[])
+}
+
+/// The rule's CWE ids as SARIF rule tags, in the `external/cwe/cwe-NNN` form
+/// code-scanning tools read (CodeQL's, zero-padded to three digits). Empty
+/// for a rule with no verified CWE.
+fn cwe_tags(rule_id: &str) -> Vec<String> {
+    rule_cwes(rule_id)
+        .iter()
+        .map(|n| format!("external/cwe/cwe-{n:03}"))
+        .collect()
+}
+
 /// Where a viewer links a rule's documentation: the CWE entry for a rule in
 /// the CWE ruleset, CERT's page for the rest. A CWE id has no page on
 /// CERT's wiki.
@@ -329,7 +351,7 @@ pub fn export_all_violations_to_sarif(
     let mut rules_array: Vec<serde_json::Value> = rules_map
         .iter()
         .map(|(rule_id, v)| {
-            serde_json::json!({
+            let mut rule = serde_json::json!({
                 "id": rule_id,
                 "shortDescription": {
                     "text": get_rule_description(&registry, rule_id)
@@ -338,7 +360,12 @@ pub fn export_all_violations_to_sarif(
                     "level": severity_to_sarif_level(&v.severity)
                 },
                 "helpUri": help_uri(rule_id)
-            })
+            });
+            let tags = cwe_tags(rule_id);
+            if !tags.is_empty() {
+                rule["properties"]["tags"] = serde_json::json!(tags);
+            }
+            rule
         })
         .collect();
     // Appended, so every ruleIndex above still points where it did. A
@@ -353,7 +380,7 @@ pub fn export_all_violations_to_sarif(
                     configuration["level"] =
                         serde_json::json!(severity_to_sarif_level(&rule.severity()));
                 }
-                serde_json::json!({
+                let mut rule = serde_json::json!({
                     "id": d.id,
                     "shortDescription": {
                         "text": get_rule_description(&registry, &d.id)
@@ -361,7 +388,12 @@ pub fn export_all_violations_to_sarif(
                     "defaultConfiguration": configuration,
                     "helpUri": help_uri(&d.id),
                     "properties": { "disabledReason": d.reason_text() }
-                })
+                });
+                let tags = cwe_tags(&d.id);
+                if !tags.is_empty() {
+                    rule["properties"]["tags"] = serde_json::json!(tags);
+                }
+                rule
             }),
     );
 
@@ -437,7 +469,10 @@ pub fn export_all_violations_to_sarif(
 
 #[cfg(test)]
 mod tests {
-    use super::{help_uri, utf16_column, violation_to_sarif_result, ArtifactInfo};
+    use super::{
+        cwe_tags, help_uri, rule_cwes, utf16_column, violation_to_sarif_result, ArtifactInfo,
+        RULE_CWES,
+    };
     use crate::rules::RuleViolation;
     use std::collections::BTreeMap;
 
@@ -490,6 +525,28 @@ mod tests {
         assert_eq!(utf16_column("é", 2), 1);
         // Past the end of the line, each byte beyond it is one unit.
         assert_eq!(utf16_column("é;", 6), 5);
+    }
+
+    #[test]
+    fn the_cwe_table_is_sorted_by_rule_id_for_its_binary_search() {
+        assert!(!RULE_CWES.is_empty());
+        assert!(
+            RULE_CWES.windows(2).all(|w| w[0].0 < w[1].0),
+            "RULE_CWES is not strictly sorted by rule id"
+        );
+        assert!(RULE_CWES.iter().all(|(_, cwes)| !cwes.is_empty()));
+    }
+
+    #[test]
+    fn a_rule_is_tagged_with_its_cwes_in_the_code_scanning_form() {
+        assert_eq!(cwe_tags("CWE-327"), vec!["external/cwe/cwe-327"]);
+        // Zero-padded to three digits, as CodeQL writes them.
+        assert!(RULE_CWES
+            .iter()
+            .flat_map(|(id, cwes)| cwes.iter().map(move |c| (id, c)))
+            .all(|(id, c)| cwe_tags(id).contains(&format!("external/cwe/cwe-{c:03}"))));
+        assert!(rule_cwes("NOT-A-RULE").is_empty());
+        assert!(cwe_tags("NOT-A-RULE").is_empty());
     }
 
     #[test]

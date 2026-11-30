@@ -117,11 +117,94 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Each rule's verified CWE ids, for the SARIF export's rule tags.
+    if let Err(e) = generate_rule_cwe_table() {
+        eprintln!("Error generating the rule CWE table: {:#}", e);
+        std::process::exit(1);
+    }
+
     // Generate integration tests from C test files
     if let Err(e) = generate_integration_tests() {
         eprintln!("Error generating integration tests: {:#}", e);
         std::process::exit(1);
     }
+}
+
+/// Write `OUT_DIR/rule_cwe_table.rs`: every rule of the rulesets the default
+/// manifest ships (`cert_c` and `cwe`, as `scripts/generate_rule_cwe_map.py`
+/// reads them) with its `[references].cwe` list, the CWEs whose Juliet cases
+/// exercise what the rule checks (ADR-0013). `related_cwe` is not read: it is
+/// unverified. Sorted by rule id, which the export's binary search needs; rules
+/// with no CWE are left out. A CWE written other than `CWE-<digits>` fails the
+/// build, so a typo cannot drop a tag without notice.
+fn generate_rule_cwe_table() -> Result<()> {
+    use std::collections::BTreeMap;
+    let mut table: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for ruleset in ["src/rules/cert_c", "src/rules/cwe"] {
+        let files = WalkDir::new(ruleset)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .map(|e| e.into_path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "toml")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n != "rules-all.toml" && n.contains('-'))
+            });
+        for path in files {
+            let content = fs::read_to_string(&path)?;
+            let value: toml::Value = toml::from_str(&content)
+                .with_context(|| format!("invalid TOML in {}", path.display()))?;
+            let Some(id) = value
+                .get("metadata")
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let listed = value
+                .get("references")
+                .and_then(|r| r.get("cwe"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut cwes = Vec::new();
+            for entry in listed {
+                let number = entry
+                    .as_str()
+                    .and_then(|t| t.strip_prefix("CWE-"))
+                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .with_context(|| {
+                        format!(
+                            "{}: [references].cwe entry {entry} is not written CWE-<digits>",
+                            path.display()
+                        )
+                    })?;
+                cwes.push(number);
+            }
+            cwes.sort_unstable();
+            cwes.dedup();
+            if !cwes.is_empty() {
+                anyhow::ensure!(
+                    table.insert(id.to_string(), cwes).is_none(),
+                    "rule id {id} has two TOML files with CWEs"
+                );
+            }
+        }
+    }
+    let mut rust = String::from("&[\n");
+    for (id, cwes) in &table {
+        let list: Vec<String> = cwes.iter().map(|c| c.to_string()).collect();
+        rust.push_str(&format!("    ({id:?}, &[{}]),\n", list.join(", ")));
+    }
+    rust.push_str("]\n");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").context("OUT_DIR not set")?);
+    let generated = out_dir.join("rule_cwe_table.rs");
+    if fs::read_to_string(&generated).ok().as_deref() != Some(rust.as_str()) {
+        fs::write(&generated, rust).context("write OUT_DIR/rule_cwe_table.rs")?;
+    }
+    Ok(())
 }
 
 /// The names in `settings::OPTIONS` (src/settings/mod.rs). build.rs cannot

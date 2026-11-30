@@ -9,7 +9,10 @@ Writes a scan's findings to a file, chosen by the `--export` path's extension.
 The full report, for IDEs, CI code-scanning and anything downstream:
 
 - `tool.driver` names aurora-lint, its version and repository URL
-- `tool.driver.rules[]`: each rule's CERT description and SEI wiki `helpUri`
+- `tool.driver.rules[]`: each rule's CERT description and SEI wiki `helpUri`,
+  and its verified CWE ids as `properties.tags` in the `external/cwe/cwe-NNN`
+  form code-scanning tools and CWE-scored benchmarks read: the rule TOML's
+  `[references].cwe` list (ADR-0013), never its unverified `related_cwe`
 - `results[]`: rule, level, message, location (`startColumn` converted from
   the finding's byte column to the UTF-16 code units the run's `columnKind`
   declares, and omitted when the rule reports no column or the export cannot

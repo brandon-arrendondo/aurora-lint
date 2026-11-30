@@ -1121,6 +1121,8 @@ Output Format Reference
     [{"rule_id": "ARR30-C", "severity": "High", "file": "example.c", "line": 5, "message": "..."}]
 
 **aurora-lint SARIF**: SARIF 2.1.0 compatible output with ``ruleId`` matching CERT C rule IDs.
+Each rule entry carries its verified CWE ids (``[references].cwe`` in the rule's TOML) as
+``properties.tags`` such as ``external/cwe/cwe-121``, so a CWE-scored benchmark can read them.
 
 **Infer JSON** (``infer-out/report.json``):
 

@@ -421,6 +421,69 @@ fn export_sarif_structure() {
     assert_eq!(sha.len(), 64);
 }
 
+/// A rule in the report carries its verified CWE ids, the `[references].cwe`
+/// list in its TOML, as `external/cwe/cwe-NNN` tags, which code-scanning tools
+/// and CWE-scored benchmarks read; none of its unverified `related_cwe`. The
+/// expectation is read from the rule's TOML, so the test follows the mapping.
+#[test]
+fn sarif_rules_carry_their_verified_cwes_as_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("calls_system.c");
+    std::fs::write(
+        &src,
+        "#include <stdlib.h>\nint main(void) { return system(\"ls\"); }\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out.sarif");
+    let (code, _, stderr) = run_aurora_lint(&[
+        src.to_str().unwrap(),
+        "--rules",
+        "ENV33-C",
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let sarif: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let rule = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "ENV33-C")
+        .unwrap_or_else(|| panic!("no ENV33-C rule entry: {sarif}"))
+        .clone();
+
+    let manifest =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/rules/cert_c/ENV/ENV33-C/ENV33-C.toml");
+    let toml_value: toml::Value =
+        toml::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+    let numbers = |key: &str| -> Vec<u32> {
+        let mut n: Vec<u32> = toml_value["references"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap()["CWE-".len()..].parse().unwrap())
+            .collect();
+        n.sort_unstable();
+        n
+    };
+    let tag = |n: &u32| format!("external/cwe/cwe-{n:03}");
+    let expected: Vec<String> = numbers("cwe").iter().map(tag).collect();
+    assert!(!expected.is_empty(), "ENV33-C lists no verified CWE");
+    assert_eq!(
+        rule["properties"]["tags"],
+        serde_json::json!(expected),
+        "{rule}"
+    );
+    let tags = rule["properties"]["tags"].as_array().unwrap();
+    for related in numbers("related_cwe") {
+        assert!(
+            !tags.contains(&serde_json::json!(tag(&related))),
+            "unverified related CWE-{related} was tagged: {rule}"
+        );
+    }
+}
+
 /// A suggestion is prose with no edit to apply, so it is a property: SARIF
 /// 2.1.0 requires every `fixes` entry to carry `artifactChanges`, and one
 /// without them fails the whole log against the schema.
