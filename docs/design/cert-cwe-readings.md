@@ -8,7 +8,9 @@ rulings, not a decision.
 
 **Sources.** CERT's guideline pages and front matter are read from
 `cmu-sei/secure-coding-standards` at `cff73483` (2026-11-25). MITRE's pages are
-CWE 4.20. aurora-lint's mappings are the rule TOMLs on `main`.
+CWE 4.20, the version the TOMLs' `related_cwe` lists were built from; MITRE
+released CWE 5.0 on 2026-10-28, so re-check a quotation there before citing it
+for 5.0. aurora-lint's mappings are the rule TOMLs on `main`.
 [`cwe-suite-exploration.md`](cwe-suite-exploration.md) (2026-09-25) asked
 whether to grow a CWE suite at all and answered "not now". Its mapping-gap
 pass (§4) and admission criteria (§5) still stand. The maintainer's direction
@@ -38,11 +40,12 @@ of this document. The view's membership changes between CWE releases, so cite
 the version.
 
 **CERT's own relation vocabulary.** CERT's front matter ("How this coding
-standard is organized", section "CERT-CWE Mapping Notes") treats each guideline
-and each weakness as a set of program conditions. "If a condition of a program
-violates a CERT rule 'R' and also exhibits a CWE weakness 'W', that condition is
-in the overlap." Its relation labels are mostly MITRE's mapping-fit labels,
-with three named differently:
+standard is organized", sections "Related Guidelines" and "CERT-CWE Mapping
+Notes") treats each guideline and each weakness as a set of program conditions.
+"If a condition of a program violates a CERT rule 'R' and also exhibits a CWE
+weakness 'W', that condition is in the overlap between the rule and weakness."
+Its relation labels are mostly MITRE's mapping-fit labels, with three named
+differently:
 
 | CERT term | MITRE term |
 |---|---|
@@ -60,12 +63,12 @@ and its labels correspond to MITRE's.
 | Source | Where | What it claims |
 |---|---|---|
 | `[references].cwe` | each rule TOML | CWEs whose Juliet cases exercise what the rule checks. Verified per ADR-0013. Drives Juliet CWE-matched scoring through `data/rule_cwe_map.json`. |
-| `[references].related_cwe` | each rule TOML | CWEs that a CERT page, cwe.mitre.org or our own reading relates to the rule. Unverified, informational. |
+| `[references].related_cwe` | each rule TOML | CWEs that the rule's CERT page or cwe.mitre.org's CERT C taxonomy relates to the rule, minus verified ones. Unverified, informational, not scored. |
 | CERT's mapping notes | the CERT guideline page | CERT's set relation between the guideline and the CWE. |
 
 **They can disagree, and do.** The verified list follows **Juliet's directory
 labels**. CERT's notes follow the **mechanism** each guideline names. At least
-two verified pairs today contradict CERT's own note:
+two verified pairs contradict CERT's own note at this document's date:
 
 - **ARR30-C and CWE-122.** CERT: `Intersection( ARR30-C, CWE-122) = Ø`,
   because "CWE-122 specifically addresses buffer overflows on the heap
@@ -74,10 +77,13 @@ two verified pairs today contradict CERT's own note:
   Which might happen as part of a heap buffer overflow, but is on a lower
   programming level." The pair is in the verified list because, under
   ADR-0013's test, Juliet's `CWE122_Heap_Based_Buffer_Overflow` cases exercise
-  ARR30-C's check.
+  ARR30-C's check. CERT's own page also points its past-the-end heap example
+  at CWE-122 (Noncompliant Code Example, "Using Past-the-End Index"), so the
+  page's note and its example disagree.
 - **EXP33-C and CWE-665.** CERT: `Intersection( CWE-665, EXP33-C) = Ø`:
   "CWE-665 is about correctly initializing items (usually objects), not
-  reading them later. EXP33-C is about reading memory later."
+  reading them later. EXP33-C is about reading memory later (that has not been
+  initialized)."
 
 Neither side is simply wrong. A test-suite label names the weakness a case was
 written to show, and CERT's note names the coding mechanism. **Record which
@@ -100,18 +106,31 @@ under CWE, and ENV33-C flagging it is right under CERT.
 that is not one. **Exclude such cases from CERT scoring for that rule.** Do not
 "fix" the rule to match.
 
-The same shape holds wherever CERT names a function or construct outright:
-MSC30-C (do not use `rand()`) against weak-randomness CWEs, and MSC24-C
-(deprecated or obsolescent functions) against CWE-676, which its page lists. CERT's note on CWE-676 says the CWE
-"does not indicate what functions are 'potentially dangerous'", so CERT
-"assume[s] that CERT rules mapped to CWE-676 specify dangerous functions".
+**Where our reading and CERT's note run opposite ways.** Where CERT names a
+function outright, our reading can take this shape while CERT's note states
+the reverse. For CWE-676 (Use of Potentially Dangerous Function), the ENV33-C
+page notes that the CWE "does not indicate what functions are 'potentially
+dangerous'", and "We will assume that CERT rules mapped to CWE-676 specify
+dangerous functions." So CERT writes `CWE-676 = Union( ENV33-C, list)`, and on
+the MSC30-C page `CWE-676 = Union( MSC30-C, list)`: rule ⊂ CWE, labelled "Rule
+subset of CWE". For MSC30-C it also writes `CWE-338 = Union( MSC30-C, list)`
+(§3.4). Our reading differs where the CWE needs a security context and the
+rule does not: a `rand()` call that shuffles a list with no security purpose
+violates MSC30-C and shows no CWE-338. Record such a pair as our ruling
+against CERT's note (§4, step 1), naming both. MSC24-C (deprecated or
+obsolescent functions), a recommendation whose page lists CWE-676 with no
+mapping note, raises the same question with no CERT note to weigh.
 
 ### 3.2 The weakness spans several rules (CWE ⊃ rule)
 
 **CWE-330 and MSC30-C, MSC32-C, CON33-C.** CERT: `CWE-330 = Union( MSC30-C,
 MSC32-C, CON33-C, list) where list = other improper use or creation of random
-values`, and the three rules are pairwise disjoint. Likewise
-`CWE-119 = Union( ARR30-C, ARR38-C)`.
+values`, and the three rules are pairwise disjoint. Likewise ARR30-C's page
+writes `CWE-119 = Union( ARR30-C, ARR38-C)`, while STR31-C's and STR32-C's
+pages write `CWE-119 = Union( STR31-C, list)` and
+`CWE-119 = Union( STR32-C, list)`. The per-page equations are not mutually
+consistent, so take the union across every page that notes the CWE, not one
+page's equation.
 
 **Effect:** a CWE-labelled vulnerable case may sit in the CWE but outside
 every CERT guideline (the `list` part). That case is **out of CERT scope, not
@@ -204,13 +223,14 @@ line-level verdict needs our own reading of the case.
 
 ### 3.10 Coverage gaps both ways
 
-- **CWE without CERT.** Weaknesses with no CERT C guideline, verified or
-  related: web, authorization and design weaknesses (see
-  `cwe-suite-exploration.md` §3), and, among a C benchmark's classes, XPath
-  injection (CWE-643), XXE (611), SSRF (918), weak hash (328) and SQL injection
-  (89). CWE-89 appears only as boilerplate on three CERT pages, see
-  `cwe-suite-exploration.md` §4. These cases are outside CERT scoring
-  entirely.
+- **CWE without CERT.** Weaknesses no CERT C guideline addresses (where a
+  CERT page or a `related_cwe` list names one, it is boilerplate; see
+  `cwe-suite-exploration.md` §4): web, authorization and design weaknesses
+  (see `cwe-suite-exploration.md` §3), and, among a C benchmark's classes,
+  XPath injection (CWE-643), XXE (611), SSRF (918), weak hash (328) and SQL
+  injection (89). CWE-89 appears only in a boilerplate block on three
+  guideline pages (ERR07-C, MEM10-C and MSC24-C), and so in their
+  `related_cwe`. These cases are outside CERT scoring entirely.
 - **CERT without CWE.** Most recommendations name no CWE
   (`cwe-suite-exploration.md` §5), and many rules name none in a table or a
   note. "No row" means no evidence either way, not "no CWE
@@ -219,11 +239,13 @@ line-level verdict needs our own reading of the case.
 ### 3.11 The agreement zone
 
 Where the rule's condition and the weakness are the same event, the readings
-agree on every case. CERT's tables mark these pairs "Exact": MEM30-C with
-CWE-416, MEM31-C with CWE-401, EXP33-C with CWE-457 and EXP34-C with CWE-476.
-MEM30-C also contains CWE-415 (`MEM30-C = Union( CWE-415, list)`), so double
-free agrees for the CWE-415 part. These are also the classes a sanitizer or valgrind can
-confirm, which gives their labels a dynamic provenance no reading has.
+agree on every case. CERT's tables mark these pairs "Exact" (labels dated 2017,
+against CWE 2.11): MEM30-C with CWE-416, MEM31-C with CWE-401, EXP33-C with
+CWE-457 and CWE-456, and EXP34-C with CWE-476. MEM30-C also contains CWE-415
+(`MEM30-C = Union( CWE-415, list)`), so the readings agree on every CWE-415
+vulnerable case; a case labelled safe for CWE-415 may still violate MEM30-C.
+These are also the classes a sanitizer or valgrind can confirm, which gives
+their labels a dynamic provenance no reading has.
 
 ## 4. Using a CWE-labelled benchmark for CERT
 
