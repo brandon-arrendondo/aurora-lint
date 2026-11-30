@@ -717,6 +717,13 @@ pub fn member_declarations_in_effect<'a>(
         .collect()
 }
 
+/// Whether `node` is inside an arm of a preprocessor conditional, at any
+/// depth: what decides whether it is in effect then depends on where it is
+/// asked from ([`member_declarations_in_effect`]).
+pub fn within_conditional(node: &Node) -> bool {
+    ancestors_of(node).any(|a| CONDITIONAL_ARMS.contains(&a.kind()))
+}
+
 /// The declaration whose type is the structure or union a
 /// `field_expression` reads its member from: the object's `declaration`
 /// or `parameter_declaration`, resolved where the expression is
@@ -738,7 +745,7 @@ pub fn field_expression_holder<'a>(field_expression: &Node<'a>, source: &str) ->
     match object.kind() {
         "identifier" => crate::utility::cert_c::ast_utils::resolve_identifier_declarator(
             &object,
-            &source[object.byte_range()],
+            crate::utility::cert_c::ast_utils::get_node_text(&object, source),
             source,
         )
         .map(|(declaration, _)| declaration),
@@ -761,7 +768,10 @@ pub fn field_expression_members<'a>(
     field_expression: &Node<'a>,
     source: &str,
 ) -> Option<Vec<(Node<'a>, Node<'a>)>> {
-    let field = &source[field_expression.child_by_field_name("field")?.byte_range()];
+    let field = crate::utility::cert_c::ast_utils::get_node_text(
+        &field_expression.child_by_field_name("field")?,
+        source,
+    );
     let holder = field_expression_holder(field_expression, source)?;
     let members: Vec<(Node<'a>, Node<'a>)> = record_definitions_of(&holder, source)
         .iter()

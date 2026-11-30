@@ -3566,7 +3566,7 @@ const FIELD_TYPE_BOUNDS: &[(&str, i64)] = &[
 
 /// The bounds [`bound_from_field_type`] has found in one source text, by
 /// the byte span of the declaration the object was resolved to and the
-/// member's name.
+/// member's name: only those that hold wherever the member is used.
 type FieldBounds = HashMap<(usize, usize, String), Option<ValueRange>>;
 
 thread_local! {
@@ -3591,13 +3591,18 @@ thread_local! {
 /// member some configuration compiling the access reads must give the same
 /// bound (ADR-0010): an `int len` in one arm and a `uint8_t len` in another
 /// give none. `None` whenever the member is not found in this file, as for
-/// a structure a header defines: an unknown bound, never a guess. Looked up
-/// once per object declaration and member ([`FIELD_TYPES`]); the arms of a
-/// member are inside its structure's body, which no use of the member is,
-/// so which of them are in effect does not depend on where the use is.
+/// a structure a header defines: an unknown bound, never a guess.
+///
+/// Which declarations are read depends on where the access is when one of
+/// them is in a preprocessor arm, the member's own or one around the
+/// structure's definition: an access in a later `#ifdef A` block reads only
+/// the `#ifdef A` arm's, and one outside any conditional reads every arm's.
+/// So a bound is remembered per object declaration and member
+/// ([`FIELD_TYPES`]) only when no declaration of the member is in an arm,
+/// and is found again for each access otherwise.
 fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueRange> {
     use crate::utility::cert_c::declarator_utils as declarators;
-    let field = &source[field_expression.child_by_field_name("field")?.byte_range()];
+    let field = ast_utils::get_node_text(&field_expression.child_by_field_name("field")?, source);
     let holder = declarators::field_expression_holder(field_expression, source)?;
     let key = (holder.start_byte(), holder.end_byte(), field.to_string());
     let known = FIELD_TYPES.with(|memo| {
@@ -3609,7 +3614,13 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
     if let Some(known) = known {
         return known;
     }
-    let members: Vec<(Node, Node)> = declarators::record_definitions_of(&holder, source)
+    let records = declarators::record_definitions_of(&holder, source);
+    let anywhere = records.iter().any(|record| {
+        declarators::member_declarations(record, field, source)
+            .iter()
+            .any(|(declaration, _)| declarators::within_conditional(declaration))
+    });
+    let members: Vec<(Node, Node)> = records
         .iter()
         .flat_map(|record| {
             declarators::member_declarations_in_effect(record, field, field_expression, source)
@@ -3629,6 +3640,9 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
                 break;
             }
         }
+    }
+    if anywhere {
+        return bound;
     }
     FIELD_TYPES.with(|memo| {
         let mut memo = memo.borrow_mut();
@@ -3651,12 +3665,15 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
 /// type when that is one of [`FIELD_TYPE_BOUNDS`] and the declarator is
 /// the member's name alone, a bit-field's included (`uint8_t f : 3` holds
 /// no more than a `uint8_t`). A pointer or array member is no integer of
-/// that type.
+/// that type. The type is read by its name, trusted to be the `<stdint.h>`
+/// type of that name (C11 7.1.3 reserves them): a file's own `typedef int
+/// int16_t;` would be misread, and an alias of one (`typedef uint8_t u8;`)
+/// is not followed, which only leaves its member unbounded.
 fn member_bound(declaration: &Node, declarator: &Node, source: &str) -> Option<ValueRange> {
     if declarator.kind() != "field_identifier" {
         return None;
     }
-    let type_name = &source[declaration.child_by_field_name("type")?.byte_range()];
+    let type_name = ast_utils::get_node_text(&declaration.child_by_field_name("type")?, source);
     let (_, max) = FIELD_TYPE_BOUNDS
         .iter()
         .find(|(name, _)| *name == type_name)?;
