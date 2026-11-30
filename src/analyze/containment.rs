@@ -830,8 +830,8 @@ mod tests {
         let started = Instant::now();
         let steps = Cell::new(0u64);
         let result = contain_within(limits, "slow", || loop {
-            checkpoint();
             steps.set(steps.get() + 1);
+            checkpoint();
             std::thread::sleep(Duration::from_millis(20));
         });
         let ran = started.elapsed();

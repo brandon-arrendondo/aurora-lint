@@ -12556,6 +12556,13 @@ fn a_unit_whose_steps_are_slow_ends_in_a_time_limit_refusal_not_a_watchdog_abort
     }
     source.push_str("    return total;\n}\n");
     std::fs::write(dir.path().join("many_blocks.c"), source).unwrap();
+    // An ordinary file in the same scan: its few steps finish inside the
+    // limit, and its finding is still written beside the refusal.
+    std::fs::write(
+        dir.path().join("easy.c"),
+        "int table[4];\nint last(void) { return table[4]; }\n",
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let output = Command::new(aurora_lint_bin())
         .args(["--rules", "ARR30-C", "--rule-time-limit", "1"])
@@ -12568,6 +12575,13 @@ fn a_unit_whose_steps_are_slow_ends_in_a_time_limit_refusal_not_a_watchdog_abort
     assert!(!stderr.contains("hang:"), "{stderr}");
     assert!(stderr.contains("(time limit)"), "{stderr}");
     assert!(stderr.contains("scan INCOMPLETE"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains("easy.c") && l.contains("ARR30-C")),
+        "{stdout}\n{stderr}"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(45),
         "took {:?}",

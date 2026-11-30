@@ -101,7 +101,7 @@ Kinds:
 | Where | Bound | Kind | On hit |
 |---|---|---|---|
 | `containment::checkpoint` | step budget, `--rule-step-limit` (50M) | d | reported |
-| `containment::checkpoint` | `--rule-time-limit` (300 s), read every 4096 steps | e | reported |
+| `containment::checkpoint` | `--rule-time-limit` (300 s), read when the 250 ms clock tick moves, and every 4096 steps if no tick does | e | reported |
 | `containment::start_watchdog` | max(2× limit, limit + 60 s) | e | reported; ends the scan with exit 3 |
 | `containment::Escalation` | 3 failing files | d | reported; the rule is abandoned |
 | `analyze::WORKER_STACK_BYTES` | 16 MiB per analysis thread | a/b | a stack overflow aborts the process and cannot be contained |
