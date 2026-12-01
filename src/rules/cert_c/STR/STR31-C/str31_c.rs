@@ -87,6 +87,9 @@ pub struct Str31C {
     /// The integer data model the settings credit: which limit macros and
     /// `sizeof` values are constants.
     data_model: Cell<IntFacts>,
+    /// The settings of the scan, for whether a standard noreturn call ends
+    /// a path.
+    settings: RefCell<Option<std::sync::Arc<crate::settings::AnalysisSettings>>>,
 }
 
 impl Str31C {
@@ -2149,6 +2152,7 @@ impl CertRule for Str31C {
 
     fn set_analysis_settings(&self, settings: &std::sync::Arc<crate::settings::AnalysisSettings>) {
         self.data_model.set(settings.facts);
+        *self.settings.borrow_mut() = Some(settings.clone());
     }
 
     fn rule_id(&self) -> &'static str {
@@ -2278,7 +2282,11 @@ impl Str31C {
                     // terminator. Not for wcscpy: `sizeof` counts bytes and
                     // `wcslen` wide characters.
                     if !self.check_strcpy_safety(&arguments, source, &root)
-                        && !string_copy_guard::strcpy_fits_by_length_guard(node, source)
+                        && !string_copy_guard::strcpy_fits_by_length_guard(
+                            node,
+                            source,
+                            self.settings.borrow().as_deref(),
+                        )
                     {
                         violations.push(self.str31_violation(node, Severity::Medium, "Potential buffer overflow with strcpy(). Cannot verify destination buffer is large enough.".to_string(), "Use strncpy() with explicit size limit or verify buffer size"));
                     }

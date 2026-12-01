@@ -460,6 +460,9 @@ pub struct Arr30C {
     /// The integer data model the settings credit: which limit macros and
     /// `sizeof` values are constants.
     data_model: Cell<IntFacts>,
+    /// The settings of the scan, for whether a standard noreturn call ends
+    /// a path.
+    settings: RefCell<Option<std::sync::Arc<crate::settings::AnalysisSettings>>>,
     /// The typedefs and struct fields this file sees, which type an index by
     /// the declaration it resolves to.
     visible_types: RefCell<crate::analyze::context::VisibleTypes>,
@@ -547,6 +550,7 @@ impl CertRule for Arr30C {
 
     fn set_analysis_settings(&self, settings: &std::sync::Arc<crate::settings::AnalysisSettings>) {
         self.data_model.set(settings.facts);
+        *self.settings.borrow_mut() = Some(settings.clone());
     }
 
     fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
@@ -748,6 +752,7 @@ impl Arr30C {
             file_scope_by_identifier: RefCell::new(None),
             local_declarations: RefCell::new(HashMap::new()),
             data_model: Cell::new(IntFacts::default()),
+            settings: RefCell::default(),
             visible_types: RefCell::default(),
         }
     }
@@ -12181,7 +12186,11 @@ impl Arr30C {
 
         // A dominating `strlen(src) < sizeof(dst)` guard (or `>=` then a
         // return) leaves room for the copy and its terminator.
-        if string_copy_guard::strcpy_fits_by_length_guard(node, source) {
+        if string_copy_guard::strcpy_fits_by_length_guard(
+            node,
+            source,
+            self.settings.borrow().as_deref(),
+        ) {
             return violations;
         }
 

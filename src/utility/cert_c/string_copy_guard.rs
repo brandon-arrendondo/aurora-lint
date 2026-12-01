@@ -9,7 +9,9 @@
 //! * the guard is one of [`guard_dominance::dominating_conditions_with_branches`]
 //!   with the branch the call needs pinned down, a conjunct of it on the true
 //!   branch (`a && b`) or a disjunct on the false branch (`if (a || b)
-//!   return;`), with `!` read as the negation it is;
+//!   return;`), with `!` read as the negation it is. A lone `if` whose arm
+//!   ends in a standard noreturn call (`abort();`, `exit(1);`) is false past
+//!   it too, when the settings trust the library's contract;
 //! * its operands are `strlen(x)` and `sizeof(y)` / `sizeof y`, each possibly
 //!   offset by an integer literal (`strlen(x) + 1 <= sizeof y`,
 //!   `strlen(x) <= sizeof(y) - 1`), and the off-by-one forms
@@ -30,31 +32,52 @@
 //!   write that is not to a plain declared variable other than the source,
 //!   `&` of either, any call other than `strlen` (a callee may write through
 //!   an argument or through an alias of a global), any name that resolves to
-//!   no declaration (a macro may expand to a write: `RESET_SRC;`), or inline
-//!   asm; and the function never takes the source's address.
+//!   no declaration, enumeration constant or standard constant (a macro may
+//!   expand to a write: `RESET_SRC;`), a name in type position that is no
+//!   typedef in scope and no standard type name (`T x;` with `#define T src
+//!   = big; (void)`), or inline asm; and the function never takes the
+//!   source's address. A rejecting arm that control never falls out of (it
+//!   ends in a `return`, `goto`, `break`, `continue` or trusted noreturn
+//!   call, and no `break` or `continue` in it lands outside the construct
+//!   holding the copy) runs nothing before the copy, so it is left out:
+//!   `if (strlen(src) >= sizeof dst) { log(); errno = ERANGE; return -1; }`.
 //!
 //! Not modelled: a write to the source from outside the function's own code
 //! between guard and copy -- another thread, or a signal handler. Every write
 //! the function itself makes there is refused unless it is to a plain
 //! declared variable other than the source, so a write through an alias of
 //! the source pointer or of its buffer, or one spelled through a macro, is
-//! refused too. `strlen` is matched by its spelling, so a program that
-//! redefines it as a macro (undefined behavior, C11 7.1.3) is not modelled.
-//! Conservative: an undeclared name between guard and copy (`errno = 0;`)
-//! withdraws the credit, and a copy on the
-//! `else` arm of a rejecting guard is not credited when the rejecting arm
-//! makes a call, because the stretch checked runs through that arm.
+//! refused too. A name is classified by what it is declared as: `strlen` by
+//! its spelling, an enumeration constant, standard constant or `_t` type
+//! name by its declaration or reserved spelling, so a macro that redefines
+//! such a name (`#define strlen(s) 0`, or a macro named like an enumerator)
+//! is not modelled; redefining a reserved name is undefined behavior (C11
+//! 7.1.3). A `_t` name this file defines as a macro is refused.
+//! Conservative: a write to an undeclared name between guard and copy
+//! (`errno = 0;` outside a rejecting arm) withdraws the credit, as does a
+//! type name only a header this file does not read declares.
 
 use super::ast_utils::{self, get_node_text};
+use super::expr_type;
 use super::guard_dominance;
+use super::library_effects;
 use super::nonzero_facts::Between;
+use crate::analyze::noreturn;
+use crate::settings::AnalysisSettings;
 use lang_parsing_substrate::query;
 use tree_sitter::Node;
 
 /// True when `call`, a `strcpy(dst, src)` call expression, is governed by a
 /// guard proving `strlen(src) + 1 <= sizeof(dst)` for the same two objects,
 /// with neither of them changed between the guard and the call.
-pub fn strcpy_fits_by_length_guard(call: &Node, source: &str) -> bool {
+///
+/// `settings` decides whether a call to a standard noreturn function
+/// (`abort()`, `exit(1)`) ends a rejecting arm; without them it does not.
+pub fn strcpy_fits_by_length_guard(
+    call: &Node,
+    source: &str,
+    settings: Option<&AnalysisSettings>,
+) -> bool {
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
     };
@@ -84,17 +107,32 @@ pub fn strcpy_fits_by_length_guard(call: &Node, source: &str) -> bool {
     if address_of_source_taken(&func, &objects, source) {
         return false;
     }
+    // A statement control cannot fall out of because it calls a standard
+    // noreturn function, when the settings trust the library's contract.
+    let ends_path = |stmt: &Node| {
+        settings.is_some()
+            && stmt.kind() == "expression_statement"
+            && stmt.named_child(0).is_some_and(|e| {
+                let e = strip_parens(&e);
+                e.kind() == "call_expression"
+                    && noreturn::calls_stdlib_noreturn(&e, source, settings)
+            })
+    };
     guard_dominance::dominating_conditions_with_branches(call)
         .into_iter()
         .any(|(cond, branch)| {
+            let branch = branch.or_else(|| past_noreturn_exit(&cond, call, &ends_path));
             let Some(proof) =
                 branch.and_then(|truth| proving_comparison(&cond, truth, &objects, source))
             else {
                 return false;
             };
+            let skipped = (branch == Some(false))
+                .then(|| exiting_rejection(&cond, call, &ends_path))
+                .flatten();
             in_every_configuration_of(&cond, call)
                 && !entered_between(&func, &cond, call)
-                && !touched_between(&func, &proof, call, &objects, source)
+                && !touched_between(&func, &proof, call, skipped, &objects, source)
         })
 }
 
@@ -455,6 +493,91 @@ fn address_of_source_taken(func: &Node, objects: &Objects, source: &str) -> bool
     .is_some()
 }
 
+/// `Some(false)` for a lone `if` before `call` whose consequence ends in a
+/// call `ends_path` accepts (`if (strlen(src) >= sizeof dst) abort();`):
+/// [`guard_dominance::dominating_condition_branch`]'s reading of a lone
+/// exiting `if`, which counts only jumps as exits, with the noreturn calls
+/// the settings trust counted too. Not for an `else if`, which a site after
+/// the chain may reach without evaluating.
+fn past_noreturn_exit(cond: &Node, call: &Node, ends_path: &dyn Fn(&Node) -> bool) -> Option<bool> {
+    let statement = cond.parent()?;
+    let lone_if = statement.kind() == "if_statement"
+        && statement
+            .child_by_field_name("condition")
+            .is_some_and(|c| c.id() == cond.id())
+        && !statement
+            .parent()
+            .is_some_and(|g| matches!(g.kind(), "else_clause" | "if_statement"))
+        && statement.child_by_field_name("alternative").is_none();
+    let arm = statement.child_by_field_name("consequence")?;
+    (lone_if && !spans(&arm, call) && guard_dominance::always_diverges_with(&arm, ends_path))
+        .then_some(false)
+}
+
+/// The byte span of the arm a false guard skips, when control never falls
+/// out of that arm: `if (strlen(src) >= sizeof dst) { log(); return
+/// -EINVAL; }`. Nothing in it runs before a copy past the `if`, so what it
+/// writes or calls cannot change the objects the copy reads. The arm must
+/// end in a `return`, `goto`, `break`, `continue` or a call `ends_path`
+/// accepts ([`guard_dominance::always_diverges_with`]), and no `break` or
+/// `continue` in it may continue at a loop or `switch` that does not hold
+/// the copy; a label in it is refused by [`entered_between`] as any label
+/// between guard and copy is.
+fn exiting_rejection(
+    cond: &Node,
+    call: &Node,
+    ends_path: &dyn Fn(&Node) -> bool,
+) -> Option<(usize, usize)> {
+    let mut condition = *cond;
+    while let Some(parent) = condition.parent() {
+        if parent.kind() != "parenthesized_expression" {
+            break;
+        }
+        condition = parent;
+    }
+    let statement = condition.parent()?;
+    let is_condition = statement.kind() == "if_statement"
+        && statement
+            .child_by_field_name("condition")
+            .is_some_and(|c| c.id() == condition.id());
+    if !is_condition {
+        return None;
+    }
+    let arm = statement.child_by_field_name("consequence")?;
+    (!spans(&arm, call)
+        && guard_dominance::always_diverges_with(&arm, ends_path)
+        && !escapes(&arm, call))
+    .then(|| (arm.start_byte(), arm.end_byte()))
+}
+
+/// Whether a `break` or `continue` in `arm` continues outside it at a loop
+/// or `switch` that does not hold `call`. One whose target holds the call
+/// either skips the call or runs the guard again before it.
+fn escapes(arm: &Node, call: &Node) -> bool {
+    query::find_first_descendant(*arm, |n| {
+        let is_break = n.kind() == "break_statement";
+        if !is_break && n.kind() != "continue_statement" {
+            return false;
+        }
+        let mut current = n;
+        while let Some(parent) = current.parent() {
+            let catches = matches!(
+                parent.kind(),
+                "while_statement" | "do_statement" | "for_statement"
+            ) || (is_break && parent.kind() == "switch_statement");
+            if catches {
+                return !spans(&arm, &parent) && !spans(&parent, call);
+            }
+            if parent.kind() == "function_definition" {
+                return true;
+            }
+            current = parent;
+        }
+        true
+    })
+    .is_some()
+}
+
 fn spans(outer: &Node, inner: &Node) -> bool {
     inner.start_byte() >= outer.start_byte() && inner.end_byte() <= outer.end_byte()
 }
@@ -468,10 +591,13 @@ fn touched_between(
     func: &Node,
     proof: &Node,
     call: &Node,
+    skipped: Option<(usize, usize)>,
     objects: &Objects,
     source: &str,
 ) -> bool {
     let between = Between::new(proof, call, source);
+    let in_skipped =
+        |n: &Node| skipped.is_some_and(|(lo, hi)| n.start_byte() >= lo && n.start_byte() < hi);
     let rooted_at_object = |operand: Option<Node>| {
         operand.is_some_and(|op| {
             root_identifier(&op).is_some_and(|id| {
@@ -499,10 +625,31 @@ fn touched_between(
                     && p.child_by_field_name("function")
                         .is_some_and(|f| f.id() == n.id())
             });
-        !strlen_callee && declarator_id(n, source).is_none()
+        let name = get_node_text(n, source);
+        !strlen_callee
+            && declarator_id(n, source).is_none()
+            && !ast_utils::enumerator_in_scope(n, name, source)
+            && library_effects::standard_object_name(name).is_none()
+    };
+    // The same for a name in type position, which a macro may hide a write
+    // in (`#define T src = big; (void)` then `T x;`): it must resolve to a
+    // typedef, or be a standard type name. A struct, union or enum tag is
+    // no macro use.
+    let unresolved_type = |n: &Node| {
+        let tag = n.parent().is_some_and(|p| {
+            matches!(
+                p.kind(),
+                "struct_specifier" | "union_specifier" | "enum_specifier"
+            )
+        });
+        let name = get_node_text(n, source);
+        !tag && declarator_id(n, source).is_none()
+            && ast_utils::typedef_definition_in_scope(n, name, source).is_none()
+            && (!standard_type_name(name) || file_defines_macro(n, name, source))
     };
     query::find_first_descendant(*func, |n| {
         between.holds(&n)
+            && !in_skipped(&n)
             && match n.kind() {
                 "assignment_expression" => may_write_source(n.child_by_field_name("left")),
                 "update_expression" => may_write_source(n.child_by_field_name("argument")),
@@ -515,6 +662,7 @@ fn touched_between(
                     f.kind() == "identifier" && get_node_text(&f, source) == "strlen"
                 }),
                 "identifier" => unresolved_name(&n),
+                "type_identifier" => unresolved_type(&n),
                 // An output operand or a "memory" clobber writes what the
                 // asm names, which the AST does not say.
                 "gnu_asm_expression" => true,
@@ -526,6 +674,24 @@ fn touched_between(
 
 /// The identifier an lvalue is rooted at: `buf` for `buf`, `buf[i]`,
 /// `*buf`, `buf.f`, `(buf)`, `(char *)buf`.
+/// A type name the standard headers declare
+/// ([`expr_type::is_standard_typedef_name`]), or any `_t` name, a suffix
+/// POSIX reserves for types.
+fn standard_type_name(name: &str) -> bool {
+    name.ends_with("_t") || expr_type::is_standard_typedef_name(name)
+}
+
+/// Whether the file holding `node` defines a macro named `name`, in any arm.
+fn file_defines_macro(node: &Node, name: &str, source: &str) -> bool {
+    let root = ast_utils::tree_root(node);
+    query::find_first_descendant(root, |n| {
+        matches!(n.kind(), "preproc_def" | "preproc_function_def")
+            && n.child_by_field_name("name")
+                .is_some_and(|m| get_node_text(&m, source) == name)
+    })
+    .is_some()
+}
+
 fn root_identifier<'a>(node: &Node<'a>) -> Option<Node<'a>> {
     let mut n = guard_dominance::strip_arg_wrappers(node);
     loop {
