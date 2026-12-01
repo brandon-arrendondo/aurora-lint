@@ -2063,19 +2063,6 @@ fn may_run_caller_code(n: &Node, source: &str, macros: &MacroWriteTable) -> bool
     }
 }
 
-/// The call `node` (inside any parens and casts) is an argument of.
-fn enclosing_call<'a>(node: &Node<'a>) -> Option<Node<'a>> {
-    let mut n = *node;
-    while let Some(parent) = n.parent() {
-        match parent.kind() {
-            "parenthesized_expression" | "cast_expression" => n = parent,
-            "argument_list" => return parent.parent().filter(|c| c.kind() == "call_expression"),
-            _ => return None,
-        }
-    }
-    None
-}
-
 /// Whether the value `call` returns may reach anything that outlives the
 /// statement, so may be a pointer it was handed (`int *q = keep(&rc);`). Not
 /// so for a call whose value is discarded (a full expression statement, a
@@ -2114,20 +2101,6 @@ fn call_result_may_carry_pointer(call: &Node, source: &str) -> bool {
         }
     }
     true
-}
-
-/// Whether `node`, inside any parens and casts, is itself an argument of a
-/// call.
-fn is_call_argument(node: &Node) -> bool {
-    let mut n = *node;
-    while let Some(parent) = n.parent() {
-        match parent.kind() {
-            "parenthesized_expression" | "cast_expression" => n = parent,
-            "argument_list" => return true,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// `SETRC`, `RETRY2`: a name spelled the way C spells macros. An
@@ -2357,19 +2330,22 @@ impl WriteIndex {
         let mut by_root: HashMap<String, Vec<IndexedWrite>> = HashMap::new();
         let mut address_taken = HashSet::new();
         let mut copied: HashMap<String, Vec<IndexedWrite>> = HashMap::new();
-        let mut escapes: Vec<(WriteSite, Node)> = Vec::new();
+        let mut escapes: Vec<(WriteSite, usize)> = Vec::new();
         let mut calls = Vec::new();
         let mut labels: HashMap<String, usize> = HashMap::new();
         let mut gotos: Vec<(String, usize, usize)> = Vec::new();
-        let mut pending = vec![*node];
-        while let Some(n) = pending.pop() {
+        let mut handed = HashSet::new();
+        let mut pending = vec![(*node, None)];
+        while let Some((n, outer_loop)) = pending.pop() {
             for site in node_write_sites(&n, source, macros, &shadowed) {
                 by_root.entry(site.root).or_default().push(site.write);
             }
             Self::note_pointer_flow(
                 &n,
+                outer_loop,
                 source,
                 &shadowed,
+                &mut handed,
                 &mut address_taken,
                 &mut copied,
                 &mut escapes,
@@ -2394,7 +2370,13 @@ impl WriteIndex {
                 }
                 _ => {}
             }
-            pending.extend(n.child_nodes());
+            let inner_loop = match n.kind() {
+                "for_statement" | "while_statement" | "do_statement" => {
+                    outer_loop.or(Some(n.start_byte()))
+                }
+                _ => outer_loop,
+            };
+            pending.extend(n.child_nodes().map(|c| (c, inner_loop)));
         }
         for sites in by_root.values_mut() {
             sites.sort_by_key(|w| w.byte);
@@ -2418,12 +2400,11 @@ impl WriteIndex {
             back_edges: back_edges.into_iter().map(|(s, e)| s..e).collect(),
             shadowed,
         };
-        for (mut site, call) in escapes {
-            let loops = enclosing_loop_spans(Some(call), &index);
-            site.write.byte = loops
-                .iter()
-                .map(|span| span.start)
-                .fold(call.start_byte(), usize::min);
+        for (mut site, call_start) in escapes {
+            // A backward `goto` around the call is a loop too.
+            for edge in index.back_edges.iter().filter(|e| e.contains(&call_start)) {
+                site.write.byte = site.write.byte.min(edge.start);
+            }
             index.escaped.entry(site.root).or_default().push(site.write);
         }
         index
@@ -2433,31 +2414,26 @@ impl WriteIndex {
     /// keeps `x`'s address; a pointer copied into a variable keeps what it
     /// points to; `&x` or a pointer handed to a call escapes to the callee,
     /// which may keep it, and through the call's value when that is kept.
-    fn note_pointer_flow<'t>(
-        n: &Node<'t>,
+    /// A call's arguments are read at the call, which the walk reaches
+    /// before them (`handed` records the `&x` it read there), so no node
+    /// asks for its parent: tree-sitter finds a parent by walking down from
+    /// the root. An escape starts at `outer_loop`, the start of the
+    /// outermost loop around `n`, when there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn note_pointer_flow(
+        n: &Node,
+        outer_loop: Option<usize>,
         source: &str,
         shadowed: &HashSet<String>,
+        handed: &mut HashSet<usize>,
         address_taken: &mut HashSet<String>,
         copied: &mut HashMap<String, Vec<IndexedWrite>>,
-        escapes: &mut Vec<(WriteSite, Node<'t>)>,
+        escapes: &mut Vec<(WriteSite, usize)>,
     ) {
         let at = n.start_byte();
         if let Some(operand) = address_of_operand(n) {
-            let Some(lv) = lvalue_of(&operand, source) else {
-                return;
-            };
-            match enclosing_call(n) {
-                Some(call) if !call_result_may_carry_pointer(&call, source) => {
-                    let operand = unwrap_parens_and_casts(&operand);
-                    escapes.extend(write_site_at(&operand, at, false, source, shadowed).map(
-                        |mut site| {
-                            site.write.within =
-                                (operand.kind() != "identifier").then(|| lv.clone());
-                            (site, call)
-                        },
-                    ));
-                }
-                _ => {
+            if !handed.contains(&n.id()) {
+                if let Some(lv) = lvalue_of(&operand, source) {
                     address_taken.insert(lv.root_var().to_string());
                 }
             }
@@ -2466,7 +2442,8 @@ impl WriteIndex {
         let value = match n.kind() {
             "init_declarator" => n.child_by_field_name("value"),
             "assignment_expression" => n.child_by_field_name("right"),
-            _ => None,
+            "call_expression" => None,
+            _ => return,
         };
         if let Some(value) = value.map(|v| unwrap_parens_and_casts(&v)) {
             if is_variable_or_field_chain(&value) {
@@ -2476,22 +2453,43 @@ impl WriteIndex {
             }
             return;
         }
-        if !is_call_argument(n) || !is_variable_or_field_chain(n) {
-            return;
-        }
-        let Some(call) = enclosing_call(n) else {
+        let Some(args) = n.child_by_field_name("arguments") else {
             return;
         };
-        let Some(site) = write_site_at(n, at, true, source, shadowed) else {
-            return;
-        };
-        if call_result_may_carry_pointer(&call, source) {
-            copied
-                .entry(site.root.clone())
-                .or_default()
-                .push(site.write.clone());
+        let carries = call_result_may_carry_pointer(n, source);
+        let from = outer_loop.map_or(at, |l| l.min(at));
+        for arg in args.named_child_nodes() {
+            let arg = unwrap_parens_and_casts(&arg);
+            let site = if let Some(operand) = address_of_operand(&arg) {
+                handed.insert(arg.id());
+                let Some(lv) = lvalue_of(&operand, source) else {
+                    continue;
+                };
+                if carries {
+                    address_taken.insert(lv.root_var().to_string());
+                    continue;
+                }
+                let operand = unwrap_parens_and_casts(&operand);
+                write_site_at(&operand, from, false, source, shadowed).map(|mut site| {
+                    site.write.within = (operand.kind() != "identifier").then(|| lv.clone());
+                    site
+                })
+            } else if is_variable_or_field_chain(&arg) {
+                let site = write_site_at(&arg, from, true, source, shadowed);
+                if carries {
+                    if let Some(site) = &site {
+                        copied
+                            .entry(site.root.clone())
+                            .or_default()
+                            .push(site.write.clone());
+                    }
+                }
+                site
+            } else {
+                None
+            };
+            escapes.extend(site.map(|site| (site, at)));
         }
-        escapes.push((site, call));
     }
 
     /// Whether a site starting inside `span` may change the value `pred`
