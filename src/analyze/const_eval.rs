@@ -3471,68 +3471,21 @@ fn try_evaluate_range_uncached(
             let op_text = op.utf8_text(source.as_bytes()).ok()?;
             let r = try_evaluate_range_inner(&arg, source, macros, var_ranges, fmacros, memo)?;
             let one = ValueRange::exact(1);
-            match op_text {
+            let computed = match op_text {
                 "++" => r.add(&one),
                 "--" => r.sub(&one),
                 _ => None,
+            }?;
+            // `++E` is `E += 1` (C11 6.5.3.1p2), so its value is the one
+            // stored in `E`, converted as a compound assignment's is.
+            if op.start_byte() < arg.start_byte() {
+                stored_in_narrow_target(&arg, computed, source)
+            } else {
+                Some(computed)
             }
         }
         _ => None,
     }
-}
-
-/// The value an assignment to `target` has, given the range of the value
-/// computed for it: the value stored, which is the computed one converted to
-/// `target`'s type (C11 6.5.16p3). Only a type narrower than `int` is
-/// converted here: arithmetic on it is done in `int` after promotion and
-/// cannot overflow, so a computed value outside the type is converted, and
-/// `signed char c; c |= 0x80` stores -128, not 128. A computed range that
-/// fits the least range the standard gives the type (C11 5.2.4.2.1) is
-/// stored as it is in every implementation; any other converts to a value
-/// that depends on the implementation's width or is reduced modulo it, and
-/// is unknown. A target of `int` or wider keeps the computed range, which is
-/// what a check for an assignment that overflows reads.
-fn stored_in_narrow_target(
-    target: &Node,
-    computed: ValueRange,
-    source: &str,
-) -> Option<ValueRange> {
-    use crate::utility::cert_c::data_model::Rank;
-    use crate::utility::cert_c::expr_type::{expr_type, CType, Sign, TypeEnv};
-    let (typedefs, fields, shapes, aliases) = (
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-    );
-    let env = TypeEnv::new(
-        &typedefs,
-        &fields,
-        &shapes,
-        &aliases,
-        crate::utility::cert_c::data_model::IntFacts::ISO,
-    );
-    let least = match expr_type(target, source, &env) {
-        Some(CType::Int { rank, sign }) => match (rank, sign) {
-            (Rank::Bool, _) => (0, 1),
-            (Rank::Char, Sign::Signed) => (-127, 127),
-            (Rank::Char, Sign::Unsigned) => (0, 255),
-            (Rank::Char, Sign::PlainChar) => (0, 127),
-            (Rank::Short, Sign::Signed) => (-32_767, 32_767),
-            (Rank::Short, Sign::Unsigned) => (0, 65_535),
-            _ => return Some(computed),
-        },
-        Some(CType::IntOfWidth {
-            sign,
-            max_bits: Some(bits),
-            ..
-        }) if bits < 16 => match sign {
-            Sign::Unsigned => (0, (1i64 << bits) - 1),
-            _ => (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
-        },
-        _ => return Some(computed),
-    };
-    (computed.min >= least.0 && computed.max <= least.1).then_some(computed)
 }
 
 /// The range of `x % c`, or of `x %= c`, when the range of `x` is not known
@@ -3597,6 +3550,125 @@ fn remainder_of_unknown(
         -bound
     };
     Some(ValueRange::new(min, bound))
+}
+
+/// The value an assignment to `target` has, given the range of the value
+/// computed for it: the value stored, which is the computed one converted to
+/// `target`'s type (C11 6.5.16p3). Only a type narrower than `int` is
+/// converted here: arithmetic on it is done in `int` after promotion and
+/// cannot overflow, so a computed value outside the type is converted, and
+/// `signed char c; c |= 0x80` stores -128, not 128. A computed range that
+/// fits the least range the standard gives the type (C11 5.2.4.2.1) is
+/// stored as it is in every implementation; any other converts to a value
+/// that depends on the implementation's width or is reduced modulo it, and
+/// is unknown. A target of `int` or wider keeps the computed range, which is
+/// what a check for an assignment that overflows reads. A 16-bit
+/// exact-width type converts too: `uint16_t` is promoted like `unsigned
+/// short` wherever `int` is wider, and where it is not, the arithmetic
+/// wraps or overflows in the type itself. A target declared through this
+/// file's typedefs (`typedef signed char s8;`) is typed through them, found
+/// by declaration ([`target_typedefs`]); a type a header names stays
+/// unknown and keeps the computed range.
+fn stored_in_narrow_target(
+    target: &Node,
+    computed: ValueRange,
+    source: &str,
+) -> Option<ValueRange> {
+    use crate::utility::cert_c::data_model::Rank;
+    use crate::utility::cert_c::expr_type::{expr_type, CType, Sign, TypeEnv};
+    let typedefs = target_typedefs(target, source);
+    let (fields, shapes, aliases) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let env = TypeEnv::new(
+        &typedefs,
+        &fields,
+        &shapes,
+        &aliases,
+        crate::utility::cert_c::data_model::IntFacts::ISO,
+    );
+    let least = match expr_type(target, source, &env) {
+        Some(CType::Int { rank, sign }) => match (rank, sign) {
+            (Rank::Bool, _) => (0, 1),
+            (Rank::Char, Sign::Signed) => (-127, 127),
+            (Rank::Char, Sign::Unsigned) => (0, 255),
+            (Rank::Char, Sign::PlainChar) => (0, 127),
+            (Rank::Short, Sign::Signed) => (-32_767, 32_767),
+            (Rank::Short, Sign::Unsigned) => (0, 65_535),
+            _ => return Some(computed),
+        },
+        Some(CType::IntOfWidth {
+            sign,
+            max_bits: Some(bits),
+            ..
+        }) if bits <= 16 => match sign {
+            Sign::Unsigned => (0, (1i64 << bits) - 1),
+            _ => (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
+        },
+        _ => return Some(computed),
+    };
+    (computed.min >= least.0 && computed.max <= least.1).then_some(computed)
+}
+
+/// The typedefs `target`'s declared type goes through, as `name -> the
+/// type it names`, for [`stored_in_narrow_target`]: the object `target`
+/// designates (through parentheses, `*` and `[]`) is resolved to its
+/// declaration, and each typedef name in the chain from its type to the
+/// first that is not one to the `type_definition` in scope where the name is
+/// written (ADR-0006). A link whose declarator derives (`typedef char *P;`)
+/// ends the chain, as does a name this file does not define.
+fn target_typedefs(target: &Node, source: &str) -> HashMap<String, String> {
+    use crate::utility::cert_c::ast_utils::{
+        resolve_identifier_declarator, typedef_definition_in_scope,
+    };
+    let mut typedefs = HashMap::new();
+    let mut base = *target;
+    loop {
+        base = match base.kind() {
+            "parenthesized_expression" => match base.named_child(0) {
+                Some(inner) => inner,
+                None => return typedefs,
+            },
+            "subscript_expression" | "pointer_expression" => {
+                match base.child_by_field_name("argument") {
+                    Some(inner) => inner,
+                    None => return typedefs,
+                }
+            }
+            "identifier" => break,
+            _ => return typedefs,
+        };
+    }
+    let Ok(name) = base.utf8_text(source.as_bytes()) else {
+        return typedefs;
+    };
+    let Some((declaration, _)) = resolve_identifier_declarator(&base, name, source) else {
+        return typedefs;
+    };
+    let mut ty = declaration.child_by_field_name("type");
+    while let Some(type_node) = ty.filter(|t| t.kind() == "type_identifier") {
+        let Ok(alias) = type_node.utf8_text(source.as_bytes()) else {
+            break;
+        };
+        if typedefs.contains_key(alias) {
+            break;
+        }
+        let Some(definition) = typedef_definition_in_scope(&type_node, alias, source) else {
+            break;
+        };
+        let plain = definition
+            .children_by_field_name("declarator", &mut definition.walk())
+            .any(|d| {
+                d.kind() == "type_identifier" && d.utf8_text(source.as_bytes()).ok() == Some(alias)
+            });
+        let Some(aliased) = definition.child_by_field_name("type").filter(|_| plain) else {
+            break;
+        };
+        let Ok(spelling) = aliased.utf8_text(source.as_bytes()) else {
+            break;
+        };
+        typedefs.insert(alias.to_string(), spelling.to_string());
+        ty = Some(aliased);
+    }
+    typedefs
 }
 
 /// The range a standard library function's return value is confined to by
@@ -7032,6 +7104,64 @@ int f(unsigned long s) { return LINEBITS(s); }
         assert_eq!(
             assignment_value_range("int c;", "(c += 0x7fffffff)", ValueRange::exact(1)),
             Some(ValueRange::exact(0x8000_0000))
+        );
+    }
+
+    /// A 16-bit exact-width target converts like `unsigned short`, a
+    /// target declared through this file's typedefs is typed through them,
+    /// and `++c` stores what `c += 1` does, while `c++` is not an assignment
+    /// value of this kind and keeps its range.
+    #[test]
+    fn a_narrow_target_is_typed_through_typedefs_and_increments() {
+        let max16 = ValueRange::exact(65_535);
+        assert_eq!(
+            assignment_value_range("uint16_t c;", "(c += 1)", max16),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("unsigned short c;", "(c += 1)", max16),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("uint16_t c;", "(c -= 1)", max16),
+            Some(ValueRange::exact(65_534))
+        );
+        let zero = ValueRange::exact(0);
+        assert_eq!(
+            assignment_value_range("typedef signed char s8; s8 c;", "(c |= 0x80)", zero),
+            None
+        );
+        assert_eq!(
+            assignment_value_range(
+                "typedef signed char s8; typedef s8 t8; t8 c;",
+                "(c |= 0x80)",
+                zero
+            ),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("typedef int wide; wide c;", "(c |= 0x80)", zero),
+            Some(ValueRange::exact(0x80))
+        );
+        // A local of the typedef's name hides it (ADR-0006): `s8` here is
+        // an object, and `c` is declared in another scope with a header
+        // type this file does not show.
+        assert_eq!(
+            assignment_value_range("my_t c; { int s8; }", "(c |= 0x80)", zero),
+            Some(ValueRange::exact(0x80))
+        );
+        let max8 = ValueRange::exact(255);
+        assert_eq!(
+            assignment_value_range("unsigned char c;", "++c", max8),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("unsigned char c;", "--c", max8),
+            Some(ValueRange::exact(254))
+        );
+        assert_eq!(
+            assignment_value_range("int c;", "++c", max8),
+            Some(ValueRange::exact(256))
         );
     }
 
