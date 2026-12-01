@@ -2286,8 +2286,20 @@ impl Int30C {
                         file_macros: None,
                     },
                 );
+            // An unsigned sum or product narrower than `size_t` wraps in its
+            // own type before the conversion: `n + 1` on an `unsigned` is 0
+            // at `UINT_MAX`, however wide `size_t` is.
+            let in_their_types = const_eval::operations_stay_in_their_types(
+                check_node,
+                source,
+                &macros,
+                vra_ranges.as_ref(),
+                type_map.env,
+                self.data_model.get(),
+                const_eval::OperationsChecked::UnsignedNarrowerThan(self.size_t_bits()),
+            );
             drop(macros);
-            if (fits_size_t && !wraps_32_size_t) || constant_not_evaluated {
+            if (fits_size_t && !wraps_32_size_t && in_their_types) || constant_not_evaluated {
                 continue;
             }
             if self.has_allocation_size_guard(node, check_node, source) {

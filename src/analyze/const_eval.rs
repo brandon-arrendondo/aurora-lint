@@ -4721,6 +4721,149 @@ fn expression_fits_in_signed_vra_within(
     expression_fits_in_signed_given(node, source, macros, bits, loop_ranges(), memo)
 }
 
+/// Which arithmetic operations [`operations_stay_in_their_types`] checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationsChecked {
+    /// Those performed in a signed type, whose overflow is undefined.
+    Signed,
+    /// Those performed in an unsigned type of fewer than this many bits:
+    /// one narrower than the `size_t` its result converts to, where a wrap
+    /// gives a wrong size although the conversion is exact.
+    UnsignedNarrowerThan(u32),
+}
+
+/// Whether every arithmetic operation (`+`, `-`, `*`, `<<`) of `node`, of
+/// the kind `checked` names, provably stays in the range of the type it is
+/// performed in: its type after the integer promotions and the usual
+/// arithmetic conversions (C11 6.3.1.1, 6.3.1.8), as [`expr_type`] reads it
+/// under `facts`, on every target the data model allows. A range the
+/// operation's operands do not give is not proven. An operation whose type
+/// is not known (a product of two `uint16_t` under ISO C, `int` or
+/// `unsigned int` arithmetic by the target), pointer arithmetic, or another
+/// kind is not checked here, nor is anything inside a `sizeof` or a call's
+/// arguments.
+///
+/// A size computed as `n + 1` from an `int n` is converted to `size_t` only
+/// after the addition, so the addition overflows at `INT_MAX` whatever the
+/// width of `size_t`: testing the result against `size_t`, or against 64
+/// bits, reads every `int` sum as safe on a target with a 64-bit `size_t`.
+///
+/// [`expr_type`]: crate::utility::cert_c::expr_type::expr_type
+pub fn operations_stay_in_their_types(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    vra_var_ranges: Option<&VarRangeMap>,
+    env: &crate::utility::cert_c::expr_type::TypeEnv,
+    facts: IntFacts,
+    checked: OperationsChecked,
+) -> bool {
+    operation_outside_its_type(node, source, macros, vra_var_ranges, env, facts, checked).is_none()
+}
+
+/// The first operation [`operations_stay_in_their_types`] does not prove
+/// stays in its type, outermost first; `None` when every one does.
+pub fn operation_outside_its_type<'t>(
+    node: &Node<'t>,
+    source: &str,
+    macros: &MacroConstantMap,
+    vra_var_ranges: Option<&VarRangeMap>,
+    env: &crate::utility::cert_c::expr_type::TypeEnv,
+    facts: IntFacts,
+    checked: OperationsChecked,
+) -> Option<Node<'t>> {
+    use crate::utility::cert_c::absolute_value::IntegerValues;
+    use crate::utility::cert_c::expr_type::{expr_type, CType};
+    let syntactic;
+    let var_ranges = match vra_var_ranges {
+        Some(ranges) => ranges,
+        None => {
+            let loop_ranges = extract_loop_var_ranges(node, source, macros);
+            let mut ranges = loop_ranges.clone();
+            resolve_identifiers_in_expr_with(node, source, macros, &loop_ranges, &mut ranges, None);
+            syntactic = ranges;
+            &syntactic
+        }
+    };
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "parenthesized_expression" | "unary_expression" => {
+                stack.extend(n.named_children(&mut n.walk()));
+                continue;
+            }
+            "cast_expression" => {
+                stack.extend(n.child_by_field_name("value"));
+                continue;
+            }
+            "binary_expression" => {}
+            _ => continue,
+        }
+        stack.extend(n.child_by_field_name("left"));
+        stack.extend(n.child_by_field_name("right"));
+        let Some(op) = n.child_by_field_name("operator") else {
+            continue;
+        };
+        if !matches!(
+            ast_utils::get_node_text(&op, source),
+            "+" | "-" | "*" | "<<"
+        ) {
+            continue;
+        }
+        // Pointer arithmetic, and arithmetic on a pointer difference
+        // (`end - p + 1`), is bounded by the object the pointers point into.
+        let involves_pointer = |operand: Node| {
+            let mut stack = vec![operand];
+            while let Some(m) = stack.pop() {
+                if expr_type(&m, source, env)
+                    .is_some_and(|t| matches!(t, CType::Pointer(_) | CType::Array(_)))
+                {
+                    return true;
+                }
+                if matches!(m.kind(), "binary_expression" | "parenthesized_expression") {
+                    stack.extend(m.named_children(&mut m.walk()));
+                }
+            }
+            false
+        };
+        if ["left", "right"]
+            .iter()
+            .filter_map(|side| n.child_by_field_name(side))
+            .any(involves_pointer)
+        {
+            continue;
+        }
+        let Some(ty) = expr_type(&n, source, env) else {
+            continue;
+        };
+        if !matches!(ty, CType::Int { .. } | CType::IntOfWidth { .. }) {
+            continue;
+        }
+        let Some(values) = IntegerValues::of(&ty, facts) else {
+            continue;
+        };
+        let applies = match (checked, values.signed) {
+            (OperationsChecked::Signed, Some(true)) => true,
+            (OperationsChecked::UnsignedNarrowerThan(bits), Some(false)) => values.width.min < bits,
+            _ => false,
+        };
+        if !applies {
+            continue;
+        }
+        let Some((min, max)) = values.guaranteed_bounds() else {
+            return Some(n);
+        };
+        let Some(range) = try_evaluate_range_inner(&n, source, macros, var_ranges, None, None)
+        else {
+            return Some(n);
+        };
+        if i128::from(range.min) < min || i128::from(range.max) > max {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// Returns true only when the expression *definitely* overflows the signed
 /// bound — i.e. its entire computed value range lies outside the representable
 /// band (every value overflows), such as `INT_MAX + 1` → `[INT_MAX+1,

@@ -1867,7 +1867,11 @@ impl Int32C {
                     // an earlier fix), and reads a two-stage `(a * b) * sizeof(T)`
                     // as unsigned throughout -- the inner signed product is
                     // an earlier fix's.
-                    let Some(signed) = self.signed_arithmetic_in(check_node, source, type_map)
+                    let Some(signed) = self
+                        .signed_arithmetic_in(check_node, source, type_map)
+                        .or_else(|| {
+                            self.promoted_operation_outside_int(check_node, source, type_map)
+                        })
                     else {
                         arg_idx += 1;
                         continue;
@@ -1914,7 +1918,18 @@ impl Int32C {
                             32,
                             vra_ranges.as_ref(),
                         );
-                        if fits_64 && !wraps_32_size_t {
+                        // The sum or product itself is done in its own type
+                        // before that conversion, and must fit it too.
+                        let in_their_types = const_eval::operations_stay_in_their_types(
+                            check_node,
+                            source,
+                            &macros,
+                            vra_ranges.as_ref(),
+                            type_map.env,
+                            self.data_model.get(),
+                            const_eval::OperationsChecked::Signed,
+                        );
+                        if fits_64 && !wraps_32_size_t && in_their_types {
                             arg_idx += 1;
                             continue;
                         }
@@ -2007,7 +2022,11 @@ impl Int32C {
                         // . The predicate below unwraps parentheses,
                         // treats pointer arithmetic as not-integer, and looks
                         // INSIDE an unsigned product for a signed sub-term.
-                        let Some(signed) = self.signed_arithmetic_in(&arg_node, source, type_map)
+                        let Some(signed) = self
+                            .signed_arithmetic_in(&arg_node, source, type_map)
+                            .or_else(|| {
+                                self.promoted_operation_outside_int(&arg_node, source, type_map)
+                            })
                         else {
                             return;
                         };
@@ -2027,12 +2046,24 @@ impl Int32C {
                             // Use const_eval to check if the arithmetic provably fits
                             let macros = self.current_macros.borrow();
                             let vra_ranges = self.vra_var_ranges_at(&arg_node, source);
+                            // Fitting 64 bits is not enough: the arithmetic is
+                            // done in its own type before the conversion to
+                            // `size_t`, and `n + 1` on an `int` overflows at
+                            // `INT_MAX`.
                             if const_eval::expression_fits_in_signed_vra(
                                 &arg_node,
                                 source,
                                 &macros,
                                 64,
                                 vra_ranges.as_ref(),
+                            ) && const_eval::operations_stay_in_their_types(
+                                &arg_node,
+                                source,
+                                &macros,
+                                vra_ranges.as_ref(),
+                                type_map.env,
+                                self.data_model.get(),
+                                const_eval::OperationsChecked::Signed,
                             ) {
                                 return;
                             }
@@ -2145,6 +2176,30 @@ impl Int32C {
     /// of it for THIS operation. Anything else -- signed, narrow, or
     /// unresolved -- counts, so an operand this rule cannot type keeps the
     /// report it always had.
+    /// An operation of `node` done in a signed type after the integer
+    /// promotions that may leave that type's range, for an expression
+    /// [`Self::signed_arithmetic_in`] reads as unsigned by its operands'
+    /// declared types: `p->w * p->w` on two `uint16_t` members is `int`
+    /// arithmetic (C11 6.3.1.1p2), and overflows `int` above 46340.
+    fn promoted_operation_outside_int<'a>(
+        &self,
+        node: &Node<'a>,
+        source: &str,
+        type_map: &FileTypes,
+    ) -> Option<Node<'a>> {
+        let macros = self.current_macros.borrow();
+        let vra_ranges = self.vra_var_ranges_at(node, source);
+        const_eval::operation_outside_its_type(
+            node,
+            source,
+            &macros,
+            vra_ranges.as_ref(),
+            type_map.env,
+            self.data_model.get(),
+            const_eval::OperationsChecked::Signed,
+        )
+    }
+
     fn signed_arithmetic_in<'a>(
         &self,
         node: &Node<'a>,
