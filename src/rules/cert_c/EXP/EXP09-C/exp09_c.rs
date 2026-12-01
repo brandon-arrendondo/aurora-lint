@@ -25,8 +25,9 @@
 //! the `alloca` extension) whose size has an integer-literal factor and no
 //! `sizeof` anywhere in it: `malloc(16)`, `malloc(n * 4)`, `calloc(4, n)`.
 //! For `calloc` both arguments are factors of the size, so `calloc(10,
-//! sizeof(int))` names its element size and is not reported. A constant a
-//! macro spells is not read.
+//! sizeof(int))` names its element size and is not reported, and a count
+//! of one element (`calloc(1, size)`) names no size. A constant a macro
+//! spells is not read.
 //!
 //! EXP09-C-EX1 exempts an allocation for a character type, whose size is 1
 //! by definition: the type the result is presumed to be for (TS 17961 5.21
@@ -110,7 +111,19 @@ impl CertRule for Exp09C {
             {
                 continue;
             }
-            let Some(literal) = sizes.iter().rev().find_map(literal_factor) else {
+            // calloc's count of one element (`calloc(1, size)`, a zeroing
+            // allocator) names no type's size.
+            let one_element = |arg: &Node| {
+                name == "calloc"
+                    && arg.id() == sizes[0].id()
+                    && get_node_text(&strip_parens(arg), source) == "1"
+            };
+            let Some(literal) = sizes
+                .iter()
+                .rev()
+                .filter(|arg| !one_element(arg))
+                .find_map(literal_factor)
+            else {
                 continue;
             };
             let literal_value = get_node_text(&literal, source);

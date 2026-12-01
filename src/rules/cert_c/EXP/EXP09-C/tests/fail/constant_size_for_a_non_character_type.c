@@ -6,7 +6,8 @@
  *
  * A constant factor of the allocated size, with no sizeof, for an object
  * that is not of a character type: whole sizes, a factor of a product,
- * either calloc argument, and every allocation function.
+ * either calloc argument (a count other than one), and every allocation
+ * function.
  */
 
 #include <stdlib.h>

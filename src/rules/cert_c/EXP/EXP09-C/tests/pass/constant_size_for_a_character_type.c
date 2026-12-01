@@ -6,7 +6,8 @@
  * EXP09-C-EX1: an allocation for a character type, whose size is 1 by
  * definition, may give its size as a constant. The type is the one the
  * result is stored in or cast to, typedefs resolved. A size with no
- * constant factor, or with a sizeof, is not reported for any type.
+ * constant factor, or with a sizeof, is not reported for any type, nor is
+ * a calloc of one element.
  */
 
 #include <stdlib.h>
@@ -31,6 +32,7 @@ void allocate_characters(size_t n, struct record *r)
     int *counted = malloc(n);
     int *sized = calloc(10, sizeof(int));
     char *line = malloc(n + 1);
+    int *one = calloc(1, n);
 
     last_line = malloc(64);
     r->name = malloc(64);
@@ -45,4 +47,5 @@ void allocate_characters(size_t n, struct record *r)
     free(counted);
     free(sized);
     free(line);
+    free(one);
 }
