@@ -11777,15 +11777,62 @@ impl Arr30C {
                         "subscript_expression",
                     ))
                     .chain(query::find_descendants_of_kind(size, "identifier"))
-                    .any(|n| match n.kind() {
-                        "subscript_expression" => true,
-                        "identifier" => {
-                            resolve_identifier_declarator(&n, get_node_text(&n, source), source)
-                                .is_some()
+                    .any(|n| {
+                        if let Some(unevaluated) = Self::unevaluated_operand_holder(&n, &size) {
+                            return Self::operand_of_unevaluated_is_vla(
+                                &unevaluated,
+                                source,
+                                buffers,
+                            );
                         }
-                        _ => false,
+                        match n.kind() {
+                            "subscript_expression" => true,
+                            "identifier" => {
+                                resolve_identifier_declarator(&n, get_node_text(&n, source), source)
+                                    .is_some()
+                            }
+                            _ => false,
+                        }
                     })
             })
+    }
+
+    /// The `sizeof` or `_Alignof` between `node` and `size` (inclusive)
+    /// whose operand `node` is in, if any. Its operand is not evaluated
+    /// unless it has variable length array type (C11 6.5.3.4p2), so what
+    /// it names says nothing about whether `size` is constant: `[sizeof x]`
+    /// with `int x` is an integer constant expression.
+    fn unevaluated_operand_holder<'t>(node: &Node<'t>, size: &Node<'t>) -> Option<Node<'t>> {
+        std::iter::successors(Some(*node), Node::parent)
+            .take_while(|n| n.start_byte() >= size.start_byte() && n.end_byte() <= size.end_byte())
+            .find(|n| matches!(n.kind(), "sizeof_expression" | "alignof_expression"))
+    }
+
+    /// Whether the operand of `holder`, a `sizeof` or `_Alignof`, has
+    /// variable length array type, which makes the size it gives not a
+    /// constant: an expression this rule sees as one
+    /// ([`Self::has_variable_length_array_type`]), or a name whose own
+    /// array has a size read from a variable. A type name is not read here.
+    fn operand_of_unevaluated_is_vla(
+        holder: &Node,
+        source: &str,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> bool {
+        let Some(operand) = holder.child_by_field_name("value") else {
+            return false;
+        };
+        let mut named = operand;
+        while named.kind() == "parenthesized_expression" {
+            match named.named_child(0) {
+                Some(inner) => named = inner,
+                None => break,
+            }
+        }
+        Self::has_variable_length_array_type(&operand, source, buffers)
+            || (named.kind() == "identifier"
+                && buffers.get(get_node_text(&named, source)).is_some_and(|b| {
+                    matches!(b.size, BufferSize::Symbolic(_) | BufferSize::Dynamic(_))
+                }))
     }
 
     /// Whether the subscript `node` yields a variable length array: some
