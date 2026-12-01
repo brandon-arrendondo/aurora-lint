@@ -188,20 +188,24 @@ impl ValueRange {
     /// Bitwise OR range: `self | other`. Over non-negative operands no bit
     /// above the larger operand's highest set bit can be set, so the result
     /// is at most every bit through that one, and at least the larger
-    /// minimum, whose bits all survive. `None` when either operand may be
-    /// negative.
+    /// minimum, whose bits all survive. Nor is it more than the operands'
+    /// sum, since `a | b` is `a + b` less the bits they share: an operand up
+    /// to 4 or'd with one up to 1 is at most 5, not 7. `None` when either
+    /// operand may be negative.
     pub fn bitor(&self, other: &ValueRange) -> Option<Self> {
         if self.min < 0 || other.min < 0 {
             return None;
         }
         Some(Self {
             min: self.min.max(other.min),
-            max: Self::bits_through(self.max.max(other.max)),
+            max: Self::bits_through(self.max.max(other.max))
+                .min(self.max.saturating_add(other.max)),
         })
     }
 
     /// Bitwise exclusive OR range: `self ^ other`. As [`Self::bitor`], bounded
-    /// above by every bit through the larger operand's highest; equal
+    /// above by every bit through the larger operand's highest and by the
+    /// operands' sum; equal
     /// operands give zero, the least it can be. `None` when either operand
     /// may be negative.
     pub fn bitxor(&self, other: &ValueRange) -> Option<Self> {
@@ -210,7 +214,8 @@ impl ValueRange {
         }
         Some(Self {
             min: 0,
-            max: Self::bits_through(self.max.max(other.max)),
+            max: Self::bits_through(self.max.max(other.max))
+                .min(self.max.saturating_add(other.max)),
         })
     }
 
@@ -3366,7 +3371,7 @@ fn try_evaluate_range_uncached(
             let rr = try_evaluate_range_inner(&right, source, macros, var_ranges, None, memo)?;
             let op_text = assignment_operator_text(node, source);
             if op_text == "=" {
-                return Some(rr);
+                return stored_in_narrow_target(&left, rr, source);
             }
             let Some(lr) = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo)
             else {
@@ -3374,7 +3379,7 @@ fn try_evaluate_range_uncached(
                     .then(|| remainder_of_unknown(&left, node, &rr, source))
                     .flatten();
             };
-            match op_text.as_str() {
+            let computed = match op_text.as_str() {
                 "+=" => lr.add(&rr),
                 "-=" => lr.sub(&rr),
                 "*=" => lr.mul(&rr),
@@ -3385,7 +3390,8 @@ fn try_evaluate_range_uncached(
                 "|=" => lr.bitor(&rr),
                 "^=" => lr.bitxor(&rr),
                 _ => None,
-            }
+            }?;
+            stored_in_narrow_target(&left, computed, source)
         }
         "unary_expression" => {
             let arg = node.child_by_field_name("argument")?;
@@ -3473,6 +3479,60 @@ fn try_evaluate_range_uncached(
         }
         _ => None,
     }
+}
+
+/// The value an assignment to `target` has, given the range of the value
+/// computed for it: the value stored, which is the computed one converted to
+/// `target`'s type (C11 6.5.16p3). Only a type narrower than `int` is
+/// converted here: arithmetic on it is done in `int` after promotion and
+/// cannot overflow, so a computed value outside the type is converted, and
+/// `signed char c; c |= 0x80` stores -128, not 128. A computed range that
+/// fits the least range the standard gives the type (C11 5.2.4.2.1) is
+/// stored as it is in every implementation; any other converts to a value
+/// that depends on the implementation's width or is reduced modulo it, and
+/// is unknown. A target of `int` or wider keeps the computed range, which is
+/// what a check for an assignment that overflows reads.
+fn stored_in_narrow_target(
+    target: &Node,
+    computed: ValueRange,
+    source: &str,
+) -> Option<ValueRange> {
+    use crate::utility::cert_c::data_model::Rank;
+    use crate::utility::cert_c::expr_type::{expr_type, CType, Sign, TypeEnv};
+    let (typedefs, fields, shapes, aliases) = (
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let env = TypeEnv::new(
+        &typedefs,
+        &fields,
+        &shapes,
+        &aliases,
+        crate::utility::cert_c::data_model::IntFacts::ISO,
+    );
+    let least = match expr_type(target, source, &env) {
+        Some(CType::Int { rank, sign }) => match (rank, sign) {
+            (Rank::Bool, _) => (0, 1),
+            (Rank::Char, Sign::Signed) => (-127, 127),
+            (Rank::Char, Sign::Unsigned) => (0, 255),
+            (Rank::Char, Sign::PlainChar) => (0, 127),
+            (Rank::Short, Sign::Signed) => (-32_767, 32_767),
+            (Rank::Short, Sign::Unsigned) => (0, 65_535),
+            _ => return Some(computed),
+        },
+        Some(CType::IntOfWidth {
+            sign,
+            max_bits: Some(bits),
+            ..
+        }) if bits < 16 => match sign {
+            Sign::Unsigned => (0, (1i64 << bits) - 1),
+            _ => (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
+        },
+        _ => return Some(computed),
+    };
+    (computed.min >= least.0 && computed.max <= least.1).then_some(computed)
 }
 
 /// The range of `x % c`, or of `x %= c`, when the range of `x` is not known
@@ -6900,6 +6960,78 @@ int f(unsigned long s) { return LINEBITS(s); }
             .unwrap();
         let value = init.child_by_field_name("value").unwrap();
         try_evaluate_range(&value, &code, &MacroConstantMap::new(), &var_ranges)
+    }
+
+    /// The range of the initializer of `int r = <expr>;`, after the
+    /// declarations `decls`, with `c` read as `c_range`.
+    fn assignment_value_range(decls: &str, expr: &str, c_range: ValueRange) -> Option<ValueRange> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parser::c_language()).unwrap();
+        let code = format!("void f(void) {{ {decls} int r = {expr}; }}\n");
+        let tree = parser.parse(&code, None).unwrap();
+        let mut var_ranges = VarRangeMap::new();
+        var_ranges.insert("c".to_string(), c_range);
+        let init = lang_parsing_substrate::query::find_descendants_of_kind(
+            tree.root_node(),
+            "init_declarator",
+        )
+        .into_iter()
+        .last()
+        .unwrap();
+        let value = init.child_by_field_name("value").unwrap();
+        try_evaluate_range(&value, &code, &MacroConstantMap::new(), &var_ranges)
+    }
+
+    /// An assignment's value is the value stored (C11 6.5.16p3), so a
+    /// target narrower than `int` converts a computed value it cannot hold:
+    /// `c |= 0x80` with `c` a `signed char` stores -128 where `c` is 0, not
+    /// 128, and that is no range this can give without the width. A value
+    /// the type holds in every implementation is stored as computed, and a
+    /// target of `int` keeps the computed range, for the overflow checks.
+    #[test]
+    fn an_assignment_to_a_narrow_target_has_the_value_stored() {
+        let c = ValueRange::new(0, 0x7f);
+        assert_eq!(
+            assignment_value_range("signed char c;", "(c |= 0x80)", c),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("signed char c;", "(c ^= 0x80)", c),
+            None
+        );
+        assert_eq!(
+            assignment_value_range("signed char c;", "(c += 1)", c),
+            None
+        );
+        assert_eq!(assignment_value_range("short c;", "(c = 40000)", c), None);
+        assert_eq!(assignment_value_range("_Bool c;", "(c |= 2)", c), None);
+        assert_eq!(
+            assignment_value_range("signed char c;", "(c &= 0x0f)", c),
+            Some(ValueRange::new(0, 0x0f))
+        );
+        assert_eq!(
+            assignment_value_range("unsigned char c;", "(c |= 0x80)", c),
+            Some(ValueRange::new(0x80, 0xff))
+        );
+        assert_eq!(
+            assignment_value_range("int c;", "(c |= 0x80)", c),
+            Some(ValueRange::new(0x80, 0xff))
+        );
+        assert_eq!(
+            assignment_value_range("int c;", "(c += 0x7fffffff)", ValueRange::exact(1)),
+            Some(ValueRange::exact(0x8000_0000))
+        );
+    }
+
+    /// `a | b` and `a ^ b` are at most `a + b` over non-negative operands,
+    /// which can be less than every bit through the larger one's highest.
+    #[test]
+    fn or_and_xor_are_at_most_the_operands_sum() {
+        let (a, b) = (ValueRange::new(0, 4), ValueRange::new(0, 1));
+        assert_eq!(a.bitor(&b), Some(ValueRange::new(0, 5)));
+        assert_eq!(a.bitxor(&b), Some(ValueRange::new(0, 5)));
+        let (a, b) = (ValueRange::new(0, 8), ValueRange::new(0, 7));
+        assert_eq!(a.bitor(&b), Some(ValueRange::new(0, 15)));
     }
 
     #[test]
