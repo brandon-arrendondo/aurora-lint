@@ -2043,8 +2043,12 @@ impl Int30C {
             if self.is_unsigned_type(&arg_type) {
                 // Narrow unsigned increment/decrement: uint8_t++ wraps at 255,
                 // uint16_t-- wraps at 0 — both are defined behavior and the
-                // promoted int result doesn't overflow.
-                if self.is_narrow_unsigned_type(&arg_type) {
+                // promoted int result doesn't overflow. The declaration
+                // answers for a name typed through the file's typedefs
+                // (`typedef unsigned char u8;`), which the spelling does not.
+                if self.is_narrow_unsigned_type(&arg_type)
+                    || const_eval::declared_narrow_unsigned(&argument, source)
+                {
                     return;
                 }
 

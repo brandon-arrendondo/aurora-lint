@@ -3371,7 +3371,7 @@ fn try_evaluate_range_uncached(
             let rr = try_evaluate_range_inner(&right, source, macros, var_ranges, None, memo)?;
             let op_text = assignment_operator_text(node, source);
             if op_text == "=" {
-                return stored_in_narrow_target(&left, rr, source);
+                return stored_in_narrow_target(&left, rr, source, macros);
             }
             let Some(lr) = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo)
             else {
@@ -3391,7 +3391,7 @@ fn try_evaluate_range_uncached(
                 "^=" => lr.bitxor(&rr),
                 _ => None,
             }?;
-            stored_in_narrow_target(&left, computed, source)
+            stored_in_narrow_target(&left, computed, source, macros)
         }
         "unary_expression" => {
             let arg = node.child_by_field_name("argument")?;
@@ -3479,7 +3479,7 @@ fn try_evaluate_range_uncached(
             // `++E` is `E += 1` (C11 6.5.3.1p2), so its value is the one
             // stored in `E`, converted as a compound assignment's is.
             if op.start_byte() < arg.start_byte() {
-                stored_in_narrow_target(&arg, computed, source)
+                stored_in_narrow_target(&arg, computed, source, macros)
             } else {
                 Some(computed)
             }
@@ -3560,8 +3560,12 @@ fn remainder_of_unknown(
 /// `signed char c; c |= 0x80` stores -128, not 128. A computed range that
 /// fits the least range the standard gives the type (C11 5.2.4.2.1) is
 /// stored as it is in every implementation; any other converts to a value
-/// that depends on the implementation's width or is reduced modulo it, and
-/// is unknown. A target of `int` or wider keeps the computed range, which is
+/// that depends on the implementation's width or is reduced modulo it: some
+/// value of the type, so its full range where the data model fixes the
+/// width (the limit macros [`builtin_constants`] files in `macros`,
+/// `UCHAR_MAX` and the like), and unknown where it does not. The full range
+/// is what a later operation on the stored value is checked against: `++c +
+/// 1` for an `unsigned char c` is at most `UCHAR_MAX + 1`. A target of `int` or wider keeps the computed range, which is
 /// what a check for an assignment that overflows reads. A 16-bit
 /// exact-width type converts too: `uint16_t` is promoted like `unsigned
 /// short` wherever `int` is wider, and where it is not, the arithmetic
@@ -3573,6 +3577,7 @@ fn stored_in_narrow_target(
     target: &Node,
     computed: ValueRange,
     source: &str,
+    macros: &MacroConstantMap,
 ) -> Option<ValueRange> {
     use crate::utility::cert_c::data_model::Rank;
     use crate::utility::cert_c::expr_type::{expr_type, CType, Sign, TypeEnv};
@@ -3585,27 +3590,78 @@ fn stored_in_narrow_target(
         &aliases,
         crate::utility::cert_c::data_model::IntFacts::ISO,
     );
-    let least = match expr_type(target, source, &env) {
+    let limit = |name: &str| macros.get(name).copied();
+    let limits = |min: Option<i64>, max: &str| Some((min?, limit(max)?));
+    // (least range, full range when the data model fixes the width)
+    let (least, full) = match expr_type(target, source, &env) {
         Some(CType::Int { rank, sign }) => match (rank, sign) {
-            (Rank::Bool, _) => (0, 1),
-            (Rank::Char, Sign::Signed) => (-127, 127),
-            (Rank::Char, Sign::Unsigned) => (0, 255),
-            (Rank::Char, Sign::PlainChar) => (0, 127),
-            (Rank::Short, Sign::Signed) => (-32_767, 32_767),
-            (Rank::Short, Sign::Unsigned) => (0, 65_535),
+            (Rank::Bool, _) => ((0, 1), Some((0, 1))),
+            (Rank::Char, Sign::Signed) => ((-127, 127), limits(limit("SCHAR_MIN"), "SCHAR_MAX")),
+            (Rank::Char, Sign::Unsigned) => ((0, 255), limits(Some(0), "UCHAR_MAX")),
+            (Rank::Char, Sign::PlainChar) => (
+                (0, 127),
+                limits(limit("CHAR_MIN"), "CHAR_MAX")
+                    .or_else(|| limits(limit("SCHAR_MIN"), "UCHAR_MAX")),
+            ),
+            (Rank::Short, Sign::Signed) => {
+                ((-32_767, 32_767), limits(limit("SHRT_MIN"), "SHRT_MAX"))
+            }
+            (Rank::Short, Sign::Unsigned) => ((0, 65_535), limits(Some(0), "USHRT_MAX")),
             _ => return Some(computed),
         },
         Some(CType::IntOfWidth {
             sign,
             max_bits: Some(bits),
             ..
-        }) if bits <= 16 => match sign {
-            Sign::Unsigned => (0, (1i64 << bits) - 1),
-            _ => (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
-        },
+        }) if bits <= 16 => {
+            let range = match sign {
+                Sign::Unsigned => (0, (1i64 << bits) - 1),
+                _ => (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1),
+            };
+            (range, Some(range))
+        }
         _ => return Some(computed),
     };
-    (computed.min >= least.0 && computed.max <= least.1).then_some(computed)
+    if computed.min >= least.0 && computed.max <= least.1 {
+        return Some(computed);
+    }
+    full.map(|(min, max)| ValueRange::new(min, max))
+}
+
+/// Whether `target` (an object designated through parentheses, `*` and
+/// `[]`) is declared with an unsigned integer type narrower than `int` on
+/// every implementation it is checked for: `_Bool`, `unsigned char`,
+/// `unsigned short`, or an exact-width type of at most 16 bits, through
+/// this file's typedefs ([`target_typedefs`]). Arithmetic on such an
+/// object is done in `int` after promotion and stored back by a defined
+/// conversion, so an increment of it wraps no unsigned arithmetic.
+pub fn declared_narrow_unsigned(target: &Node, source: &str) -> bool {
+    use crate::utility::cert_c::data_model::Rank;
+    use crate::utility::cert_c::expr_type::{expr_type, CType, Sign, TypeEnv};
+    let typedefs = target_typedefs(target, source);
+    let (fields, shapes, aliases) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let env = TypeEnv::new(
+        &typedefs,
+        &fields,
+        &shapes,
+        &aliases,
+        crate::utility::cert_c::data_model::IntFacts::ISO,
+    );
+    match expr_type(target, source, &env) {
+        Some(CType::Int {
+            rank: Rank::Bool, ..
+        }) => true,
+        Some(CType::Int {
+            rank: Rank::Char | Rank::Short,
+            sign: Sign::Unsigned,
+        }) => true,
+        Some(CType::IntOfWidth {
+            sign: Sign::Unsigned,
+            max_bits: Some(bits),
+            ..
+        }) => bits <= 16,
+        _ => false,
+    }
 }
 
 /// The typedefs `target`'s declared type goes through, as `name -> the
@@ -7049,6 +7105,15 @@ int f(unsigned long s) { return LINEBITS(s); }
     /// The range of the initializer of `int r = <expr>;`, after the
     /// declarations `decls`, with `c` read as `c_range`.
     fn assignment_value_range(decls: &str, expr: &str, c_range: ValueRange) -> Option<ValueRange> {
+        assignment_value_range_under(decls, expr, c_range, &MacroConstantMap::new())
+    }
+
+    fn assignment_value_range_under(
+        decls: &str,
+        expr: &str,
+        c_range: ValueRange,
+        macros: &MacroConstantMap,
+    ) -> Option<ValueRange> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&crate::parser::c_language()).unwrap();
         let code = format!("void f(void) {{ {decls} int r = {expr}; }}\n");
@@ -7063,7 +7128,7 @@ int f(unsigned long s) { return LINEBITS(s); }
         .last()
         .unwrap();
         let value = init.child_by_field_name("value").unwrap();
-        try_evaluate_range(&value, &code, &MacroConstantMap::new(), &var_ranges)
+        try_evaluate_range(&value, &code, macros, &var_ranges)
     }
 
     /// An assignment's value is the value stored (C11 6.5.16p3), so a
@@ -7088,7 +7153,10 @@ int f(unsigned long s) { return LINEBITS(s); }
             None
         );
         assert_eq!(assignment_value_range("short c;", "(c = 40000)", c), None);
-        assert_eq!(assignment_value_range("_Bool c;", "(c |= 2)", c), None);
+        assert_eq!(
+            assignment_value_range("_Bool c;", "(c |= 2)", c),
+            Some(ValueRange::new(0, 1))
+        );
         assert_eq!(
             assignment_value_range("signed char c;", "(c &= 0x0f)", c),
             Some(ValueRange::new(0, 0x0f))
@@ -7116,7 +7184,7 @@ int f(unsigned long s) { return LINEBITS(s); }
         let max16 = ValueRange::exact(65_535);
         assert_eq!(
             assignment_value_range("uint16_t c;", "(c += 1)", max16),
-            None
+            Some(ValueRange::new(0, 65_535))
         );
         assert_eq!(
             assignment_value_range("unsigned short c;", "(c += 1)", max16),
@@ -7162,6 +7230,44 @@ int f(unsigned long s) { return LINEBITS(s); }
         assert_eq!(
             assignment_value_range("int c;", "++c", max8),
             Some(ValueRange::exact(256))
+        );
+    }
+
+    /// A stored value that is not computed exactly is still a value of the
+    /// target's type: where the data model fixes the type's width (its limit
+    /// macros are in the table), the assignment has the type's full range,
+    /// so `++c + 1` on an `unsigned char` is known to fit an `int`. Under
+    /// ISO C's widths a `char`'s range is not fixed, and the value is
+    /// unknown; an exact-width type's is fixed under every model.
+    #[test]
+    fn an_inexact_narrow_store_has_the_targets_full_range_under_a_model() {
+        let lp64 = builtin_constants(IntFacts::LP64);
+        let iso = builtin_constants(IntFacts::ISO);
+        let zero = ValueRange::exact(0);
+        assert_eq!(
+            assignment_value_range_under("signed char c;", "(c |= 0x80)", zero, lp64),
+            Some(ValueRange::new(-128, 127))
+        );
+        assert_eq!(
+            assignment_value_range_under("signed char c;", "(c |= 0x80)", zero, iso),
+            None
+        );
+        assert_eq!(
+            assignment_value_range_under(
+                "typedef unsigned char u8; u8 c;",
+                "++c",
+                ValueRange::exact(255),
+                lp64
+            ),
+            Some(ValueRange::new(0, 255))
+        );
+        assert_eq!(
+            assignment_value_range_under("short c;", "(c = 40000)", zero, lp64),
+            Some(ValueRange::new(-32_768, 32_767))
+        );
+        assert_eq!(
+            assignment_value_range_under("uint8_t c;", "(c += 1)", ValueRange::exact(255), iso),
+            Some(ValueRange::new(0, 255))
         );
     }
 
