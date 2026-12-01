@@ -91,3 +91,40 @@ int one_disjunct_rejects(const char *src)
     puts(dst);
     return 0;
 }
+
+void room_less_one_strictly(const char *src)
+{
+    char dst[16];
+    if (strlen(src) < sizeof(dst) - 1)
+        strcpy(dst, src);
+    puts(dst);
+}
+
+void room_less_one_on_the_left(const char *src)
+{
+    char dst[16];
+    if (sizeof dst - 1 > strlen(src))
+        strcpy(dst, src);
+    puts(dst);
+}
+
+void rejection_against_room_less_one(const char *src)
+{
+    char dst[16];
+    if (strlen(src) >= sizeof(dst) - 1)
+        return;
+    strcpy(dst, src);
+    puts(dst);
+}
+
+void unrelated_preprocessor_arm_before_the_guard(const char *src)
+{
+    char dst[16];
+#ifdef TRACE
+    puts("copy");
+#endif
+    if (strlen(src) >= sizeof dst)
+        return;
+    strcpy(dst, src);
+    puts(dst);
+}

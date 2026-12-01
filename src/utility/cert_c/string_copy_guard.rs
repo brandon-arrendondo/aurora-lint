@@ -18,13 +18,27 @@
 //!   destination names, which is an array declared in a `declaration` -- an
 //!   array parameter is a pointer, whose `sizeof` says nothing about the
 //!   buffer;
-//! * nothing between the guard and the call may change either one: an
-//!   assignment or `++`/`--` whose operand is rooted at one of them, `&` of
-//!   one, or any call other than `strlen` (a callee may write through an
-//!   argument or through an alias of a global).
+//! * the offsets cannot have wrapped in `size_t`: none on the length side
+//!   is negative, a negative one on the room side needs a literal declared
+//!   length that covers it (`char dst[0]` with `sizeof dst - 1` does not),
+//!   and none exceeds a small bound;
+//! * the guard holds in every configuration the copy is in (no conditional
+//!   preprocessor arm holds the guard but not the copy), and no label or
+//!   `case` between them lets control reach the copy past the guard;
+//! * nothing after the proving comparison, later conjuncts of the same
+//!   condition included, and before the call may change either object: a
+//!   write that is not to a plain variable other than the source, `&` of
+//!   either, or any call other than `strlen` (a callee may write through an
+//!   argument or through an alias of a global); and the function never takes
+//!   the source's address.
 //!
-//! Not modelled: a write through a pointer that aliases the source (`p =
-//! src; ...; *p = c;`) between the guard and the copy.
+//! Not modelled: a write to the source from outside the function's own code
+//! between guard and copy -- another thread, or a signal handler. Every write
+//! the function itself makes there is refused unless it is to a plain
+//! variable other than the source, so a write through an alias of the source
+//! pointer or of its buffer is refused too. Conservative: a copy on the
+//! `else` arm of a rejecting guard is not credited when the rejecting arm
+//! makes a call, because the stretch checked runs through that arm.
 
 use super::ast_utils::{self, get_node_text};
 use super::guard_dominance;
@@ -51,25 +65,40 @@ pub fn strcpy_fits_by_length_guard(call: &Node, source: &str) -> bool {
     else {
         return false;
     };
-    if !is_array_object(&dst, source) {
+    let Some(dst_len) = array_object_length(&dst, source) else {
         return false;
-    }
+    };
+    let Some(func) = ast_utils::find_containing_function(call) else {
+        return false;
+    };
     let objects = Objects {
         dst: dst_decl,
         src: src_decl,
+        dst_len,
     };
+    if address_of_source_taken(&func, &objects, source) {
+        return false;
+    }
     guard_dominance::dominating_conditions_with_branches(call)
         .into_iter()
         .any(|(cond, branch)| {
-            branch.is_some_and(|truth| proves_fit(&cond, truth, &objects, source))
-                && !touched_between(&cond, call, &objects, source)
+            let Some(proof) =
+                branch.and_then(|truth| proving_comparison(&cond, truth, &objects, source))
+            else {
+                return false;
+            };
+            in_every_configuration_of(&cond, call)
+                && !entered_between(&func, &cond, call)
+                && !touched_between(&func, &proof, call, &objects, source)
         })
 }
 
-/// The declarations the destination and source names resolve to at the call.
+/// The declarations the destination and source names resolve to at the call,
+/// and the destination's declared length when it is an integer literal.
 struct Objects {
     dst: usize,
     src: usize,
+    dst_len: Option<i64>,
 }
 
 /// The id of the declarator `node`, an identifier, resolves to.
@@ -81,66 +110,82 @@ fn declarator_id(node: &Node, source: &str) -> Option<usize> {
     ast_utils::resolve_identifier_declarator(node, name, source).map(|(_, d)| d.id())
 }
 
-/// Whether the identifier `node` names an array object, so `sizeof` of it is
-/// the buffer's size: declared with an array declarator in a `declaration`,
-/// not a parameter (which is adjusted to a pointer).
-fn is_array_object(node: &Node, source: &str) -> bool {
+/// `Some` when the identifier `node` names an array object, so `sizeof` of
+/// it is the buffer's size: declared with an array declarator in a
+/// `declaration` that is not a parameter's. A parameter is adjusted to a
+/// pointer, whether declared in a prototype or in an old-style definition's
+/// declaration list (a `declaration` whose parent is the
+/// `function_definition`). Inside, the declared length when it is an integer
+/// literal: `Some(16)` for `buf[16]`, `None` for `buf[N]` or `buf[]`.
+fn array_object_length(node: &Node, source: &str) -> Option<Option<i64>> {
     let name = get_node_text(node, source);
-    ast_utils::resolve_identifier_declarator(node, name, source).is_some_and(
-        |(decl, declarator)| decl.kind() == "declaration" && array_binds_name(&declarator),
+    let (decl, declarator) = ast_utils::resolve_identifier_declarator(node, name, source)?;
+    let is_object = decl.kind() == "declaration"
+        && decl
+            .parent()
+            .is_none_or(|p| p.kind() != "function_definition");
+    if !is_object {
+        return None;
+    }
+    let array = name_array_declarator(&declarator)?;
+    Some(
+        array
+            .child_by_field_name("size")
+            .and_then(|size| integer_literal(&size, source)),
     )
 }
 
-/// Whether the declarator's derivation applied to the name is an array:
-/// `buf[16]` or `buf[16] = "x"`, not `*bufs[4]` (an array of pointers, whose
-/// `sizeof` is not a string's room) or `(*p)[16]` (a pointer to an array).
-fn array_binds_name(declarator: &Node) -> bool {
+/// The array declarator applied to the name itself: `buf[16]` or
+/// `buf[16] = "x"`, not `*bufs[4]` (an array of pointers, whose `sizeof` is
+/// not a string's room) or `(*p)[16]` (a pointer to an array).
+fn name_array_declarator<'a>(declarator: &Node<'a>) -> Option<Node<'a>> {
     let mut d = *declarator;
     if d.kind() == "init_declarator" {
-        match d.child_by_field_name("declarator") {
-            Some(inner) => d = inner,
-            None => return false,
-        }
+        d = d.child_by_field_name("declarator")?;
     }
-    d.kind() == "array_declarator"
+    (d.kind() == "array_declarator"
         && d.child_by_field_name("declarator")
-            .is_some_and(|inner| inner.kind() == "identifier")
+            .is_some_and(|inner| inner.kind() == "identifier"))
+    .then_some(d)
 }
 
-/// Whether `cond`, known to have evaluated to `truth` at the call, gives
-/// `strlen(src) + 1 <= sizeof(dst)`.
-fn proves_fit(cond: &Node, truth: bool, objects: &Objects, source: &str) -> bool {
+/// The comparison in `cond`, known to have evaluated to `truth` at the call,
+/// that gives `strlen(src) + 1 <= sizeof(dst)`, if one does. What runs
+/// after that comparison, later in the same condition included, is what may
+/// undo it.
+fn proving_comparison<'a>(
+    cond: &Node<'a>,
+    truth: bool,
+    objects: &Objects,
+    source: &str,
+) -> Option<Node<'a>> {
     let cond = guard_dominance::strip_arg_wrappers(cond);
     match cond.kind() {
         "unary_expression" => {
             let is_not = cond
                 .child_by_field_name("operator")
                 .is_some_and(|op| op.kind() == "!");
-            is_not
-                && cond
-                    .child_by_field_name("argument")
-                    .is_some_and(|arg| proves_fit(&arg, !truth, objects, source))
+            if !is_not {
+                return None;
+            }
+            let arg = cond.child_by_field_name("argument")?;
+            proving_comparison(&arg, !truth, objects, source)
         }
         "binary_expression" => {
-            let (Some(left), Some(op), Some(right)) = (
-                cond.child_by_field_name("left"),
-                cond.child_by_field_name("operator"),
-                cond.child_by_field_name("right"),
-            ) else {
-                return false;
-            };
+            let left = cond.child_by_field_name("left")?;
+            let op = cond.child_by_field_name("operator")?;
+            let right = cond.child_by_field_name("right")?;
             match (op.kind(), truth) {
-                ("&&", true) | ("||", false) => {
-                    proves_fit(&left, truth, objects, source)
-                        || proves_fit(&right, truth, objects, source)
-                }
+                ("&&", true) | ("||", false) => proving_comparison(&left, truth, objects, source)
+                    .or_else(|| proving_comparison(&right, truth, objects, source)),
                 ("<" | "<=" | ">" | ">=", _) => {
                     comparison_proves_fit(&left, op.kind(), &right, truth, objects, source)
+                        .then_some(cond)
                 }
-                _ => false,
+                _ => None,
             }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -177,6 +222,20 @@ fn comparison_proves_fit(
     };
     // The relation that holds at the call: the comparison, or its negation.
     let holds = if truth { op } else { negate(op) };
+    // The arithmetic is size_t's. `strlen(s) - k` wraps for a short source,
+    // so a length side offset must not be negative. `sizeof d - k` wraps
+    // below `k`, so a negative room side offset needs the declared length to
+    // be a literal that keeps the room side at least zero, and at least one
+    // for `<=`, whose credit below needs `c - a <= -1` and so `c < 0`.
+    if a < 0 {
+        return false;
+    }
+    if c < 0 {
+        let floor = -c + i64::from(holds == "<=");
+        if objects.dst_len.is_none_or(|len| len < floor) {
+            return false;
+        }
+    }
     // strlen + a  holds  sizeof + c. The copy needs strlen + 1 <= sizeof.
     match holds {
         // strlen + 1 <= sizeof + (c - a)
@@ -205,26 +264,41 @@ fn negate(op: &str) -> &'static str {
     }
 }
 
+/// The largest offset a guard term is read with. Far below any `size_t`, so
+/// the offset arithmetic, done here in `i64`, cannot have wrapped in the
+/// program on a 32-bit target either.
+const MAX_OFFSET: i64 = 4096;
+
 /// `strlen(src)` or `sizeof(dst)` plus an integer literal: `strlen(s) + 1`,
-/// `1 + strlen(s)`, `sizeof buf - 1`.
+/// `1 + strlen(s)`, `sizeof buf - 1`. Offsets past [`MAX_OFFSET`] either way
+/// read as no term.
 fn term(node: &Node, objects: &Objects, source: &str) -> Option<(Base, i64)> {
+    let (base, offset) = term_unbounded(node, objects, source)?;
+    (offset.abs() <= MAX_OFFSET).then_some((base, offset))
+}
+
+fn term_unbounded(node: &Node, objects: &Objects, source: &str) -> Option<(Base, i64)> {
     let node = strip_parens(node);
     if node.kind() == "binary_expression" {
         let left = node.child_by_field_name("left")?;
         let right = node.child_by_field_name("right")?;
         let op = node.child_by_field_name("operator")?;
+        let bounded = |k: i64| (k.abs() <= MAX_OFFSET).then_some(k);
         return match op.kind() {
             "+" => {
-                if let Some(k) = integer_literal(&right, source) {
-                    term(&left, objects, source).and_then(|(b, o)| Some((b, o.checked_add(k)?)))
+                if let Some(k) = integer_literal(&right, source).and_then(bounded) {
+                    let (b, o) = term_unbounded(&left, objects, source)?;
+                    Some((b, o.checked_add(k)?))
                 } else {
-                    let k = integer_literal(&left, source)?;
-                    term(&right, objects, source).and_then(|(b, o)| Some((b, o.checked_add(k)?)))
+                    let k = integer_literal(&left, source).and_then(bounded)?;
+                    let (b, o) = term_unbounded(&right, objects, source)?;
+                    Some((b, o.checked_add(k)?))
                 }
             }
             "-" => {
-                let k = integer_literal(&right, source)?;
-                term(&left, objects, source).and_then(|(b, o)| Some((b, o.checked_sub(k)?)))
+                let k = integer_literal(&right, source).and_then(bounded)?;
+                let (b, o) = term_unbounded(&left, objects, source)?;
+                Some((b, o.checked_sub(k)?))
             }
             _ => None,
         };
@@ -298,7 +372,9 @@ fn strip_parens<'a>(node: &Node<'a>) -> Node<'a> {
     n
 }
 
-/// A decimal, hex or octal integer literal, suffixes allowed.
+/// A decimal, hex or octal integer literal, suffixes allowed, with the sign
+/// tree-sitter may fold into it (`sizeof d + -20`) read before the base:
+/// `-012` is -10.
 fn integer_literal(node: &Node, source: &str) -> Option<i64> {
     let node = strip_parens(node);
     if node.kind() != "number_literal" {
@@ -308,23 +384,89 @@ fn integer_literal(node: &Node, source: &str) -> Option<i64> {
         .trim()
         .trim_end_matches(['u', 'U', 'l', 'L'])
         .to_ascii_lowercase();
-    if let Some(hex) = text.strip_prefix("0x") {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, text.strip_prefix('+').unwrap_or(&text).trim_start()),
+    };
+    let magnitude = if let Some(hex) = digits.strip_prefix("0x") {
         i64::from_str_radix(hex, 16).ok()
-    } else if text.len() > 1 && text.starts_with('0') {
-        i64::from_str_radix(&text[1..], 8).ok()
+    } else if let Some(octal) = digits.strip_prefix('0').filter(|rest| !rest.is_empty()) {
+        i64::from_str_radix(octal, 8).ok()
     } else {
-        text.parse::<i64>().ok()
-    }
+        digits.parse::<i64>().ok()
+    }?;
+    Some(if negative { -magnitude } else { magnitude })
 }
 
-/// Whether anything between `cond` and `call` may change the source or the
-/// destination: a write rooted at one of them, its address taken, or a call
-/// other than `strlen`.
-fn touched_between(cond: &Node, call: &Node, objects: &Objects, source: &str) -> bool {
-    let Some(func) = ast_utils::find_containing_function(call) else {
-        return true;
-    };
-    let between = Between::new(cond, call, source);
+/// Whether the guard holds in every configuration the copy is in: each
+/// conditional preprocessor arm holding `cond` also holds `call`. A guard
+/// only under `#ifdef CHECK` leaves the build without `CHECK` unguarded
+/// (ADR-0010).
+fn in_every_configuration_of(cond: &Node, call: &Node) -> bool {
+    let mut current = *cond;
+    while let Some(parent) = current.parent() {
+        if parent.kind() == "function_definition" {
+            break;
+        }
+        let is_arm = matches!(
+            parent.kind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+        );
+        if is_arm && !spans(&parent, call) {
+            return false;
+        }
+        current = parent;
+    }
+    true
+}
+
+/// Whether control can enter between the guard and the call without
+/// evaluating the guard: a label or `case` that starts after the guard
+/// begins and no later than the call, as one enclosing the call but not the
+/// guard does, or one past an exiting guard.
+fn entered_between(func: &Node, cond: &Node, call: &Node) -> bool {
+    let (from, to) = (cond.start_byte(), call.start_byte());
+    query::find_first_descendant(*func, |n| {
+        matches!(n.kind(), "labeled_statement" | "case_statement")
+            && n.start_byte() > from
+            && n.start_byte() <= to
+    })
+    .is_some()
+}
+
+/// Whether the function takes the address of the source, or of part of it,
+/// anywhere: `char **pp = &src;` before the guard lets `*pp = other;` after
+/// it change what the copy reads, without naming `src`.
+fn address_of_source_taken(func: &Node, objects: &Objects, source: &str) -> bool {
+    query::find_first_descendant(*func, |n| {
+        n.kind() == "pointer_expression"
+            && n.child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "&")
+            && n.child_by_field_name("argument").is_some_and(|arg| {
+                root_identifier(&arg)
+                    .is_some_and(|id| declarator_id(&id, source) == Some(objects.src))
+            })
+    })
+    .is_some()
+}
+
+fn spans(outer: &Node, inner: &Node) -> bool {
+    inner.start_byte() >= outer.start_byte() && inner.end_byte() <= outer.end_byte()
+}
+
+/// Whether anything between `proof`, the comparison that proved the fit,
+/// and `call` may change the source or the destination: a write that is not
+/// to a plain variable other than the source (a write through a pointer or
+/// into an element or member may reach the source's buffer through an
+/// alias), the address of either taken, or a call other than `strlen`.
+fn touched_between(
+    func: &Node,
+    proof: &Node,
+    call: &Node,
+    objects: &Objects,
+    source: &str,
+) -> bool {
+    let between = Between::new(proof, call, source);
     let rooted_at_object = |operand: Option<Node>| {
         operand.is_some_and(|op| {
             root_identifier(&op).is_some_and(|id| {
@@ -333,11 +475,17 @@ fn touched_between(cond: &Node, call: &Node, objects: &Objects, source: &str) ->
             })
         })
     };
-    query::find_first_descendant(func, |n| {
+    let may_write_source = |operand: Option<Node>| {
+        operand.is_some_and(|op| {
+            let op = guard_dominance::strip_arg_wrappers(&op);
+            op.kind() != "identifier" || rooted_at_object(Some(op))
+        })
+    };
+    query::find_first_descendant(*func, |n| {
         between.holds(&n)
             && match n.kind() {
-                "assignment_expression" => rooted_at_object(n.child_by_field_name("left")),
-                "update_expression" => rooted_at_object(n.child_by_field_name("argument")),
+                "assignment_expression" => may_write_source(n.child_by_field_name("left")),
+                "update_expression" => may_write_source(n.child_by_field_name("argument")),
                 "pointer_expression" => {
                     n.child_by_field_name("operator")
                         .is_some_and(|op| op.kind() == "&")
