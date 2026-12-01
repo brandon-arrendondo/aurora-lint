@@ -12859,6 +12859,10 @@ fn int31_header_condition_findings(file: &str, extra: &[&str]) -> Vec<(u64, bool
 /// condition nothing reads leaves the definition unsure, as does an
 /// `#include` under one: neither gives a finding. Overrides that leave one
 /// way out are tried first, so many of them still give an exact answer.
+/// A header's definition is ended by the file's own `#undef` below it, and
+/// counts from the first `#include` that reaches it: a guarded header named
+/// again below an override, directly or through another header, defines
+/// nothing anew.
 #[test]
 fn int31_reads_a_headers_own_conditions() {
     assert_eq!(int31_header_condition_findings("sock.c", &[]), [(6, true)]);
@@ -12881,6 +12885,10 @@ fn int31_reads_a_headers_own_conditions() {
         "later/cond/f.c",
         "later/unread_include.c",
         "later/unread_override.c",
+        "later/again/f.c",
+        "later/guarded/f.c",
+        "later/guarded/q.c",
+        "later/apart/f.c",
     ] {
         assert!(
             int31_header_condition_findings(silent, &[]).is_empty(),
@@ -12894,6 +12902,14 @@ fn int31_reads_a_headers_own_conditions() {
     assert_eq!(
         int31_header_condition_findings("later/forced.c", &[]),
         [(66, true)]
+    );
+    assert_eq!(
+        int31_header_condition_findings("later/again/twice.c", &[]),
+        [(4, false)]
+    );
+    assert_eq!(
+        int31_header_condition_findings("later/guarded/cond.c", &[]),
+        [(8, false)]
     );
     let project = fixtures().join("int31_header_conditions");
     let search = project.join("spell/inc/sub");

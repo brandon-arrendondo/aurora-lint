@@ -1600,7 +1600,9 @@ impl Int31C {
     /// fixed escapes every later `#define` and `#undef` of `name` that ends
     /// a definition there: those in `header` (each the states its arms fix,
     /// as [`DefinedUnder::overridden_under`] holds them), and the file's own
-    /// between line `after` and `line` in a conditional arm, and the headers
+    /// between line `after` and `line` in a conditional arm (for a header's
+    /// definition, `except` set, in any arm: the file's own timeline ends
+    /// only its own definitions), and the headers
     /// the file's `#include` lines between them take in that `#define` or
     /// `#undef` the name ([`Self::included_overrides`]), other than
     /// `except`, the header that made the definition. A build escapes one
@@ -1641,7 +1643,9 @@ impl Int31C {
                     .get(name)
                     .into_iter()
                     .flatten()
-                    .filter(|d| d.line > after && d.line < line && !d.arms.is_empty())
+                    .filter(|d| {
+                        d.line > after && d.line < line && (!d.arms.is_empty() || except.is_some())
+                    })
                     .map(|d| d.arms.as_slice()),
             )
             .map(|arms| if unread(arms) { &[][..] } else { arms })
@@ -1833,13 +1837,25 @@ impl Int31C {
         let defines = self.header_defines();
         let mut out = Vec::new();
         for define in defines.get(name).into_iter().flatten() {
-            for via in &define.through {
-                if via.at.line >= line || self.reach_in(&via.at, line, source) != Reach::Compiles {
-                    continue;
-                }
-                if via.at.conditional && via.at.arms.is_empty() {
-                    continue;
-                }
+            let admitted = |via: &&Via| {
+                via.at.line < line
+                    && !(via.at.conditional && via.at.arms.is_empty())
+                    && self.reach_in(&via.at, line, source) == Reach::Compiles
+            };
+            // A guarded header read again through a later `#include` adds
+            // nothing, so its definition is taken from the first line that
+            // reaches it, and an override below that line ends it however
+            // often the header is named again.
+            let Some(first) = define
+                .through
+                .iter()
+                .filter(admitted)
+                .map(|v| v.at.line)
+                .min()
+            else {
+                continue;
+            };
+            for via in define.through.iter().filter(admitted) {
                 for nested in &via.nested {
                     let path = joined(&via.at.arms, nested);
                     if path
@@ -1857,7 +1873,7 @@ impl Int31C {
                                 &path,
                                 &[],
                                 Some(&define.header),
-                                via.at.line,
+                                first,
                                 line,
                                 source,
                             ),
@@ -1867,7 +1883,7 @@ impl Int31C {
                                     &joined(&path, &site.arms),
                                     &site.overridden_under,
                                     Some(&define.header),
-                                    via.at.line,
+                                    first,
                                     line,
                                     source,
                                 )
