@@ -1899,13 +1899,24 @@ impl Int32C {
                         // Use const_eval to check if the arithmetic provably fits
                         let macros = self.current_macros.borrow();
                         let vra_ranges = self.vra_var_ranges_at(check_node, source);
+                        // A signed sum or product proven to stay in its own
+                        // type fits 64 bits too, though no range reaches its
+                        // operands (a bit-field, bounded by its width).
                         let fits_64 = const_eval::expression_fits_in_signed_vra(
                             check_node,
                             source,
                             &macros,
                             64,
                             vra_ranges.as_ref(),
-                        );
+                        ) || const_eval::operation_stays_in_its_type(
+                            &strip_outer_parens(check_node),
+                            source,
+                            &macros,
+                            vra_ranges.as_ref(),
+                            type_map.env,
+                            self.data_model.get(),
+                            const_eval::OperationsChecked::Signed,
+                        ) == Some(true);
                         // The signed product is converted to size_t at the
                         // call; a value that fits 64 bits but exceeds a
                         // 32-bit size_t is still a wrong allocation on ILP32,
@@ -1928,6 +1939,7 @@ impl Int32C {
                             type_map.env,
                             self.data_model.get(),
                             const_eval::OperationsChecked::Signed,
+                            &|_| false,
                         );
                         if fits_64 && !wraps_32_size_t && in_their_types {
                             arg_idx += 1;
@@ -2050,21 +2062,33 @@ impl Int32C {
                             // done in its own type before the conversion to
                             // `size_t`, and `n + 1` on an `int` overflows at
                             // `INT_MAX`.
-                            if const_eval::expression_fits_in_signed_vra(
+                            let fits_64 = const_eval::expression_fits_in_signed_vra(
                                 &arg_node,
                                 source,
                                 &macros,
                                 64,
                                 vra_ranges.as_ref(),
-                            ) && const_eval::operations_stay_in_their_types(
-                                &arg_node,
+                            ) || const_eval::operation_stays_in_its_type(
+                                &strip_outer_parens(&arg_node),
                                 source,
                                 &macros,
                                 vra_ranges.as_ref(),
                                 type_map.env,
                                 self.data_model.get(),
                                 const_eval::OperationsChecked::Signed,
-                            ) {
+                            ) == Some(true);
+                            if fits_64
+                                && const_eval::operations_stay_in_their_types(
+                                    &arg_node,
+                                    source,
+                                    &macros,
+                                    vra_ranges.as_ref(),
+                                    type_map.env,
+                                    self.data_model.get(),
+                                    const_eval::OperationsChecked::Signed,
+                                    &|_| false,
+                                )
+                            {
                                 return;
                             }
                             drop(macros);
@@ -2160,22 +2184,6 @@ impl Int32C {
         });
     }
 
-    /// The outermost operation in `node` that C performs in a SIGNED integer
-    /// type, if any: `node`'s own arithmetic when its result is signed, or
-    /// else the first such operation inside an operand.
-    ///
-    /// Looks through parentheses. Pointer arithmetic (`p - q - 1`, `buf +
-    /// n`) is not integer arithmetic: ptrdiff_t and pointer formation are
-    /// ARR30-C's, and nothing inside a pointer expression is descended
-    /// into. A result the usual arithmetic conversions make unsigned
-    /// (`sizeof(T) * n`, `len - curlen + 1` on size_t) or non-integer is
-    /// not signed either -- but its operands may be: `(a * b) * sizeof(T)`
-    /// performs `a * b` in int before anything is converted, and that
-    /// product can overflow with the outer one never involved.
-    /// So an unsigned result is not the end of the question, only the end
-    /// of it for THIS operation. Anything else -- signed, narrow, or
-    /// unresolved -- counts, so an operand this rule cannot type keeps the
-    /// report it always had.
     /// An operation of `node` done in a signed type after the integer
     /// promotions that may leave that type's range, for an expression
     /// [`Self::signed_arithmetic_in`] reads as unsigned by its operands'
@@ -2197,9 +2205,26 @@ impl Int32C {
             type_map.env,
             self.data_model.get(),
             const_eval::OperationsChecked::Signed,
+            &|_| false,
         )
     }
 
+    /// The outermost operation in `node` that C performs in a SIGNED integer
+    /// type, if any: `node`'s own arithmetic when its result is signed, or
+    /// else the first such operation inside an operand.
+    ///
+    /// Looks through parentheses. Pointer arithmetic (`p - q - 1`, `buf +
+    /// n`) is not integer arithmetic: ptrdiff_t and pointer formation are
+    /// ARR30-C's, and nothing inside a pointer expression is descended
+    /// into. A result the usual arithmetic conversions make unsigned
+    /// (`sizeof(T) * n`, `len - curlen + 1` on size_t) or non-integer is
+    /// not signed either -- but its operands may be: `(a * b) * sizeof(T)`
+    /// performs `a * b` in int before anything is converted, and that
+    /// product can overflow with the outer one never involved.
+    /// So an unsigned result is not the end of the question, only the end
+    /// of it for THIS operation. Anything else -- signed, narrow, or
+    /// unresolved -- counts, so an operand this rule cannot type keeps the
+    /// report it always had.
     fn signed_arithmetic_in<'a>(
         &self,
         node: &Node<'a>,

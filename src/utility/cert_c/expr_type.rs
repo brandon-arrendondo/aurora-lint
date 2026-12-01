@@ -1296,6 +1296,23 @@ fn math_call_type(node: &Node, source: &str, edition: Option<CStandard>) -> Opti
 /// spelling alone is not the type (`double v[4]` and `double **p` are filed
 /// as `double` and `double *`), so a field with no recorded shape is unknown.
 fn field_type(node: &Node, source: &str, env: &TypeEnv) -> Option<CType> {
+    let (base, shape) = field_declaration(node, source, env)?;
+    match shape.strip_prefix(':') {
+        Some(width) => bit_field_type(base?, width, env.model),
+        None => apply_shape(base, shape),
+    }
+}
+
+/// The field `s.f` / `p->f` names: its recorded specifiers, typed with the
+/// spelling's ` *` dropped (the shape states the pointer levels), and its
+/// declarator shape. `None` when the base's record, the field, or its shape
+/// is not known, or the field is declared differently in the arms of a
+/// conditional (shape `?`).
+fn field_declaration<'e>(
+    node: &Node,
+    source: &str,
+    env: &'e TypeEnv,
+) -> Option<(Option<CType>, &'e str)> {
     let field = get_node_text(&node.child_by_field_name("field")?, source);
     let base = expr_type(&node.child_by_field_name("argument")?, source, env)?;
     let record = match base {
@@ -1308,15 +1325,34 @@ fn field_type(node: &Node, source: &str, env: &TypeEnv) -> Option<CType> {
     }?;
     let spelling = env.fields.get(&record)?.get(field)?;
     let shape = env.shapes.get(&record)?.get(field)?;
-    // `?`: the field is declared differently in the arms of a conditional.
     if shape == "?" {
         return None;
     }
-    // The spelling's ` *` stands for the pointer levels the shape states.
-    let base = classify_spelling(&spelling.replace('*', " "), env);
-    match shape.strip_prefix(':') {
-        Some(width) => bit_field_type(base?, width, env.model),
-        None => apply_shape(base, shape),
+    Some((classify_spelling(&spelling.replace('*', " "), env), shape))
+}
+
+/// For a field expression naming a bit-field of type `int`, `signed int`,
+/// `unsigned int` or `_Bool` with a decimal width: its declared signedness
+/// and its width, which bound its value whatever type it promotes to. A
+/// `_Bool` bit-field is unsigned. Plain `int` reads as [`Sign::Signed`],
+/// though whether such a bit-field is signed is implementation-defined
+/// (C11 6.7.2p5), so a caller bounding its value allows both readings.
+/// `None` for anything else, a width given by a macro included.
+pub fn bit_field_width(node: &Node, source: &str, env: &TypeEnv) -> Option<(Sign, u32)> {
+    if node.kind() != "field_expression" {
+        return None;
+    }
+    let (base, shape) = field_declaration(node, source, env)?;
+    let width: u32 = shape.strip_prefix(':')?.parse().ok()?;
+    match base? {
+        CType::Int {
+            rank: Rank::Bool, ..
+        } => Some((Sign::Unsigned, width)),
+        CType::Int {
+            rank: Rank::Int,
+            sign,
+        } => Some((sign, width)),
+        _ => None,
     }
 }
 

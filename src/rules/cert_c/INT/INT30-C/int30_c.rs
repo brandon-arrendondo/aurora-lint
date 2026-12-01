@@ -2288,7 +2288,22 @@ impl Int30C {
                 );
             // An unsigned sum or product narrower than `size_t` wraps in its
             // own type before the conversion: `n + 1` on an `unsigned` is 0
-            // at `UINT_MAX`, however wide `size_t` is.
+            // at `UINT_MAX`, however wide `size_t` is. A subtraction its
+            // guard orders (`if (a > b) malloc(a - b)`) does not wrap.
+            let guarded_subtraction = |op: &Node| {
+                self.get_operator(op, source).as_deref() == Some("-")
+                    && op
+                        .child_by_field_name("left")
+                        .zip(op.child_by_field_name("right"))
+                        .is_some_and(|(l, r)| {
+                            self.is_subtraction_guarded_by_comparison(
+                                op,
+                                get_node_text(&l, source).trim(),
+                                get_node_text(&r, source).trim(),
+                                source,
+                            )
+                        })
+            };
             let in_their_types = const_eval::operations_stay_in_their_types(
                 check_node,
                 source,
@@ -2297,6 +2312,7 @@ impl Int30C {
                 type_map.env,
                 self.data_model.get(),
                 const_eval::OperationsChecked::UnsignedNarrowerThan(self.size_t_bits()),
+                &guarded_subtraction,
             );
             drop(macros);
             if (fits_size_t && !wraps_32_size_t && in_their_types) || constant_not_evaluated {
