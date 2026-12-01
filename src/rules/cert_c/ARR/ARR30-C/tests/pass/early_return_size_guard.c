@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world (hostap src/drivers/linux_ioctl.c:216, src/utils/trace.c:67,
  *         curl lib/http1.c:218)
  * Status: PASS - Should NOT trigger ARR30-C violation
@@ -23,7 +26,7 @@ int bridge_link(const char *path)
 
     if (res < 0 || (size_t) res >= sizeof(brlink))
         return -1;
-    brlink[res] = '\0';
+    brlink[res] = 'x';
     return 0;
 }
 
@@ -35,7 +38,7 @@ void prg_name(const char *exe)
     if (len < 0 || len >= (int) sizeof(fname)) {
         return;
     }
-    fname[len] = '\0';
+    fname[len] = 'x';
 }
 
 size_t rd_len(void);
@@ -47,7 +50,7 @@ int url_target(void)
 
     if (target_len >= sizeof(tmp))
         goto out;
-    tmp[target_len] = '\0';
+    tmp[target_len] = 'x';
     return 0;
 out:
     return -1;

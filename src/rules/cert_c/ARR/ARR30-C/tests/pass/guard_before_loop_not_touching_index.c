@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world
  * Status: PASS - Should NOT trigger ARR30-C violation
  * Reason: the early-return guard precedes a loop that contains the access
@@ -19,7 +22,7 @@ int fill(void)
     if (res < 0 || res >= (int) sizeof(a))
         return -1;
     while (k-- > 0) {
-        a[res] = 0;
+        a[res] = 'x';
     }
     return 0;
 }

@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world (the mirror image of the valkey-cli shape)
  * Status: FAIL - `buf[5]` indexes the four-byte `buf` declared in its own
  *         block; the 255-byte `buf` declared later in the enclosing block
@@ -15,10 +18,10 @@ int prompt(void)
 {
     {
         char buf[4];
-        buf[5] = '\0';
+        buf[5] = 'x';
     }
 
     char buf[255];
-    buf[0] = '\0';
+    buf[0] = 'x';
     return buf[0];
 }

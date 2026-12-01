@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world
  * Status: FAIL - `a[res]` after `res = other` is unchecked; the guard above
  *         bounded the OLD value of `res`.
@@ -19,6 +22,6 @@ int fill(int other)
     if (res < 0 || (size_t) res >= sizeof(a))
         return -1;
     res = other;
-    a[res] = '\0';
+    a[res] = 'x';
     return 0;
 }

@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Status: PASS - Should NOT trigger ARR30-C violation
  */
 
@@ -23,6 +26,6 @@ char buttonState[MAX_MOUSE_BUTTONS];
 void f(void)
 {
     buttonState[MOUSE_BUTTON_LEFT] = 1;
-    buttonState[MOUSE_BUTTON_RIGHT] = 0;
+    buttonState[MOUSE_BUTTON_RIGHT] = 'x';
     buttonState[MOUSE_BUTTON_MIDDLE] = 1;
 }

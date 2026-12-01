@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: testcases
  * Status: FAIL - Should trigger ARR30-C violation
  */
@@ -28,5 +31,5 @@ void read_into_buffer(int sock)
     {
         return;
     }
-    inputBuffer[recvResult] = '\0';
+    inputBuffer[recvResult] = 'x';
 }

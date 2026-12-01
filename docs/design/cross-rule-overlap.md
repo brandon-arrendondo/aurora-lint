@@ -216,6 +216,15 @@ Sketch only — the rollout owns the actual schema:
   findings for pairs with an explicit `defers_to` — never as a fallback for
   merely-related pairs.
 
+- **Ownership split** (a maintainer ruling on which rule CERT gives a
+  construct, not a measured overlap): the rule that does not own the
+  construct does not report it, and the owning rule judges it with its own
+  proof rather than inheriting the other's verdict. String terminator stores
+  into a character array (`buf[n] = '\0'`) are STR31-C's (a string-sized
+  write); ARR30-C keeps element reads and every other store, including a
+  terminator stored through a pointer. Both recognize the store through
+  `utility/cert_c/terminator_store.rs`.
+
 ## Rule-author workflow (pre-implementation check)
 
 Before writing a new rule, alongside the existing `internal-capability-catalog.md`

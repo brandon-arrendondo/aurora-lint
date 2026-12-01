@@ -106,6 +106,9 @@ pub mod string_copy_guard;
 /// once per node and remembered, for a rule that asks it of every operand of
 /// a deep expression.
 pub mod subtree_any;
+/// The string terminator store `d[x] = '\0'` into a character array, which
+/// STR31-C judges and ARR30-C leaves to it.
+pub mod terminator_store;
 /// Slicing and truncating source text on character boundaries, so a
 /// multibyte character at the cut cannot panic the scan.
 pub mod text_bounds;

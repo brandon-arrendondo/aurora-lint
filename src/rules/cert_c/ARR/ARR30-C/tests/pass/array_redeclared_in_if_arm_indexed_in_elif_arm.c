@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: synthetic
  * Status: PASS - The array the #elif arm indexes is not the #if arm's
  *
@@ -14,7 +17,7 @@ int element(void)
 {
 #if defined(B)
     char buf[4];
-    buf[0] = 0;
+    buf[0] = 'x';
 #elif defined(C)
 #if defined(A)
     int i = 7;

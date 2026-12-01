@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world (hostap src/drivers/driver_ndis.c:2072,
  *         src/radius/radius_das.c:113, wpa_supplicant/config_winreg.c:345)
  * Status: PASS - Should NOT trigger ARR30-C violation
@@ -29,7 +32,7 @@ void device_name(const char *pos)
         len = sizeof(name) - 1;
     for (j = 0; j < len; j++)
         name[j] = pos[j];
-    name[len] = '\0';
+    name[len] = 'x';
 }
 
 void station_id(const unsigned char *buf)
@@ -41,7 +44,7 @@ void station_id(const unsigned char *buf)
         len = sizeof(tmp) - 1;
     }
     memcpy(tmp, buf, len);
-    tmp[len] = '\0';
+    tmp[len] = 'x';
 }
 
 void registry_name(const char *src)
@@ -52,5 +55,5 @@ void registry_name(const char *src)
     if (namelen >= 255)
         namelen = 255 - 1;
     memcpy(name, src, namelen);
-    name[namelen] = '\0';
+    name[namelen] = 'x';
 }

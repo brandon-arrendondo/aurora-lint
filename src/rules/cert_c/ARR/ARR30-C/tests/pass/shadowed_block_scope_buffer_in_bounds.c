@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: real-world (valkey src/valkey-cli.c clusterManagerCommandReshard,
  *         lines 7755 / 7768 / 7891)
  * Status: PASS - Should NOT trigger ARR30-C violation
@@ -18,16 +21,16 @@ int prompt(int first)
 {
     if (first) {
         char buf[6];
-        buf[5] = '\0';
+        buf[5] = 'x';
     }
 
     char buf[255];
-    buf[100] = '\0';
-    buf[254] = '\0';
+    buf[100] = 'x';
+    buf[254] = 'x';
 
     for (;;) {
         char buf[4];
-        buf[3] = '\0';
+        buf[3] = 'x';
         break;
     }
     return buf[0];

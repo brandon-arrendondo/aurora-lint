@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: synthetic (reductions of benchmark safe cases)
  * Status: PASS - A guard evaluated before each copy proves it fits
  *
@@ -17,7 +20,7 @@ void copy_in_guard(const char *src)
     if (strlen(src) < sizeof(dst))
         strcpy(dst, src);
     else
-        dst[0] = '\0';
+        dst[0] = 'x';
     puts(dst);
 }
 
@@ -28,7 +31,7 @@ void copy_larger_buffer_in_guard(void)
     if (strlen(data) < sizeof(dst))
         strcpy(dst, data);
     else
-        dst[0] = '\0';
+        dst[0] = 'x';
     puts(dst);
 }
 

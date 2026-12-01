@@ -4,16 +4,23 @@
 use super::super::{CertRule, RuleViolation};
 use crate::analyze::array_size::{resolve_declared_array_size_in_file, FileScopeArrays};
 use crate::analyze::buffer_size;
-use crate::analyze::const_eval::{collect_macro_constants, MacroConstantMap};
+use crate::analyze::cfg::FunctionCfg;
+use crate::analyze::const_eval::{self, collect_macro_constants, MacroConstantMap};
 use crate::analyze::context::ProjectContext;
+use crate::analyze::name_writes::{NameScope, ProjectNameTables, Scan};
+use crate::analyze::value_range::RangeAnalysisResult;
+use crate::analyze::vra_access;
 use crate::manifest::Severity;
 use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils;
+use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::string_copy_guard;
+use crate::utility::cert_c::terminator_store::{self, TerminatorStore};
 use lang_parsing_substrate::query;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use tree_sitter::Node;
 
 thread_local! {
@@ -93,6 +100,13 @@ pub struct Str31C {
     /// The typedefs this file's headers declare, for whether a type name
     /// between a length guard and its copy is one.
     header_typedefs: RefCell<string_copy_guard::HeaderTypedefs>,
+    /// Per-function control-flow graphs and value ranges, keyed by the
+    /// function's start byte, for the terminator store's index.
+    function_cfgs: RefCell<Arc<HashMap<usize, FunctionCfg>>>,
+    vra_results: RefCell<Arc<HashMap<usize, RangeAnalysisResult>>>,
+    /// The project's names, so a name another file defines is not read as
+    /// one that might expand to a write.
+    project_names: RefCell<Option<ProjectNameTables>>,
 }
 
 impl Str31C {
@@ -2178,8 +2192,21 @@ impl CertRule for Str31C {
         "STR31-C"
     }
 
+    fn needs_vra(&self) -> bool {
+        true
+    }
+
+    fn set_function_cfgs(&self, cfgs: &Arc<HashMap<usize, FunctionCfg>>) {
+        *self.function_cfgs.borrow_mut() = Arc::clone(cfgs);
+    }
+
+    fn set_vra_results(&self, results: &Arc<HashMap<usize, RangeAnalysisResult>>) {
+        *self.vra_results.borrow_mut() = Arc::clone(results);
+    }
+
     fn set_project_context(&self, context: &ProjectContext) {
         self.header_typedefs.borrow_mut().set_project(context);
+        *self.project_names.borrow_mut() = Some(ProjectNameTables::of(context));
         let mut map = self.callsite_param_buffer_size.borrow_mut();
         map.clear();
         for (name, summary) in context.function_summaries.iter() {
@@ -2205,8 +2232,21 @@ impl CertRule for Str31C {
         *self.line_index.borrow_mut() = buffer_size::FileLineIndex::of(source);
         *self.file_arrays.borrow_mut() = FileScopeArrays::of(node, source, &self.macros.borrow());
         let mut violations = Vec::new();
+        let mut stores = Vec::new();
         for n in query::find_descendants(*node, |_| true) {
             self.check_node(&n, source, node, &mut violations);
+            if let Some(store) = terminator_store::terminator_store(&n, source) {
+                stores.push((n, store));
+            }
+        }
+        if !stores.is_empty() {
+            let tables = self.project_names.borrow();
+            let scope = NameScope::of_file(node, source, tables.as_ref());
+            for (assignment, store) in &stores {
+                if let Some(v) = self.check_terminator_store(assignment, store, source, &scope) {
+                    violations.push(v);
+                }
+            }
         }
         violations
     }
@@ -2439,5 +2479,761 @@ impl Str31C {
             suggestion: Some(suggestion.to_string()),
             ..Default::default()
         }
+    }
+}
+
+/// How many writes and operands deep the trace of a terminator store's
+/// index may go before it gives up.
+const VALUE_DEPTH: u32 = 8;
+
+/// What every step of the terminator-store trace reads.
+struct TraceContext<'s> {
+    source: &'s str,
+    scope: &'s NameScope<'s>,
+}
+
+/// The intersection of two inclusive ranges, each a sound bound on one
+/// value; where they do not meet (one side's model was wrong), the wider.
+fn meet(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let both = (a.0.max(b.0), a.1.min(b.1));
+            if both.0 <= both.1 {
+                Some(both)
+            } else {
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            }
+        }
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Whether `name`, as an occurrence at `site` would resolve it, is declared
+/// with an unsigned type (`size_t`, `unsigned ...`, `uintN_t`).
+fn is_var_unsigned(site: &Node, name: &str, source: &str) -> bool {
+    ast_utils::resolve_identifier_declarator(site, name, source)
+        .and_then(|(decl, _)| decl.child_by_field_name("type"))
+        .is_some_and(|ty| {
+            let ty = ast_utils::get_node_text(&ty, source);
+            ty == "size_t"
+                || ty.starts_with("unsigned")
+                || (ty.starts_with("uint") && ty.ends_with("_t"))
+        })
+}
+
+impl Str31C {
+    /// A string terminator store `d[x] = '\0'` into a character array is
+    /// STR31-C's (the CERT split gives string-sized writes to this rule and
+    /// element reads to ARR30-C). It is reported unless `x` is shown to lie
+    /// in `[0, N)` for the array's `N` elements. An array of no known size
+    /// is not judged. `x` is read through the writes that precede the store
+    /// in its block and the blocks around it, and through value-range
+    /// analysis, which also sees the guards on the way:
+    ///
+    /// - `strlen(s)`, `strcspn(s, ...)` and `strspn(s, ...)` of an array of
+    ///   `M` elements are below `M` (the terminator lies inside it);
+    /// - `fread(p, size, n, f)` returns at most `n`;
+    /// - after a loop whose only write of `x` is one `++x` per iteration and
+    ///   whose condition proves `x < B` on entry to the body (a conjunct of
+    ///   `&&` is enough), `x` is at most `B`, or its value before the loop
+    ///   when that is larger.
+    fn check_terminator_store(
+        &self,
+        assignment: &Node,
+        store: &TerminatorStore,
+        source: &str,
+        scope: &NameScope,
+    ) -> Option<RuleViolation> {
+        let name = ast_utils::get_node_text(&store.base, source);
+        let size = resolve_declared_array_size_in_file(
+            &store.base,
+            name,
+            source,
+            &self.macros.borrow(),
+            &self.file_arrays.borrow(),
+        )?;
+        if size == 0 {
+            return None;
+        }
+        let size = i64::try_from(size).ok()?;
+        let cx = TraceContext { source, scope };
+        let range = self.value_range(&store.index, assignment, &cx, 0);
+        let index_text = ast_utils::get_node_text(&store.index, source);
+        let message = match range {
+            Some((low, high)) if low >= 0 && high < size => return None,
+            Some((low, _)) if low >= size => format!(
+                "String terminator store '{name}[{index_text}]' writes past the end of '{name}' ({size} elements): the index is at least {low}"
+            ),
+            _ => format!(
+                "String terminator store '{name}[{index_text}]' may write past the end of '{name}' ({size} elements): the index is not shown to be below {size}"
+            ),
+        };
+        Some(self.str31_violation(
+            &store.subscript,
+            self.severity(),
+            message,
+            "Bound the index by the array's size less one before storing the terminator",
+        ))
+    }
+
+    /// Inclusive bounds on the integer `expr` where `at` (a statement or
+    /// expression enclosing or following it) executes, or `None`.
+    fn value_range(
+        &self,
+        expr: &Node,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        if depth > VALUE_DEPTH {
+            return None;
+        }
+        let source = cx.source;
+        if let Some(v) = const_eval::try_evaluate_expr(expr, source, &*self.macros.borrow()) {
+            return Some((v, v));
+        }
+        let e = Self::unwrap_parens(*expr);
+        match e.kind() {
+            "cast_expression" => {
+                let inner =
+                    self.value_range(&e.child_by_field_name("value")?, at, cx, depth + 1)?;
+                // Any integer type holds a small non-negative value.
+                (inner.0 >= 0 && inner.1 <= i64::from(i16::MAX)).then_some(inner)
+            }
+            "sizeof_expression" => {
+                let operand = Self::unwrap_parens(e.child_by_field_name("value")?);
+                self.declared_char_array_size(&operand, source)
+                    .map(|n| (n, n))
+            }
+            "binary_expression" => {
+                let op = e.child_by_field_name("operator")?.kind();
+                let l = self.value_range(&e.child_by_field_name("left")?, at, cx, depth + 1)?;
+                let r = self.value_range(&e.child_by_field_name("right")?, at, cx, depth + 1)?;
+                match op {
+                    "+" => Some((l.0.checked_add(r.0)?, l.1.checked_add(r.1)?)),
+                    "-" => Some((l.0.checked_sub(r.1)?, l.1.checked_sub(r.0)?)),
+                    _ => None,
+                }
+            }
+            "conditional_expression" => {
+                let condition = e.child_by_field_name("condition")?;
+                let then = self.arm_range(
+                    &condition,
+                    true,
+                    &e.child_by_field_name("consequence")?,
+                    at,
+                    cx,
+                    depth,
+                )?;
+                let other = self.arm_range(
+                    &condition,
+                    false,
+                    &e.child_by_field_name("alternative")?,
+                    at,
+                    cx,
+                    depth,
+                )?;
+                Some((then.0.min(other.0), then.1.max(other.1)))
+            }
+            "call_expression" => self.call_result_range(&e, at, cx, depth),
+            "identifier" => {
+                let name = ast_utils::get_node_text(&e, source);
+                let is_var = guard_dominance::binds_as(&e, source);
+                self.name_range_before(name, &is_var, at, cx, depth)
+            }
+            _ => None,
+        }
+    }
+
+    /// The range of one arm of `condition ? a : b`, narrowed by what the
+    /// condition proves on that arm when the arm is a name it tests.
+    fn arm_range(
+        &self,
+        condition: &Node,
+        known_true: bool,
+        arm: &Node,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let own = self.value_range(arm, at, cx, depth + 1);
+        let arm = Self::unwrap_parens(*arm);
+        if arm.kind() != "identifier" {
+            return own;
+        }
+        let is_var = guard_dominance::binds_as(&arm, cx.source);
+        let eval = |n: &Node| self.value_range(n, at, cx, depth + 1).map(|r| r.1);
+        let below = guard_dominance::condition_upper_bound(
+            condition, &is_var, known_true, cx.source, &eval,
+        );
+        let low = match own {
+            Some((low, _)) => low,
+            None if is_var_unsigned(&arm, ast_utils::get_node_text(&arm, cx.source), cx.source) => {
+                0
+            }
+            None => return None,
+        };
+        meet(own, below.map(|b| (low, b - 1)))
+    }
+
+    /// The range of a library call's result the trace knows: the lengths
+    /// `strlen`, `strcspn` and `strspn` measure inside an array of known
+    /// size, and the element count `fread` returns, at most its third
+    /// argument.
+    fn call_result_range(
+        &self,
+        call: &Node,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let source = cx.source;
+        let function = ast_utils::get_node_text(&call.child_by_field_name("function")?, source);
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let args: Vec<Node> = arguments.named_children(&mut cursor).collect();
+        match function {
+            "strlen" | "strcspn" | "strspn" => {
+                // A length is a `size_t`; inside an array of known size it
+                // stops before the array's end.
+                let string = guard_dominance::strip_arg_wrappers(args.first()?);
+                match self.declared_char_array_size(&string, source) {
+                    Some(size) if size > 0 => Some((0, size - 1)),
+                    _ => Some((0, i64::MAX)),
+                }
+            }
+            "fread" => {
+                let count = self.value_range(args.get(2)?, at, cx, depth + 1)?;
+                (count.1 >= 0).then_some((0, count.1))
+            }
+            "read" | "recv" | "recvfrom" => {
+                // At most the length asked for, or -1.
+                let count = self.value_range(args.get(2)?, at, cx, depth + 1)?;
+                (count.1 >= 0).then_some((-1, count.1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The size of `operand` when it names an array of a character type
+    /// declared in reach: `sizeof` of it is then its element count.
+    fn declared_char_array_size(&self, operand: &Node, source: &str) -> Option<i64> {
+        if operand.kind() != "identifier" {
+            return None;
+        }
+        let name = ast_utils::get_node_text(operand, source);
+        let (decl, declarator) = ast_utils::resolve_identifier_declarator(operand, name, source)?;
+        let declarator = if declarator.kind() == "init_declarator" {
+            declarator.child_by_field_name("declarator")?
+        } else {
+            declarator
+        };
+        if declarator.kind() != "array_declarator"
+            || declarator
+                .child_by_field_name("declarator")
+                .is_none_or(|d| d.kind() != "identifier")
+        {
+            return None;
+        }
+        let ty = ast_utils::get_node_text(&decl.child_by_field_name("type")?, source);
+        if !matches!(ty, "char" | "signed char" | "unsigned char") {
+            return None;
+        }
+        let size = resolve_declared_array_size_in_file(
+            operand,
+            name,
+            source,
+            &self.macros.borrow(),
+            &self.file_arrays.borrow(),
+        )?;
+        i64::try_from(size).ok()
+    }
+
+    /// The range of the object `name` (occurrences `is_var` recognizes)
+    /// where `at` executes: what the write before it gives, met with what
+    /// value-range analysis gives there.
+    fn name_range_before(
+        &self,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let traced = self.prior_write_range(name, is_var, at, cx, depth);
+        let vra = {
+            let macros = self.macros.borrow();
+            vra_access::var_ranges_replay_at(
+                &self.function_cfgs.borrow(),
+                &self.vra_results.borrow(),
+                at,
+                cx.source,
+                &macros,
+            )
+            .and_then(|ranges| ranges.get(name).map(|r| (r.min, r.max)))
+        };
+        let known = meet(traced, vra);
+        let (above, below) = self.guard_bounds(is_var, at, cx, depth);
+        if above.is_none() && below.is_none() {
+            return known;
+        }
+        let low = above
+            .or(known.map(|k| k.0))
+            .or_else(|| is_var_unsigned(at, name, cx.source).then_some(0))?;
+        let high = below.map(|b| b - 1).or(known.map(|k| k.1))?;
+        meet(known, Some((low, high)))
+    }
+
+    /// The tightest inclusive lower bound and exclusive upper bound the
+    /// conditions `at` is reached under prove for the object `is_var`
+    /// recognizes, where nothing writes it between the condition and `at`,
+    /// nor anywhere in a loop around `at` that the condition is outside of.
+    fn guard_bounds(
+        &self,
+        is_var: &dyn Fn(&Node) -> bool,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> (Option<i64>, Option<i64>) {
+        let source = cx.source;
+        let Some(function) = ast_utils::find_containing_function(at) else {
+            return (None, None);
+        };
+        let writes: Vec<Node> = query::find_descendants_of_kinds(
+            function,
+            &[
+                "assignment_expression",
+                "update_expression",
+                "pointer_expression",
+            ],
+        )
+        .into_iter()
+        .filter(|n| {
+            let target = match n.kind() {
+                "assignment_expression" => n.child_by_field_name("left"),
+                "update_expression" => n.child_by_field_name("argument"),
+                _ if n
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "&") =>
+                {
+                    n.child_by_field_name("argument")
+                }
+                _ => None,
+            };
+            target.is_some_and(|t| is_var(&Self::unwrap_parens(t)))
+        })
+        .collect();
+        let loops: Vec<Node> = ast_utils::ancestors(at)
+            .filter(|a| {
+                matches!(
+                    a.kind(),
+                    "for_statement" | "while_statement" | "do_statement"
+                )
+            })
+            .collect();
+        let high = |n: &Node| self.value_range(n, at, cx, depth + 1).map(|r| r.1);
+        let low = |n: &Node| self.value_range(n, at, cx, depth + 1).map(|r| r.0);
+        // Only the plain comparison is read for a lower bound, never one
+        // through an unsigned conversion.
+        let no_unsigned_view = |_: &Node| false;
+        let mut above: Option<i64> = None;
+        let mut below: Option<i64> = None;
+        for (condition, branch) in guard_dominance::dominating_conditions_with_branches(at) {
+            let Some(known_true) = branch else {
+                continue;
+            };
+            let upper = guard_dominance::condition_upper_bound(
+                &condition, is_var, known_true, source, &high,
+            );
+            let lower = guard_dominance::condition_lower_bound(
+                &condition,
+                is_var,
+                known_true,
+                source,
+                &low,
+                &no_unsigned_view,
+            );
+            if upper.is_none() && lower.is_none() {
+                continue;
+            }
+            let from = condition.end_byte();
+            let written_between = writes
+                .iter()
+                .any(|w| w.start_byte() >= from && w.start_byte() < at.start_byte());
+            let written_in_loop = loops.iter().any(|l| {
+                !(l.start_byte() <= condition.start_byte() && condition.end_byte() <= l.end_byte())
+                    && writes
+                        .iter()
+                        .any(|w| l.start_byte() <= w.start_byte() && w.end_byte() <= l.end_byte())
+            });
+            if written_between || written_in_loop {
+                continue;
+            }
+            if let Some(u) = upper {
+                below = Some(below.map_or(u, |b| b.min(u)));
+            }
+            if let Some(l) = lower {
+                above = Some(above.map_or(l, |a| a.max(l)));
+            }
+        }
+        (above, below)
+    }
+
+    /// The range the last write of `name` before `at` leaves it with, when
+    /// that write is found by walking back through the statements of `at`'s
+    /// block, and from the top of a block to the statement that holds it
+    /// (an `if` or a plain block; its condition is read too). `None` at a
+    /// label or `case` (another path joins), at a loop or `switch` around
+    /// `at`, at the top of the function, and for a write the trace cannot
+    /// evaluate.
+    fn prior_write_range(
+        &self,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let source = cx.source;
+        let writes = |n: &Node| {
+            Self::declares(n, is_var)
+                || cx.scope.may_write(
+                    n,
+                    source,
+                    name,
+                    is_var,
+                    Scan::Writes {
+                        entered_from_outside: false,
+                    },
+                )
+        };
+        let mut stmt = Self::statement_in_block(*at)?;
+        loop {
+            let mut sibling = stmt.prev_named_sibling();
+            while let Some(s) = sibling {
+                match s.kind() {
+                    "comment" => {}
+                    "labeled_statement" | "case_statement" => return None,
+                    _ if writes(&s) => return self.write_range(&s, name, is_var, cx, depth),
+                    _ => {}
+                }
+                sibling = s.prev_named_sibling();
+            }
+            let owner = stmt.parent()?.parent()?;
+            match owner.kind() {
+                "if_statement" | "else_clause" => {
+                    let if_statement = if owner.kind() == "else_clause" {
+                        owner.parent()?
+                    } else {
+                        owner
+                    };
+                    let condition = if_statement.child_by_field_name("condition")?;
+                    if writes(&condition) {
+                        return self.assignment_in_range(
+                            &condition,
+                            is_var,
+                            &if_statement,
+                            cx,
+                            depth,
+                        );
+                    }
+                    stmt = Self::statement_in_block(if_statement)?;
+                }
+                "compound_statement" => stmt = Self::statement_in_block(stmt.parent()?)?,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether `stmt` is a declaration of the object `is_var` recognizes,
+    /// with or without an initializer: the value starts there.
+    fn declares(stmt: &Node, is_var: &dyn Fn(&Node) -> bool) -> bool {
+        if stmt.kind() != "declaration" {
+            return false;
+        }
+        let mut cursor = stmt.walk();
+        let found = stmt
+            .children_by_field_name("declarator", &mut cursor)
+            .any(|d| {
+                let ident = if d.kind() == "init_declarator" {
+                    d.child_by_field_name("declarator")
+                } else {
+                    Some(d)
+                };
+                ident.is_some_and(|i| i.kind() == "identifier" && is_var(&i))
+            });
+        found
+    }
+
+    /// `node`, or the statement holding it, that is a direct child of a
+    /// block; `None` past a loop, a `switch` or the function.
+    fn statement_in_block(node: Node) -> Option<Node> {
+        let mut n = node;
+        loop {
+            let parent = n.parent()?;
+            match parent.kind() {
+                "compound_statement" => return Some(n),
+                "for_statement"
+                | "while_statement"
+                | "do_statement"
+                | "switch_statement"
+                | "function_definition"
+                | "translation_unit" => return None,
+                _ => n = parent,
+            }
+        }
+    }
+
+    /// The range a statement that writes `name` leaves it with: a plain
+    /// assignment or an initialized declaration of it, or a counting loop's
+    /// exit value.
+    fn write_range(
+        &self,
+        stmt: &Node,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        match stmt.kind() {
+            "expression_statement" => {
+                let e = Self::unwrap_parens(stmt.named_child(0)?);
+                if e.kind() != "assignment_expression"
+                    || e.child_by_field_name("operator")?.kind() != "="
+                    || !is_var(&Self::unwrap_parens(e.child_by_field_name("left")?))
+                {
+                    return None;
+                }
+                self.value_range(&e.child_by_field_name("right")?, stmt, cx, depth + 1)
+            }
+            "declaration" => {
+                let mut cursor = stmt.walk();
+                let declarators: Vec<Node> = stmt
+                    .children_by_field_name("declarator", &mut cursor)
+                    .collect();
+                let mut found = None;
+                for d in declarators {
+                    if d.kind() == "init_declarator"
+                        && d.child_by_field_name("declarator")
+                            .is_some_and(|i| i.kind() == "identifier" && is_var(&i))
+                    {
+                        found = Some(d);
+                    } else if d.kind() == "identifier" && is_var(&d) {
+                        return None;
+                    }
+                }
+                let init = found?;
+                self.value_range(&init.child_by_field_name("value")?, stmt, cx, depth + 1)
+            }
+            "for_statement" | "while_statement" => {
+                self.loop_exit_range(stmt, name, is_var, cx, depth)
+            }
+            "if_statement" => self.clamp_range(stmt, name, is_var, cx, depth),
+            _ => None,
+        }
+    }
+
+    /// The clamp `if (cond) name = value;`, with no `else` and nothing else
+    /// in its body: past it `name` either kept a value the false condition
+    /// bounds or took `value`.
+    fn clamp_range(
+        &self,
+        if_statement: &Node,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        if if_statement.child_by_field_name("alternative").is_some() {
+            return None;
+        }
+        let condition = if_statement.child_by_field_name("condition")?;
+        if Self::declares(&condition, is_var)
+            || cx.scope.may_write(
+                &condition,
+                cx.source,
+                name,
+                is_var,
+                Scan::Writes {
+                    entered_from_outside: false,
+                },
+            )
+        {
+            return None;
+        }
+        let mut body = if_statement.child_by_field_name("consequence")?;
+        if body.kind() == "compound_statement" {
+            let mut cursor = body.walk();
+            let mut statements = body
+                .named_children(&mut cursor)
+                .filter(|c| c.kind() != "comment");
+            body = statements.next()?;
+            if statements.next().is_some() {
+                return None;
+            }
+        }
+        let assigned = self.write_range(&body, name, is_var, cx, depth)?;
+        let eval = |n: &Node| {
+            self.value_range(n, if_statement, cx, depth + 1)
+                .map(|r| r.1)
+        };
+        let below =
+            guard_dominance::condition_upper_bound(&condition, is_var, false, cx.source, &eval)?;
+        let before = self.name_range_before(name, is_var, if_statement, cx, depth + 1);
+        let low = match before {
+            Some((low, _)) => low,
+            None if is_var_unsigned(if_statement, name, cx.source) => 0,
+            None => return None,
+        };
+        let kept = meet(before, Some((low, below - 1)))?;
+        Some((kept.0.min(assigned.0), kept.1.max(assigned.1)))
+    }
+
+    /// The range of the one `name = value` assignment `is_var` matches in
+    /// `expr` (an `if` condition such as `(n = fread(...)) > 0`).
+    fn assignment_in_range(
+        &self,
+        expr: &Node,
+        is_var: &dyn Fn(&Node) -> bool,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let mut assignments = query::find_descendants_of_kind(*expr, "assignment_expression")
+            .into_iter()
+            .filter(|a| {
+                a.child_by_field_name("left")
+                    .is_some_and(|l| is_var(&Self::unwrap_parens(l)))
+            });
+        let only = assignments.next()?;
+        if assignments.next().is_some() || only.child_by_field_name("operator")?.kind() != "=" {
+            return None;
+        }
+        self.value_range(&only.child_by_field_name("right")?, at, cx, depth + 1)
+    }
+
+    /// The range of `name` once `loop` (a `for` or `while`) has exited,
+    /// when the loop writes it only by one `++name`, `name++` or `name += 1`
+    /// per iteration, outside its condition and any inner loop, and its
+    /// condition proves `name < B` whenever the body runs, `B` holding its
+    /// value through the loop. The loop leaves `name` at most `B`, or at
+    /// what it held before the loop when the body never ran.
+    fn loop_exit_range(
+        &self,
+        loop_node: &Node,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        let source = cx.source;
+        let condition = loop_node.child_by_field_name("condition")?;
+        let mut steps = Vec::new();
+        for n in query::find_descendants_of_kinds(
+            *loop_node,
+            &["update_expression", "assignment_expression"],
+        ) {
+            if n.kind() == "update_expression" {
+                let Some(arg) = n.child_by_field_name("argument") else {
+                    continue;
+                };
+                if !is_var(&Self::unwrap_parens(arg)) {
+                    continue;
+                }
+                if n.child_by_field_name("operator")?.kind() != "++" {
+                    return None;
+                }
+                steps.push((n, arg));
+            } else if let Some(left) = n.child_by_field_name("left") {
+                if is_var(&Self::unwrap_parens(left))
+                    && n.child_by_field_name("operator")?.kind() == "+="
+                    && n.child_by_field_name("right").and_then(|r| {
+                        const_eval::try_evaluate_expr(&r, source, &*self.macros.borrow())
+                    }) == Some(1)
+                {
+                    steps.push((n, left));
+                }
+            }
+        }
+        let [(step, stepped)] = steps.as_slice() else {
+            return None;
+        };
+        // One step per iteration: not in the condition, not in an inner loop.
+        if condition.start_byte() <= step.start_byte() && step.end_byte() <= condition.end_byte() {
+            return None;
+        }
+        let mut up = step.parent();
+        while let Some(p) = up {
+            if p.id() == loop_node.id() {
+                break;
+            }
+            if matches!(
+                p.kind(),
+                "for_statement" | "while_statement" | "do_statement"
+            ) {
+                return None;
+            }
+            up = p.parent();
+        }
+        // Nothing else in the loop writes it.
+        let stepped_id = stepped.id();
+        let other = |n: &Node| n.id() != stepped_id && is_var(n);
+        let parts: Vec<Node> = ["condition", "update", "body"]
+            .iter()
+            .filter_map(|f| loop_node.child_by_field_name(f))
+            .collect();
+        let scan = Scan::Writes {
+            entered_from_outside: true,
+        };
+        if parts
+            .iter()
+            .any(|p| cx.scope.may_write(p, source, name, &other, scan))
+        {
+            return None;
+        }
+        // The bound, which must hold its value through the loop.
+        let eval = |n: &Node| {
+            let mut names = query::find_descendants_of_kind(*n, "identifier");
+            if n.kind() == "identifier" {
+                names.push(*n);
+            }
+            for id in &names {
+                let id_name = ast_utils::get_node_text(id, source);
+                let binds = guard_dominance::binds_as(id, source);
+                if parts
+                    .iter()
+                    .any(|p| cx.scope.may_write(p, source, id_name, &binds, scan))
+                {
+                    return None;
+                }
+            }
+            self.value_range(n, loop_node, cx, depth + 1).map(|r| r.1)
+        };
+        let bound =
+            guard_dominance::condition_upper_bound(&condition, is_var, true, source, &eval)?;
+        // The value on entry: a `for` initializer's, else the one before.
+        let entry = match loop_node
+            .child_by_field_name("initializer")
+            .filter(|i| cx.scope.may_write(i, source, name, is_var, scan))
+        {
+            Some(init) => {
+                let init = Self::unwrap_parens(init);
+                if init.kind() != "assignment_expression"
+                    || init.child_by_field_name("operator")?.kind() != "="
+                    || !is_var(&Self::unwrap_parens(init.child_by_field_name("left")?))
+                {
+                    return None;
+                }
+                self.value_range(
+                    &init.child_by_field_name("right")?,
+                    loop_node,
+                    cx,
+                    depth + 1,
+                )
+            }
+            None => self.name_range_before(name, is_var, loop_node, cx, depth + 1),
+        }?;
+        Some((entry.0, entry.1.max(bound)))
     }
 }

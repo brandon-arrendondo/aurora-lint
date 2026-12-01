@@ -91,6 +91,7 @@ use crate::utility::cert_c::guard_dominance::{
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::nonzero_facts;
 use crate::utility::cert_c::string_copy_guard;
+use crate::utility::cert_c::terminator_store;
 
 /// A constant store to an index: its byte span and value.
 type StoreValue = (usize, usize, isize);
@@ -5480,6 +5481,13 @@ impl Arr30C {
             return violations;
         }
 
+        // A string terminator store, `buf[n] = '\0'` into a character array,
+        // is a string-sized write, which STR31-C judges; ARR30-C keeps the
+        // reads.
+        if terminator_store::is_terminator_store_target(node, source) {
+            return violations;
+        }
+
         // Check if this is a nested subscript expression (e.g., matrix[0][5])
         if let Some(child) = node.child(0) {
             // `(*p)[k]` through a pointer to an array is `p[0][k]`, when
@@ -8109,6 +8117,12 @@ impl Arr30C {
                 elem_bytes,
                 macro_constants,
             )
+            .or_else(|| {
+                (elem_bytes == Some(1))
+                    .then(|| Self::length_of_indexed_string(n, node, source))
+                    .flatten()
+                    .and_then(|()| (effective_size as i64).checked_sub(1))
+            })
         };
         let is_var = Self::index_binding(node, var, source);
         for (cond, branch) in guard_dominance::dominating_conditions_with_branches(node) {
@@ -8191,6 +8205,105 @@ impl Arr30C {
         let assigned = eval(&assign.child_by_field_name("right")?)?;
         let when_false = guard_dominance::condition_upper_bound(cond, is_var, false, source, eval)?;
         Some(when_false.max(assigned.checked_add(1)?))
+    }
+
+    /// `Some(())` when a guard's bound `bound` is the length of the string
+    /// held in the array `access` indexes: `strlen(s)` of the same object
+    /// (by resolved declaration, ADR-0006), or a local whose one write in
+    /// the function is `len = strlen(s)` or `size_t len = strlen(s);`, with
+    /// no step, compound assignment or `&len` anywhere. `strlen` stops at
+    /// the terminator, which lies inside the array, so the bound is at most
+    /// the array's size less one; a string with no terminator in the array
+    /// is the `strlen` call's own over-read, not this access's.
+    fn length_of_indexed_string(bound: &Node, access: &Node, source: &str) -> Option<()> {
+        let array = guard_dominance::strip_arg_wrappers(&access.child_by_field_name("argument")?);
+        if array.kind() != "identifier" {
+            return None;
+        }
+        let is_strlen_of_array = |value: &Node| {
+            let call = guard_dominance::strip_arg_wrappers(value);
+            call.kind() == "call_expression"
+                && call
+                    .child_by_field_name("function")
+                    .is_some_and(|f| get_node_text(&f, source) == "strlen")
+                && call
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .map(|a| guard_dominance::strip_arg_wrappers(&a))
+                    .is_some_and(|a| {
+                        a.kind() == "identifier"
+                            && crate::utility::cert_c::result_checks::same_lvalue(
+                                &array, &a, source,
+                            )
+                    })
+        };
+        let bound = guard_dominance::strip_arg_wrappers(bound);
+        if is_strlen_of_array(&bound) {
+            return Some(());
+        }
+        if bound.kind() != "identifier" {
+            return None;
+        }
+        let name = get_node_text(&bound, source);
+        let (decl, declarator) = resolve_identifier_declarator(&bound, name, source)?;
+        if decl.kind() != "declaration" || crate::utility::cert_c::ast_utils::at_file_scope(&decl) {
+            return None;
+        }
+        let body = find_containing_function(access)?.child_by_field_name("body")?;
+        let names_len = |n: &Node| {
+            let n = guard_dominance::strip_arg_wrappers(n);
+            n.kind() == "identifier"
+                && get_node_text(&n, source) == name
+                && crate::utility::cert_c::result_checks::same_lvalue(&bound, &n, source)
+        };
+        let mut strlen_writes = 0;
+        let mut other_writes = 0;
+        Self::for_each_descendant(&body, &mut |n| {
+            // The value a write gives `len`: `Some(true)` from `strlen` of
+            // the array, `Some(false)` from anything else, `None` for a node
+            // that does not write it.
+            let write = match n.kind() {
+                "assignment_expression" => n
+                    .child_by_field_name("left")
+                    .filter(|l| names_len(l))
+                    .map(|_| {
+                        n.child_by_field_name("operator")
+                            .is_some_and(|o| o.kind() == "=")
+                            && n.child_by_field_name("right")
+                                .is_some_and(|r| is_strlen_of_array(&r))
+                    }),
+                "update_expression" => n
+                    .child_by_field_name("argument")
+                    .filter(|a| names_len(a))
+                    .map(|_| false),
+                // `&len` may hand it to a write.
+                "pointer_expression" => n
+                    .child_by_field_name("argument")
+                    .filter(|a| {
+                        names_len(a)
+                            && n.child_by_field_name("operator")
+                                .is_some_and(|o| o.kind() == "&")
+                    })
+                    .map(|_| false),
+                "init_declarator"
+                    if n.id() == declarator.id()
+                        || n.child_by_field_name("declarator")
+                            .is_some_and(|d| d.id() == declarator.id()) =>
+                {
+                    Some(
+                        n.child_by_field_name("value")
+                            .is_some_and(|v| is_strlen_of_array(&v)),
+                    )
+                }
+                _ => None,
+            };
+            match write {
+                Some(true) => strlen_writes += 1,
+                Some(false) => other_writes += 1,
+                None => {}
+            }
+        });
+        (strlen_writes == 1 && other_writes == 0).then_some(())
     }
 
     /// Resolve a guard's bound expression to a value, the way the guard's

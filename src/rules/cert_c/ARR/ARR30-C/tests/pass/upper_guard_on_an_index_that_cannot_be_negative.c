@@ -1,5 +1,8 @@
 /*
  * Rule: ARR30-C
+ * The stores write a character other than the terminator: a terminator
+ * store into a character array is STR31-C's, which has this file's
+ * terminator form.
  * Source: synthetic
  * Status: PASS - The index cannot be negative, or nothing shows it can
  *
@@ -43,6 +46,6 @@ void length_in_an_int(const char *s)
     int n = strlen(s);
     if (n < 10)
     {
-        name[n] = '\0';
+        name[n] = 'x';
     }
 }
