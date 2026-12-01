@@ -799,11 +799,7 @@ impl IntFacts {
         let Some(wchar_bits) = self.wchar_bits() else {
             return true;
         };
-        let char_bits = self
-            .get(Fact::CharBits)
-            .or(Fact::CharBits.minimum_bits())
-            .unwrap_or(8);
-        wchar_bits > char_bits
+        wchar_bits > self.min_width(Rank::Char)
     }
 
     /// The value of a `<limits.h>` or `<stdint.h>` limit macro when it is
