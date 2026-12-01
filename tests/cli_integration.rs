@@ -126,6 +126,308 @@ fn con07_judges_each_pointer_of_one_declaration_by_its_own_pointees() {
     }
 }
 
+/// Findings of `rule` in `main.c` of a project of `files`, scanned whole.
+fn findings_in_main(files: &[(&str, &str)], rule: &str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let out = dir.path().join("out.json");
+    let (code, _, stderr) = run_aurora_lint(&[
+        dir.path().to_str().unwrap(),
+        "--rules",
+        rule,
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let found: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    found
+        .into_iter()
+        .filter(|v| v["file"].as_str().is_some_and(|f| f.ends_with("main.c")))
+        .collect()
+}
+
+#[test]
+fn a_member_of_a_header_s_structure_is_bounded_only_where_every_definition_agrees() {
+    let main = "#include \"rec.h\"\n\
+                int f(struct rec *p, int x) { return x / (p->len + 200); }\n";
+    let cast = "#include \"rec.h\"\n\
+                int f(void *q, int x) { return x / (((struct rec *)q)->len + 200); }\n";
+    for (header, user, expected) in [
+        // `[-128, 127] + 200` is never zero.
+        (
+            "#include <stdint.h>\nstruct rec { int8_t len; };\n",
+            main,
+            0,
+        ),
+        (
+            "#include <stdint.h>\nstruct rec { int8_t len; };\n",
+            cast,
+            0,
+        ),
+        (
+            "typedef signed char s8;\nstruct rec { s8 len; };\n",
+            main,
+            0,
+        ),
+        ("struct rec { int len; };\n", main, 1),
+        // The build that defines SMALL has the narrow member; the other
+        // does not, and its division may be by zero.
+        (
+            "#include <stdint.h>\n#ifdef SMALL\nstruct rec { int8_t len; };\n\
+             #else\nstruct rec { int len; };\n#endif\n",
+            main,
+            1,
+        ),
+        (
+            "#ifdef SMALL\ntypedef signed char s8;\n#else\ntypedef int s8;\n#endif\n\
+             struct rec { s8 len; };\n",
+            main,
+            1,
+        ),
+    ] {
+        let found = findings_in_main(&[("rec.h", header), ("main.c", user)], "INT33-C");
+        assert_eq!(found.len(), expected, "{header}{user}: {found:?}");
+    }
+}
+
+#[test]
+fn a_structure_the_file_never_includes_does_not_bound_its_member() {
+    let user = "int f(struct rec *p) { int x = p->len + 1; return x % 7; }\n";
+    let elsewhere = "#include <stdint.h>\nstruct rec { uint8_t len; };\n";
+    let unresolved = format!("#include \"missing.h\"\n{user}");
+    let included = format!("#include \"rec.h\"\n{user}");
+    // Behind an include that resolves to no file, the structure is unknown:
+    // `other.c` is no header this file can include.
+    let found = findings_in_main(
+        &[("other.c", elsewhere), ("main.c", &unresolved)],
+        "INT10-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    // A header nothing includes defines nothing for `main.c`.
+    let found = findings_in_main(&[("unrelated.h", elsewhere), ("main.c", user)], "INT10-C");
+    assert_eq!(found.len(), 1, "{found:?}");
+    // Included, it bounds the member, and `x` is positive.
+    let found = findings_in_main(&[("rec.h", elsewhere), ("main.c", &included)], "INT10-C");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_header_member_as_wide_as_int_is_no_bound_on_arithmetic_in_int() {
+    // `s->length + 1` overflows at `INT_MAX`: the member's type range is no
+    // bound on the arithmetic it is done in.
+    let found = findings_in_main(
+        &[
+            (
+                "o.h",
+                "typedef struct Obj { char *bytes; int length; } Obj;\n",
+            ),
+            (
+                "main.c",
+                "#include <string.h>\n#include \"o.h\"\n\
+                 void f(Obj *d, Obj *s) { memcpy(d->bytes, s->bytes, s->length + 1); }\n",
+            ),
+        ],
+        "INT32-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn a_product_of_narrow_header_members_is_still_checked_in_int() {
+    // Bounded, the members still multiply in int: four `uint8_t` or two
+    // `uint16_t` exceed INT_MAX, one `uint8_t` squared does not.
+    let found = findings_in_main(
+        &[
+            (
+                "rec.h",
+                "#include <stdint.h>\nstruct rec { uint8_t u8; uint16_t w; };\n",
+            ),
+            (
+                "main.c",
+                "#include <stdlib.h>\n#include \"rec.h\"\n\
+                 void *a(struct rec *p) { return malloc(p->u8 * p->u8); }\n\
+                 void *b(struct rec *p) { return malloc(p->u8 * p->u8 * p->u8 * p->u8); }\n\
+                 void *c(struct rec *p) { return malloc(p->w * p->w); }\n",
+            ),
+        ],
+        "INT32-C",
+    );
+    let lines: Vec<u64> = found.iter().filter_map(|v| v["line"].as_u64()).collect();
+    assert_eq!(lines, [4, 5], "{found:?}");
+}
+
+#[test]
+fn a_remainder_is_typed_through_the_types_the_file_sees() {
+    // A width typed in a header: the product of a `uint16_t` and an
+    // `unsigned` is unsigned, so its remainder by 8 is in [0, 7].
+    let glyph = [
+        (
+            "glyph.h",
+            "#include <stdint.h>\nstruct glyph { uint16_t width; unsigned char *bitmap; };\n",
+        ),
+        (
+            "main.c",
+            "#include \"glyph.h\"\n\
+             unsigned f(struct glyph *src, unsigned i)\n\
+             { unsigned bit = (src->width * i) % 8; return 1u << bit; }\n",
+        ),
+    ];
+    assert!(findings_in_main(&glyph, "INT34-C").is_empty());
+    let shift = "unsigned f(U x) { int s = x % 8; return 1u << s; }\n";
+    let agreed = format!("typedef unsigned U;\n{shift}");
+    assert!(findings_in_main(&[("main.c", &agreed)], "INT34-C").is_empty());
+    // Where `U` is `long long`, `x % 8` may be negative.
+    let per_arm =
+        format!("#ifdef A\ntypedef unsigned U;\n#else\ntypedef long long U;\n#endif\n{shift}");
+    assert_eq!(
+        findings_in_main(&[("main.c", &per_arm)], "INT34-C").len(),
+        1
+    );
+}
+
+#[test]
+fn a_remainder_of_a_member_is_typed_only_by_the_definitions_the_file_sees() {
+    // `struct rec` is unsigned only in another file, or in a header nothing
+    // includes: in main.c `p->len` is not known to be unsigned, so the
+    // remainder may be negative and the shift by it is reported.
+    let shift = "int g(struct rec *p) { int r = p->len % 8; return 1u << r; }\n";
+    let other_file = [
+        ("zz.c", "struct rec { unsigned len; };\n".to_string()),
+        ("main.c", format!("struct rec;\n{shift}")),
+    ];
+    let unresolved = [
+        ("zz.h", "struct rec { unsigned len; };\n".to_string()),
+        ("main.c", format!("#include \"missing.h\"\n{shift}")),
+    ];
+    for files in [&other_file, &unresolved] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        assert_eq!(findings_in_main(&files, "INT34-C").len(), 1);
+    }
+}
+
+#[test]
+fn a_typedef_name_that_is_also_another_structure_s_tag_is_not_read_as_the_tag() {
+    // `R` is `struct other`, whose `len` is an `int`; the tag `struct R`
+    // beside it does not bound `p->len`.
+    let header = "#include <stdint.h>\n\
+                  struct other { int len; };\n\
+                  typedef struct other R;\n\
+                  struct R { uint8_t len; };\n";
+    let main = "#include \"t.h\"\n\
+                int g(R *p) { int x = p->len + 1; return x % 7; }\n";
+    assert_eq!(
+        findings_in_main(&[("t.h", header), ("main.c", main)], "INT10-C").len(),
+        1
+    );
+}
+
+#[test]
+fn a_pointer_or_array_typedef_naming_another_structure_is_not_read_as_the_tag() {
+    // `R` is a pointer to, or an array of, `struct other`, whose `len` is
+    // an `int`; the tag `struct R` beside it does not type `p->len`.
+    let header = |typedef: &str| {
+        format!(
+            "#include <stdint.h>\nstruct other {{ int len; }};\n{typedef}\n\
+             struct R {{ uint8_t len; }};\n"
+        )
+    };
+    let sum = "#include \"t.h\"\nint g(R p) { int x = p->len + 1; return x % 7; }\n";
+    let shift = "#include \"t.h\"\nint g(R p) { int r = p->len % 8; return 1u << r; }\n";
+    for (typedef, main, rule) in [
+        ("typedef struct other *R;", sum, "INT10-C"),
+        ("typedef struct other R[1];", sum, "INT10-C"),
+        ("typedef struct other *R;", shift, "INT34-C"),
+    ] {
+        let header = header(typedef);
+        assert_eq!(
+            findings_in_main(&[("t.h", &header), ("main.c", main)], rule).len(),
+            1,
+            "{typedef} {rule}"
+        );
+    }
+    // A typedef name that is its own record's still reads the record.
+    let main = "#include \"t.h\"\nint g(R *p) { int x = p->len + 1; return x % 7; }\n";
+    for header in [
+        "#include <stdint.h>\ntypedef struct R R;\nstruct R { uint8_t len; };\n",
+        "#include <stdint.h>\ntypedef struct { uint8_t len; } R;\n",
+    ] {
+        assert!(findings_in_main(&[("t.h", header), ("main.c", main)], "INT10-C").is_empty());
+    }
+}
+
+#[test]
+fn a_name_a_record_in_one_arm_and_a_pointer_in_another_is_read_by_its_operator() {
+    // `p->len` on an `R p` compiles only where `R` is the pointer, and
+    // there reads an `int`; `p.len` compiles only where `R` is the record.
+    let arms = |other: &str| {
+        format!(
+            "#include <stdint.h>\nstruct other {{ int len; }};\n#ifdef A\n\
+             typedef struct R R;\n#else\n{other}\n#endif\n\
+             struct R {{ uint8_t len; }};\n"
+        )
+    };
+    let arrow = "#include \"t.h\"\nint g(R p) { int x = p->len + 1; return x % 7; }\n";
+    let dot = "#include \"t.h\"\nint g(R p) { int x = p.len + 1; return x % 7; }\n";
+    for other in [
+        "typedef struct other *R;",
+        "typedef struct other R[1];",
+        "typedef struct { int len; } *R;",
+    ] {
+        let header = arms(other);
+        assert_eq!(
+            findings_in_main(&[("t.h", &header), ("main.c", arrow)], "INT10-C").len(),
+            1,
+            "{other}"
+        );
+    }
+    let header = arms("typedef struct other *R;");
+    assert!(findings_in_main(&[("t.h", &header), ("main.c", dot)], "INT10-C").is_empty());
+    // The pointer only a Windows build declares is the build that compiles.
+    let header = "#include <stdint.h>\nstruct other { int len; };\n#ifdef _WIN32\n\
+                  typedef struct other *R;\n#endif\nstruct R { uint8_t len; };\n";
+    assert_eq!(
+        findings_in_main(&[("t.h", header), ("main.c", arrow)], "INT10-C").len(),
+        1
+    );
+    // The two definitions in two headers a computed include chooses between.
+    let files = [
+        (
+            "t.h",
+            "#include <stdint.h>\n#include CFG\nstruct R { uint8_t len; };\n",
+        ),
+        ("a.h", "typedef struct R R;\n"),
+        (
+            "b.h",
+            "struct other { int len; };\ntypedef struct other *R;\n",
+        ),
+        ("main.c", arrow),
+    ];
+    assert_eq!(findings_in_main(&files, "INT10-C").len(), 1);
+}
+
+#[test]
+fn an_alias_only_a_computed_include_supplies_still_refutes_the_tag() {
+    // `R` exists only where `CFG` names a.h, and there it is `struct other`.
+    let files = [
+        (
+            "t.h",
+            "#include <stdint.h>\n#include CFG\nstruct R { uint8_t len; };\n",
+        ),
+        (
+            "a.h",
+            "struct other { int len; };\ntypedef struct other R;\n",
+        ),
+        (
+            "main.c",
+            "#include \"t.h\"\nint g(R *p) { int x = p->len + 1; return x % 7; }\n",
+        ),
+    ];
+    assert_eq!(findings_in_main(&files, "INT10-C").len(), 1);
+}
+
 #[test]
 fn fio21_does_not_report_an_open_of_a_buffer_overwritten_after_its_temporary_name() {
     // `tmpnam(buf)` itself is reported (form a); the opens are judged by

@@ -40,6 +40,7 @@ pub mod directive_text_repair;
 pub mod else_braced_arms;
 pub mod embedded_js_blank;
 pub mod empty_macro_blank;
+pub mod file_types;
 pub mod function_summary;
 /// Build-generated headers, and which `.c` files their configuration
 /// compiles: the two inputs that split a scan's context around them.
@@ -2155,6 +2156,14 @@ pub(crate) struct FileAnalysis {
     pub(crate) file_path: std::path::PathBuf,
 }
 
+/// The file's analysis is done: what [`file_types::enter`] recorded for it on
+/// this thread, a copy of its text included, goes with it.
+impl Drop for FileAnalysis {
+    fn drop(&mut self) {
+        file_types::forget();
+    }
+}
+
 impl FileAnalysis {
     /// Hand this file's state to `rule` the way a scan does -- VRA only when
     /// there is any, matching the shipped gate.
@@ -2188,6 +2197,9 @@ pub(crate) fn build_file_analysis(
     collect_function_cfgs(root_node, source, &mut function_cfgs, &context.settings);
 
     let visible_types = context::VisibleTypes::for_file(context, file_path, root_node, source);
+    // Before any value range is computed or rule run: constant evaluation
+    // reads the types the file sees from here.
+    file_types::enter(context, &visible_types, file_path, root_node, source);
     let vra_results = compute_vra_if_needed(
         needs_vra,
         &function_cfgs,

@@ -79,6 +79,12 @@ struct FilePrescanResult {
     struct_typedef_aliases: HashMap<String, String>,
     typedef_types: HashMap<String, String>,
     typedef_arms: HashMap<String, Vec<String>>,
+    /// Every declaration of each record's members here
+    /// (`collect_record_member_arms`).
+    record_member_arms: RecordMemberArms,
+    /// Every `typedef struct tag alias;` here, each alias to every tag it
+    /// names in some arm (`collect_struct_alias_arms`).
+    struct_alias_arms: HashMap<String, Vec<String>>,
     /// This file's array typedefs (`collect_array_typedefs`).
     array_typedefs: HashMap<String, Vec<crate::analyze::context::ArrayTypedef>>,
     /// The type names this file's `#define`s leave in force at its end
@@ -245,6 +251,8 @@ impl FilePrescanResult {
             struct_typedef_aliases: HashMap::new(),
             typedef_types: HashMap::new(),
             typedef_arms: HashMap::new(),
+            record_member_arms: RecordMemberArms::new(),
+            struct_alias_arms: HashMap::new(),
             array_typedefs: HashMap::new(),
             type_macros: HashMap::new(),
             include_arms: Vec::new(),
@@ -467,6 +475,8 @@ fn process_file(
         collect_struct_typedef_aliases(&root, &source, &mut result.struct_typedef_aliases);
         collect_typedef_aliases(&root, &source, &mut result.typedef_types);
         collect_typedef_arms(&root, &source, &mut result.typedef_arms);
+        collect_record_member_arms(&root, &source, &mut result.record_member_arms);
+        collect_struct_alias_arms(&root, &source, &mut result.struct_alias_arms);
         collect_array_typedefs(&root, &source, &mut result.array_typedefs);
         result.type_macros =
             crate::analyze::check_macros::type_macros_left_in_force(&root, &source);
@@ -958,6 +968,9 @@ fn prescan_file_list(
     let mut struct_typedef_aliases: HashMap<String, String> = HashMap::new();
     let mut typedef_types: HashMap<String, String> = HashMap::new();
     let mut typedef_arms: HashMap<String, Vec<String>> = HashMap::new();
+    let mut record_member_arms_by_file: HashMap<String, RecordMemberArms> = HashMap::new();
+    let mut struct_alias_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> =
+        HashMap::new();
     let mut typedef_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     let mut array_typedefs_by_file = crate::analyze::context::ArrayTypedefsByFile::new();
     let mut type_macros_by_file: HashMap<
@@ -1340,6 +1353,26 @@ fn prescan_file_list(
             merge_typedef_arms(file_arms, r.typedef_arms.clone());
         }
         merge_typedef_arms(&mut typedef_arms, r.typedef_arms);
+        if !r.struct_alias_arms.is_empty() {
+            merge_typedef_arms(
+                struct_alias_arms_by_file
+                    .entry(crate::analyze::compile_commands::real_path(Path::new(
+                        &r.display_path,
+                    )))
+                    .or_default(),
+                r.struct_alias_arms,
+            );
+        }
+        if !r.record_member_arms.is_empty() {
+            merge_record_member_arms(
+                record_member_arms_by_file
+                    .entry(crate::analyze::compile_commands::real_path(Path::new(
+                        &r.display_path,
+                    )))
+                    .or_default(),
+                r.record_member_arms,
+            );
+        }
         if !r.array_typedefs.is_empty() {
             merge_array_typedefs(
                 array_typedefs_by_file
@@ -1993,6 +2026,8 @@ fn prescan_file_list(
         struct_typedef_aliases: Arc::new(struct_typedef_aliases),
         typedef_types: Arc::new(typedef_types),
         typedef_arms: Arc::new(typedef_arms),
+        record_member_arms_by_file: Arc::new(record_member_arms_by_file),
+        struct_alias_arms_by_file: Arc::new(struct_alias_arms_by_file),
         typedef_arms_by_file: Arc::new(typedef_arms_by_file),
         array_typedefs_by_file: Arc::new(array_typedefs_by_file),
         type_macros_by_file: Arc::new(type_macros_by_file),
@@ -8131,6 +8166,99 @@ pub(crate) fn collect_struct_tables(
     }
 }
 
+/// `record name -> member -> every declaration of it`, each an
+/// [`member_arm`], for one file: see
+/// [`ProjectContext::record_member_arms_by_file`].
+///
+/// [`ProjectContext::record_member_arms_by_file`]: crate::analyze::context::ProjectContext::record_member_arms_by_file
+pub(crate) type RecordMemberArms = HashMap<String, HashMap<String, Vec<String>>>;
+
+/// How [`RecordMemberArms`] spells one declaration of a member: its type as
+/// `struct_field_types` spells it and its shape as `struct_field_shapes`
+/// does, so a reader can ask whether the declaration those tables kept is
+/// the only one.
+pub(crate) fn member_arm(spelling: &str, shape: &str) -> String {
+    format!("{spelling}\u{1f}{shape}")
+}
+
+/// Every declaration of every member of every structure and union `root`
+/// defines, wherever it is and whatever preprocessor arm it is in, filed
+/// under the record's tag and under each name a `typedef` of the definition
+/// declares. Tags and typedef names share the one table, so `struct S {
+/// uint8_t x; }` and `typedef struct { int x; } S;` file their members
+/// together, which can only make them disagree and cost a bound. The tables a member is typed from keep one definition of a
+/// record, the last one read, and one declaration of a member; this keeps
+/// them all, so a reader can tell a record whose definitions agree on a
+/// member from one defined differently in some configuration (ADR-0010).
+/// The members of an anonymous structure or union member are the owner's.
+pub(crate) fn collect_record_member_arms(root: &Node, source: &str, arms: &mut RecordMemberArms) {
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        stack.extend(node.child_nodes());
+        if !matches!(node.kind(), "struct_specifier" | "union_specifier") {
+            continue;
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            continue;
+        };
+        let mut names: Vec<String> = node
+            .child_by_field_name("name")
+            .map(|n| get_node_text(&n, source).to_string())
+            .into_iter()
+            .collect();
+        if let Some(typedef) = node.parent().filter(|p| p.kind() == "type_definition") {
+            let mut cursor = typedef.walk();
+            names.extend(
+                typedef
+                    .children_by_field_name("declarator", &mut cursor)
+                    .filter(|d| d.kind() == "type_identifier")
+                    .map(|d| get_node_text(&d, source).to_string()),
+            );
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let mut members: Vec<(String, String)> = Vec::new();
+        collect_member_arms_of(&body, source, &mut members);
+        for name in names {
+            let table = arms.entry(name).or_default();
+            for (member, arm) in &members {
+                table.entry(member.clone()).or_default().push(arm.clone());
+            }
+        }
+    }
+    for table in arms.values_mut() {
+        for declarations in table.values_mut() {
+            declarations.sort();
+            declarations.dedup();
+        }
+    }
+}
+
+fn collect_member_arms_of(body: &Node, source: &str, members: &mut Vec<(String, String)>) {
+    for declaration in member_declarations(body) {
+        if let Some((name, spelling, shape)) = extract_field_decl(&declaration, source) {
+            members.push((name, member_arm(&spelling, &shape)));
+        } else if let Some(inner) = find_anonymous_inner_body(&declaration) {
+            collect_member_arms_of(&inner, source, members);
+        }
+    }
+}
+
+/// Adds `arms` to `all`, each member's declarations kept sorted and without
+/// repeats.
+fn merge_record_member_arms(all: &mut RecordMemberArms, arms: RecordMemberArms) {
+    for (record, members) in arms {
+        let table = all.entry(record).or_default();
+        for (member, declarations) in members {
+            let held = table.entry(member).or_default();
+            held.extend(declarations);
+            held.sort();
+            held.dedup();
+        }
+    }
+}
+
 /// Extract fields from a `struct_specifier` node with a name and body.
 fn collect_from_struct_specifier(
     node: &Node,
@@ -8401,6 +8529,79 @@ pub(crate) fn collect_struct_typedef_aliases(
                 collect_struct_typedef_aliases(&child, source, struct_typedef_aliases);
             }
             _ => {}
+        }
+    }
+}
+
+/// Every `typedef struct tag alias;` of `node`, each alias to every tag it
+/// names, sorted: [`collect_struct_typedef_aliases`] keeps one per alias,
+/// the last read, so an alias that names one tag in one `#if` arm and
+/// another in the other needs this to ask whether they agree. A typedef
+/// name that is its record's own (`typedef struct R R;`, `typedef struct
+/// { ... } R;`) is filed as naming itself
+/// ([`collect_own_record_typedef_names`]).
+pub(crate) fn collect_struct_alias_arms(
+    node: &Node,
+    source: &str,
+    arms: &mut HashMap<String, Vec<String>>,
+) {
+    for child in node.child_nodes() {
+        match child.kind() {
+            "type_definition" => {
+                let mut one = HashMap::new();
+                collect_from_struct_tag_typedef(&child, source, &mut one);
+                collect_own_record_typedef_names(&child, source, &mut one);
+                for (alias, tag) in one {
+                    let tags = arms.entry(alias).or_default();
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                        tags.sort();
+                    }
+                }
+            }
+            kind if kind.starts_with("preproc_")
+                || kind == "linkage_specification"
+                || kind == "declaration_list" =>
+            {
+                collect_struct_alias_arms(&child, source, arms);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The plain names a `type_definition` gives a record that are that
+/// record's own, each mapped to itself: `R` in `typedef struct R R;`, and
+/// in `typedef struct { ... } R;`, whose members the prescan files under
+/// `R`. So a reader of `collect_struct_alias_arms` tells a typedef name
+/// for the record of that name from one for another record, or for a
+/// pointer or array (which records nothing).
+fn collect_own_record_typedef_names(
+    node: &Node,
+    source: &str,
+    names: &mut HashMap<String, String>,
+) {
+    if declarator_utils::typedef_head_was_swallowed(node) {
+        return;
+    }
+    let Some(type_node) = node.child_by_field_name("type") else {
+        return;
+    };
+    if !matches!(type_node.kind(), "struct_specifier" | "union_specifier") {
+        return;
+    }
+    let tag = type_node
+        .child_by_field_name("name")
+        .map(|tag| get_node_text(&tag, source).trim().to_string());
+    let anonymous = tag.is_none() && type_node.child_by_field_name("body").is_some();
+    let mut cursor = node.walk();
+    for declarator in node.children_by_field_name("declarator", &mut cursor) {
+        if declarator.kind() != "type_identifier" {
+            continue;
+        }
+        let name = get_node_text(&declarator, source).trim().to_string();
+        if !name.is_empty() && (anonymous || tag.as_deref() == Some(name.as_str())) {
+            names.insert(name.clone(), name);
         }
     }
 }
@@ -10279,6 +10480,26 @@ fn collect_header_tables(
         header_types,
         header_shapes,
     );
+    let mut header_aliases = HashMap::new();
+    collect_struct_alias_arms(root, hsource, &mut header_aliases);
+    if !header_aliases.is_empty() {
+        merge_typedef_arms(
+            Arc::make_mut(&mut context.struct_alias_arms_by_file)
+                .entry(header_key.to_string())
+                .or_default(),
+            header_aliases,
+        );
+    }
+    let mut header_arms = RecordMemberArms::new();
+    collect_record_member_arms(root, hsource, &mut header_arms);
+    if !header_arms.is_empty() {
+        merge_record_member_arms(
+            Arc::make_mut(&mut context.record_member_arms_by_file)
+                .entry(header_key.to_string())
+                .or_default(),
+            header_arms,
+        );
+    }
     collect_packed_structs(
         root,
         hsource,

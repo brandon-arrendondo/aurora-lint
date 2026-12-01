@@ -3482,13 +3482,18 @@ fn try_evaluate_range_uncached(
 /// `[0, c - 1]` when the dividend cannot be negative. That holds when `x`
 /// has an unsigned type, or when the operation's type after the usual
 /// arithmetic conversions does (`x % 8u` for an `int x`): `whole` is the `%`
-/// or `%=` expression. A type is read off this file's declarations
-/// ([`expr_type`] with no project tables), so an operand whose type is in a
-/// header the file does not show, or a plain `char`, counts as possibly
-/// negative. A divisor that may be 0 (undefined) or negative, or that is
-/// not one constant, gives no bound.
+/// or `%=` expression. A type is read through the types the file sees
+/// ([`file_types`]): its declarations, the typedefs whose every definition
+/// it can see agrees, and the members of structures the headers it
+/// includes define where every definition it can see agrees on them. An operand whose type is in a header the scan
+/// did not read, a typedef defined differently in some `#if` arm, or a plain
+/// `char` counts as possibly negative. A `<stdint.h>` name (`uint32_t`) no
+/// scanned file defines is read as the standard type: C11 7.1.3 reserves it,
+/// so a file's own `typedef int uint32_t;` is outside the language, and is
+/// read as that typedef only where the scan sees it. A divisor that may be 0
+/// (undefined) or negative, or that is not one constant, gives no bound.
 ///
-/// [`expr_type`]: crate::utility::cert_c::expr_type::expr_type
+/// [`file_types`]: crate::analyze::file_types
 fn remainder_of_unknown(
     dividend: &Node,
     whole: &Node,
@@ -3500,21 +3505,32 @@ fn remainder_of_unknown(
         return None;
     }
     let bound = divisor.min - 1;
+    // The types the file sees, when its analysis recorded them: a typedef
+    // whose definitions all agree, and a member of a structure whose every
+    // definition the file can see agrees, are typed. Otherwise only what the
+    // file's own declarations spell.
+    let file_types = crate::analyze::file_types::of(source);
     let (typedefs, fields, shapes, aliases) = (
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
     );
-    let env = TypeEnv::new(
+    let bare = TypeEnv::new(
         &typedefs,
         &fields,
         &shapes,
         &aliases,
         crate::utility::cert_c::data_model::IntFacts::ISO,
     );
-    let unsigned =
-        |n: &Node| expr_type(n, source, &env).and_then(|t| t.is_unsigned()) == Some(true);
+    let unsigned = |n: &Node| {
+        match &file_types {
+            Some(types) => types.type_of(n, source),
+            None => expr_type(n, source, &bare),
+        }
+        .and_then(|t| t.is_unsigned())
+            == Some(true)
+    };
     let min = if unsigned(dividend) || unsigned(whole) {
         0
     } else {
@@ -3653,8 +3669,14 @@ thread_local! {
 /// configuration takes never bounds it (ADR-0006). Every declaration of the
 /// member some configuration compiling the access reads must give the same
 /// bound (ADR-0010): an `int len` in one arm and a `uint8_t len` in another
-/// give none. `None` whenever the member is not found in this file, as for
-/// a structure a header defines: an unknown bound, never a guess.
+/// give none. A structure or union the file does not define, as a header
+/// does, is read from the types the file sees ([`header_member_bound`]),
+/// where every definition of it the file's includes reach declares the
+/// member alike. That path bounds by the data model, this one by the names
+/// in [`FIELD_TYPE_BOUNDS`], so the two can differ (`uint16_t` under ISO C,
+/// `unsigned short` where `int` is 32 bits).
+/// `None` when the member is found in neither: an unknown bound, never a
+/// guess.
 ///
 /// Which declarations are read depends on where the access is when one of
 /// them is in a preprocessor arm, the member's own or one around the
@@ -3666,7 +3688,9 @@ thread_local! {
 fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueRange> {
     use crate::utility::cert_c::declarator_utils as declarators;
     let field = ast_utils::get_node_text(&field_expression.child_by_field_name("field")?, source);
-    let holder = declarators::field_expression_holder(field_expression, source)?;
+    let Some(holder) = declarators::field_expression_holder(field_expression, source) else {
+        return header_member_bound(field_expression, source);
+    };
     let key = (holder.start_byte(), holder.end_byte(), field.to_string());
     let known = FIELD_TYPES.with(|memo| {
         memo.borrow()
@@ -3678,6 +3702,11 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
         return known;
     }
     let records = declarators::record_definitions_of(&holder, source);
+    if records.is_empty() {
+        let bound = header_member_bound(field_expression, source);
+        remember_field_bound(source, key, bound);
+        return bound;
+    }
     let anywhere = records.iter().any(|record| {
         declarators::member_declarations(record, field, source)
             .iter()
@@ -3707,6 +3736,13 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
     if anywhere {
         return bound;
     }
+    remember_field_bound(source, key, bound);
+    bound
+}
+
+/// Remember `bound` for the member and object declaration `key` names in
+/// `source` ([`FIELD_TYPES`]).
+fn remember_field_bound(source: &str, key: (usize, usize, String), bound: Option<ValueRange>) {
     FIELD_TYPES.with(|memo| {
         let mut memo = memo.borrow_mut();
         let at = match memo.iter().position(|(of, _)| of.is(source)) {
@@ -3721,7 +3757,24 @@ fn bound_from_field_type(field_expression: &Node, source: &str) -> Option<ValueR
         };
         memo[at].1.insert(key, bound);
     });
-    bound
+}
+
+/// The bound of a member of a structure or union this file does not define,
+/// as a header does: the range of the member's type as the types the file
+/// sees declare it ([`file_types::FileTypes::member_bounds`]), only where
+/// every definition of each record on the way the file can see declares the
+/// member alike and the type is narrower than `int` under the data model.
+/// `None` when the file's analysis
+/// recorded no types, as for a lone expression.
+///
+/// [`file_types::FileTypes::member_bounds`]: crate::analyze::file_types::FileTypes::member_bounds
+fn header_member_bound(field_expression: &Node, source: &str) -> Option<ValueRange> {
+    let (min, max) =
+        crate::analyze::file_types::of(source)?.member_bounds(field_expression, source)?;
+    Some(ValueRange::new(
+        i64::try_from(min).ok()?,
+        i64::try_from(max).ok()?,
+    ))
 }
 
 /// The bound one member declaration gives its member: the range of its

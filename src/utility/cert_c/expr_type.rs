@@ -417,6 +417,16 @@ pub fn standard_alias(model: IntFacts, name: &str) -> Option<CType> {
     }
 }
 
+/// What types a member access in place of the record tables of a
+/// [`TypeEnv`], when one is given ([`TypeEnv::with_member_types`]): a reader
+/// that knows which definitions of a record a file can see, where the
+/// tables hold one per name from anywhere.
+pub trait MemberTypes {
+    /// The type of the member `field_expression` reads, `None` when not
+    /// known; `env` types its base.
+    fn member_type(&self, field_expression: &Node, source: &str, env: &TypeEnv) -> Option<CType>;
+}
+
 /// What an expression is typed against: the typedefs and struct fields this
 /// file sees ([`VisibleTypes`]), the data model, and the edition of ISO C
 /// declared for the file.
@@ -452,6 +462,8 @@ pub struct TypeEnv<'a> {
     /// scope's declarations read once, and the scopes around an identifier
     /// found from an index of the tree rather than a descent to it.
     declarations: Option<ScopeDeclarations<'a>>,
+    /// What types a member access instead of `fields` and `shapes`, if set.
+    members: Option<&'a dyn MemberTypes>,
 }
 
 impl<'a> TypeEnv<'a> {
@@ -475,7 +487,16 @@ impl<'a> TypeEnv<'a> {
             root: None,
             types: RefCell::new(HashMap::new()),
             declarations: None,
+            members: None,
         }
+    }
+
+    /// This environment, typing every member access by `members` rather
+    /// than by its record tables, which then only say which names are
+    /// records.
+    pub fn with_member_types(mut self, members: &'a dyn MemberTypes) -> Self {
+        self.members = Some(members);
+        self
     }
 
     /// This environment, resolving identifiers by descending from `root`, the
@@ -1296,6 +1317,9 @@ fn math_call_type(node: &Node, source: &str, edition: Option<CStandard>) -> Opti
 /// spelling alone is not the type (`double v[4]` and `double **p` are filed
 /// as `double` and `double *`), so a field with no recorded shape is unknown.
 fn field_type(node: &Node, source: &str, env: &TypeEnv) -> Option<CType> {
+    if let Some(members) = env.members {
+        return members.member_type(node, source, env);
+    }
     let (base, shape) = field_declaration(node, source, env)?;
     match shape.strip_prefix(':') {
         Some(width) => bit_field_type(base?, width, env.model),

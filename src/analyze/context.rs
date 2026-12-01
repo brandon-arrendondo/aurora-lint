@@ -815,6 +815,106 @@ pub fn typedef_arms_in_reach(
     }
 }
 
+/// `record name -> member -> every declaration of it` in one file
+/// ([`ProjectContext::record_member_arms_by_file`]).
+pub type RecordMemberArmsOfFile = HashMap<String, HashMap<String, Vec<String>>>;
+
+/// Which files' definitions [`record_member_arms_in_reach`] and
+/// [`arms_in_every_reach`] read for the translation unit of `file` (a real
+/// path): with a closure, the files it holds together with every header an
+/// `#include` along the way that resolved to no file may name
+/// ([`IncludeClosure::may_include`]), not the second only when the first
+/// define nothing. The two can be the arms of one `#if` (`#ifdef X` /
+/// `#include "narrow.h"` / `#else` / `#include "wide.h"`), and every
+/// configuration's definition must count (ADR-0010 Decision 1). A header the
+/// scan never read is no definition here at all, so the arm it would supply
+/// is not seen. A computed `#include` may name any header, not a source
+/// file. Without a closure only the file's own count.
+fn admits_every_reach(closure: Option<&IncludeClosure>, file: &str, candidate: &str) -> bool {
+    match closure {
+        Some(c) => {
+            c.files.contains(candidate)
+                || (crate::files::is_c_header(Path::new(candidate)) && c.may_include(candidate))
+        }
+        None => candidate == file,
+    }
+}
+
+/// What [`arms_in_every_reach`] and [`record_member_arms_in_reach`] found:
+/// every definition, each once and sorted, and whether one of them is in a
+/// file the translation unit surely includes. Under a computed `#include`
+/// every header may be included, so a definition only such a header gives
+/// is not one the unit is known to see.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ArmsInReach {
+    /// Every definition admitted.
+    pub arms: Vec<String>,
+    /// Whether one comes from the file or a file its closure holds.
+    pub surely_included: bool,
+}
+
+/// Every definition of `name` in `by_file` (`typedef_arms_by_file` or
+/// `struct_alias_arms_by_file`) the translation unit of `file` can see in
+/// some configuration (`admits_every_reach`). Unlike
+/// [`typedef_arms_in_reach`], which reads a possibly-included header only
+/// when no included file defines the name, this reads both: for a reader
+/// whose answer narrows a value, where the arm it missed would be the
+/// wider. `None` when nothing admitted defines `name`.
+pub fn arms_in_every_reach(
+    by_file: &HashMap<String, HashMap<String, Vec<String>>>,
+    file: &str,
+    closure: Option<&IncludeClosure>,
+    name: &str,
+) -> Option<ArmsInReach> {
+    let mut found = ArmsInReach::default();
+    for (f, definitions) in by_file {
+        if !admits_every_reach(closure, file, f) {
+            continue;
+        }
+        let Some(arms) = definitions.get(name) else {
+            continue;
+        };
+        found.arms.extend(arms.iter().cloned());
+        found.surely_included |= f == file || closure.is_some_and(|c| c.files.contains(f));
+    }
+    found.arms.sort();
+    found.arms.dedup();
+    (!found.arms.is_empty()).then_some(found)
+}
+
+/// Every declaration of `member` in the definitions of the record `record`
+/// the translation unit of `file` (a real path) can see in some
+/// configuration, by `by_file` ([`ProjectContext::record_member_arms_by_file`])
+/// and the file's `closure`, read as [`arms_in_every_reach`] reads. `None`
+/// when no admitted file defines the record; empty arms when one does
+/// without the member.
+pub fn record_member_arms_in_reach(
+    by_file: &HashMap<String, RecordMemberArmsOfFile>,
+    file: &str,
+    closure: Option<&IncludeClosure>,
+    record: &str,
+    member: &str,
+) -> Option<ArmsInReach> {
+    let mut found = ArmsInReach::default();
+    let mut defined = false;
+    for (f, records) in by_file {
+        if !admits_every_reach(closure, file, f) {
+            continue;
+        }
+        let Some(members) = records.get(record) else {
+            continue;
+        };
+        defined = true;
+        found.surely_included |= f == file || closure.is_some_and(|c| c.files.contains(f));
+        found
+            .arms
+            .extend(members.get(member).into_iter().flatten().cloned());
+    }
+    found.arms.sort();
+    found.arms.dedup();
+    defined.then_some(found)
+}
+
 impl IncludeClosure {
     /// What the translation unit of the file at `path` includes, by the
     /// layers of the include graph: [`IncludeClosure::of_layers`], else the
@@ -1556,6 +1656,24 @@ pub struct ProjectContext {
     /// per name; this is for asking whether a name's definitions agree.
     #[serde(default)]
     pub typedef_arms: Arc<HashMap<String, Vec<String>>>,
+    /// `real path -> record name -> member -> every declaration of it` in
+    /// that file, in every preprocessor arm, each spelled `type\u{1f}shape`
+    /// (`prescan::collect_record_member_arms`), for the scanned files and the
+    /// headers they include. `struct_field_types` keeps one definition of a
+    /// record, the last read anywhere, and `struct_field_shapes` one
+    /// declaration of each member; this is for asking what the definitions
+    /// one translation unit can see declare, which its include closure
+    /// decides ([`record_member_arms_in_reach`]; ADR-0006: a record defined
+    /// only in a file the unit never includes is no definition there).
+    #[serde(default)]
+    pub record_member_arms_by_file: Arc<HashMap<String, RecordMemberArmsOfFile>>,
+    /// `real path -> alias -> every tag` a `typedef struct tag alias;` in that
+    /// file names, in any arm (`prescan::collect_struct_alias_arms`), for
+    /// the scanned files and the headers they include. `struct_typedef_aliases`
+    /// keeps one tag per alias, the last read anywhere; this is for asking
+    /// which tag the aliases one translation unit can see name.
+    #[serde(default)]
+    pub struct_alias_arms_by_file: Arc<HashMap<String, HashMap<String, Vec<String>>>>,
     /// [`Self::typedef_arms`] per file (real path, the key
     /// [`Self::typedef_names_by_file`] uses), headers read outside the scan
     /// included: for asking whether the definitions one translation unit can
@@ -2074,7 +2192,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 124;
+const PRESCAN_CACHE_FORMAT: u32 = 126;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.
