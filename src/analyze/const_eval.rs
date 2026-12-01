@@ -542,7 +542,7 @@ pub fn builtin_constants(facts: IntFacts) -> &'static MacroConstantMap {
     // Not known, but bounded: wchar_t is an integer type, so it is no wider
     // than the widest integer type the facts declare.
     if facts.wchar_bytes().is_none() {
-        if let Some(widest) = facts.sizeof_bytes(Rank::LongLong) {
+        if let Some(widest) = facts.wchar_bytes_bound() {
             m.insert("sizeof_max(wchar_t)".to_string(), i64::from(widest));
         }
     }

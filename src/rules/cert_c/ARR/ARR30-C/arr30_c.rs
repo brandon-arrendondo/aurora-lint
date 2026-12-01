@@ -1402,7 +1402,9 @@ impl Arr30C {
     /// Handles:
     ///   - N*sizeof(T) → N * type_size_bytes
     ///   - (strlen(VAR)+1)*sizeof(char) → source_array_size * 1 (CWE-193)
-    ///   - (wcslen(VAR)+1)*sizeof(wchar_t) → source_array_size * 4 (CWE-193)
+    ///   - (wcslen(VAR)+1)*sizeof(wchar_t) → source_array_size * sizeof(wchar_t)
+    ///     (CWE-193), at the table's width; a copy into a byte allocation,
+    ///     where the width matters, is [`Self::wcslen_copy_into_byte_allocation`]'s
     ///   - Plain number → that many bytes
     fn evaluate_count_bytes(
         &self,
@@ -1452,10 +1454,10 @@ impl Arr30C {
         buffers: &HashMap<String, BufferInfo>,
     ) -> Option<usize> {
         // Detect strlen or wcslen function call
-        let (fn_name, elem_size) = if expr.contains("strlen") {
-            ("strlen", 1usize)
+        let fn_name = if expr.contains("strlen") {
+            "strlen"
         } else if expr.contains("wcslen") {
-            ("wcslen", 4usize) // sizeof(wchar_t) = 4
+            "wcslen"
         } else {
             return None;
         };
@@ -1484,14 +1486,89 @@ impl Arr30C {
             var_elements.saturating_sub(1)
         };
 
-        // Apply sizeof multiplier from the expression
-        let sizeof_val = if expr.contains("sizeof") {
-            buffer_size::extract_sizeof_value(expr).unwrap_or(elem_size)
-        } else {
-            elem_size
-        };
+        // Apply the sizeof multiplier from the expression: the caller only
+        // resolves a count that spells one.
+        let sizeof_val = buffer_size::extract_sizeof_value(expr)?;
 
         Some(count_elements * sizeof_val)
+    }
+
+    /// The byte-level comparison of a memcpy count with its destination's
+    /// allocation (CWE-131 and CWE-193): the message when the count's bytes
+    /// exceed the allocation's, `None` when they fit or either is unknown.
+    fn memcpy_byte_overflow(
+        &self,
+        count_expr: &str,
+        dest_info: &BufferInfo,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> Option<String> {
+        if let Some(verdict) = self.wcslen_copy_into_byte_allocation(count_expr, dest_info, buffers)
+        {
+            return verdict;
+        }
+        let dest_bytes = dest_info.alloc_bytes?;
+        let count_bytes = self.evaluate_count_bytes(count_expr, buffers)?;
+        (count_bytes > dest_bytes)
+            .then(|| format!("memcpy copies {count_bytes} bytes into {dest_bytes}-byte buffer"))
+    }
+
+    /// Judge `memcpy(dest, src, (wcslen(src)+1) * sizeof(wchar_t))` into a
+    /// destination allocated as a plain byte count (`malloc(m)`, no `sizeof`),
+    /// where the width of `wchar_t` decides the finding. `None` when the call
+    /// is not that shape, and the byte comparison judges it as before;
+    /// `Some(None)` when it fits, `Some(Some(message))` when it overflows.
+    ///
+    /// A declared `wchar_t_bits` gives the width: the widest `sizeof(wchar_t)`
+    /// it allows, `wchar_t_bits / CHAR_BIT` at the narrowest `CHAR_BIT`. An
+    /// undeclared one is judged at the floor: a defect at some width it may
+    /// have is reported. That width is bounded by
+    /// [`IntFacts::wchar_bytes_bound`] where the facts give a bound, and is
+    /// unbounded otherwise, so every nonzero copy then overflows some
+    /// destination size. With the width undeclared the message names no
+    /// byte count it cannot know.
+    ///
+    /// A destination scaled by `sizeof(wchar_t)` is left to the byte
+    /// comparison, which sizes both sides at the same width so the width
+    /// cancels.
+    fn wcslen_copy_into_byte_allocation(
+        &self,
+        count_expr: &str,
+        dest_info: &BufferInfo,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> Option<Option<String>> {
+        let compact: String = count_expr.split_whitespace().collect();
+        if compact.contains("strlen(") || !compact.contains("wcslen(") {
+            return None;
+        }
+        if !compact.contains("sizeof(wchar_t)") {
+            return None;
+        }
+        let dest_bytes = dest_info.alloc_bytes?;
+        match dest_info.size {
+            BufferSize::Static(s) | BufferSize::DynamicCalculated(s) if s == dest_bytes => {}
+            _ => return None,
+        }
+        // The source's element count, through the strlen-family resolver
+        // at one byte per element.
+        let elements = self.resolve_strlen_plus_one(count_expr, buffers)?;
+        let model = self.data_model.get();
+        if let Some(bits) = model.wchar_bits() {
+            let width = (bits / model.min_width(Rank::Char)).max(1) as usize;
+            let bytes = elements.checked_mul(width)?;
+            return Some(
+                (bytes > dest_bytes)
+                    .then(|| format!("memcpy copies {bytes} bytes into {dest_bytes}-byte buffer")),
+            );
+        }
+        let overflows = match model.wchar_bytes_bound() {
+            Some(widest) => elements.saturating_mul(widest as usize) > dest_bytes,
+            None => elements > 0,
+        };
+        Some(overflows.then(|| {
+            format!(
+                "memcpy copies {elements} * sizeof(wchar_t) bytes into {dest_bytes}-byte buffer"
+            )
+        }))
     }
 
     /// Resolve strlen(VAR)+1 or wcslen(VAR)+1 (without sizeof wrapper)
@@ -12711,22 +12788,12 @@ impl Arr30C {
                     // (e.g., malloc(10) vs 10*sizeof(int)), and strlen-based count
                     // expressions (e.g., (strlen(src)+1)*sizeof(char))
                     if !already_flagged {
-                        if let Some(dest_bytes) = dest_info.alloc_bytes {
-                            if let Some(count_bytes) =
-                                self.evaluate_count_bytes(count_expr, buffers)
-                            {
-                                if count_bytes > dest_bytes {
-                                    violations.push(self.create_library_violation(
-                                        node,
-                                        dest_name,
-                                        dest_info,
-                                        &format!(
-                                            "memcpy copies {} bytes into {}-byte buffer",
-                                            count_bytes, dest_bytes
-                                        ),
-                                    ));
-                                }
-                            }
+                        if let Some(message) =
+                            self.memcpy_byte_overflow(count_expr, dest_info, buffers)
+                        {
+                            violations.push(
+                                self.create_library_violation(node, dest_name, dest_info, &message),
+                            );
                         }
                     }
                 }

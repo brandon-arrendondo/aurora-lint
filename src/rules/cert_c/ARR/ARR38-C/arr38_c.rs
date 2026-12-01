@@ -917,11 +917,14 @@ impl Arr38C {
             // Check for hardcoded counts that likely exceed buffer
             if self.is_hardcoded_large_count(size_arg) {
                 // Suppress if the element count is provably within the destination buffer.
-                // buffer_info sizes are stored in bytes (element_count * sizeof(element)).
-                // Wide memory functions use element counts, so compare count * sizeof(wchar_t)
-                // against the buffer byte size.
+                // Wide memory functions take a count of wchar_t elements, and the
+                // count is compared with buffer_info's size as it is, with no
+                // sizeof(wchar_t) on either side. That size is an element count for
+                // an array, and a byte count for an allocation (try_parse_size
+                // multiplies N*sizeof(T) out), which is never smaller than the
+                // allocation's element count, so this comparison can only suppress
+                // more for an allocation, never report more.
                 let dest_arg = &args[0];
-                // buffer_info.size stores element counts; compare directly.
                 let count_fits = if let Some(count) = self.try_parse_size(size_arg) {
                     if let Some(buf_info) = buffer_info.get(dest_arg.trim()) {
                         if let Some(buf_elems) = buf_info.size {

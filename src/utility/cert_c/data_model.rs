@@ -788,6 +788,16 @@ impl IntFacts {
         Some(self.wchar_bits()? / self.get(Fact::CharBits)?)
     }
 
+    /// The most bytes a `wchar_t` of undeclared width can take: it is an
+    /// integer type, so it is no wider than the widest integer type the
+    /// facts declare, `long long`. `None` when the facts fix no width for
+    /// `long long`, and then nothing bounds it. Every rule that bounds an
+    /// unknown `sizeof(wchar_t)` takes the bound from here, so none can
+    /// disagree on it.
+    pub fn wchar_bytes_bound(&self) -> Option<u32> {
+        self.sizeof_bytes(Rank::LongLong)
+    }
+
     /// Whether `sizeof(wchar_t)` exceeds one byte at some conforming width
     /// the facts allow: exactly when both `wchar_t_bits` and `CHAR_BIT` are
     /// known, and by the floor otherwise (`docs/configuration.rst`), which
@@ -891,6 +901,13 @@ impl IntFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_undeclared_wchar_t_is_bounded_by_the_widest_declared_integer() {
+        assert_eq!(IntFacts::LP64.wchar_bytes_bound(), Some(8));
+        assert_eq!(IntFacts::ILP32.wchar_bytes_bound(), Some(8));
+        assert_eq!(IntFacts::ISO.wchar_bytes_bound(), None);
+    }
 
     #[test]
     fn a_wchar_t_of_undeclared_width_may_exceed_a_byte() {
