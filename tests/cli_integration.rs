@@ -13260,3 +13260,48 @@ fn int31_names_the_builds_past_its_cap() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn a_typedef_from_an_included_header_keeps_a_strcpy_length_guard() {
+    // A type name between a length guard and its copy may be a macro hiding
+    // a write of the source, unless it resolves to a typedef: here only the
+    // header declares it, which the fixtures cannot show without a project.
+    let copy = "#include <stdio.h>\n\
+                #include <string.h>\n\
+                #include \"local_types.h\"\n\
+                void f(const char *in) {\n\
+                \x20   char src[256];\n\
+                \x20   char dst[16];\n\
+                \x20   strncpy(src, in, sizeof src - 1);\n\
+                \x20   src[sizeof src - 1] = '\\0';\n\
+                \x20   if (strlen(src) >= sizeof dst)\n\
+                \x20       return;\n\
+                \x20   my_len n = 0;\n\
+                \x20   strcpy(dst, src);\n\
+                \x20   printf(\"%s %lu\\n\", dst, n);\n\
+                }\n";
+    let rules = "ARR30-C,STR31-C";
+    let credited = scan_project(
+        &[
+            ("local_types.h", "typedef unsigned long my_len;\n"),
+            ("copy.c", copy),
+        ],
+        rules,
+    );
+    assert!(credited.is_empty(), "{credited:?}");
+    let undeclared = scan_project(
+        &[
+            ("local_types.h", "#define LOCAL_TYPES 1\n"),
+            ("copy.c", copy),
+        ],
+        rules,
+    );
+    assert_eq!(
+        undeclared
+            .iter()
+            .filter(|l| l.contains("copy.c:12:"))
+            .count(),
+        2,
+        "{undeclared:?}"
+    );
+}

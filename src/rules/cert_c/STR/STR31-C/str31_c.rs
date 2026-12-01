@@ -90,6 +90,9 @@ pub struct Str31C {
     /// The settings of the scan, for whether a standard noreturn call ends
     /// a path.
     settings: RefCell<Option<std::sync::Arc<crate::settings::AnalysisSettings>>>,
+    /// The typedefs this file sees, for whether a type name between a
+    /// length guard and its copy is one.
+    visible_types: RefCell<crate::analyze::context::VisibleTypes>,
 }
 
 impl Str31C {
@@ -2155,6 +2158,10 @@ impl CertRule for Str31C {
         *self.settings.borrow_mut() = Some(settings.clone());
     }
 
+    fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
+        *self.visible_types.borrow_mut() = types.clone();
+    }
+
     fn rule_id(&self) -> &'static str {
         "STR31-C"
     }
@@ -2286,6 +2293,7 @@ impl Str31C {
                             node,
                             source,
                             self.settings.borrow().as_deref(),
+                            Some(&self.visible_types.borrow()),
                         )
                     {
                         violations.push(self.str31_violation(node, Severity::Medium, "Potential buffer overflow with strcpy(). Cannot verify destination buffer is large enough.".to_string(), "Use strncpy() with explicit size limit or verify buffer size"));

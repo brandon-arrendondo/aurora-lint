@@ -34,11 +34,12 @@
 //!   an argument or through an alias of a global), any name that resolves to
 //!   no declaration, enumeration constant or standard constant (a macro may
 //!   expand to a write: `RESET_SRC;`), a name in type position that is no
-//!   typedef in scope and no standard type name (`T x;` with `#define T src
-//!   = big; (void)`), or inline asm; and the function never takes the
+//!   typedef in scope, no typedef a header declares and no standard type
+//!   name (`T x;` with `#define T src = big; (void)`), any such name the
+//!   file also defines as a macro, or inline asm; and the function never takes the
 //!   source's address. A rejecting arm that control never falls out of (it
 //!   ends in a `return`, `goto`, `break`, `continue` or trusted noreturn
-//!   call, and no `break` or `continue` in it lands outside the construct
+//!   call that the file does not define as a macro, and no `break` or `continue` in it lands outside the construct
 //!   holding the copy) runs nothing before the copy, so it is left out:
 //!   `if (strlen(src) >= sizeof dst) { log(); errno = ERANGE; return -1; }`.
 //!
@@ -48,20 +49,25 @@
 //! declared variable other than the source, so a write through an alias of
 //! the source pointer or of its buffer, or one spelled through a macro, is
 //! refused too. A name is classified by what it is declared as: `strlen` by
-//! its spelling, an enumeration constant, standard constant or `_t` type
-//! name by its declaration or reserved spelling, so a macro that redefines
-//! such a name (`#define strlen(s) 0`, or a macro named like an enumerator)
-//! is not modelled; redefining a reserved name is undefined behavior (C11
-//! 7.1.3). A `_t` name this file defines as a macro is refused.
+//! its spelling, an enumeration constant, standard constant, typedef or
+//! standard type name by its declaration or reserved spelling. A macro this
+//! file defines by such a name (`#define exit(c) stub_exit(c)`, `#define
+//! STATUS_OK (src = big, 0)`) is what it expands to, so it is refused; one
+//! only a header defines, and a macro redefining `strlen`, are not
+//! modelled. A typedef counts when any file the project prescan read
+//! declares it ([`VisibleTypes`]), not only one this file includes: a known
+//! over-credit for a macro of the same name. `NULL` is read as the null
+//! constant the parser makes of it, even where the file redefines it.
 //! Conservative: a write to an undeclared name between guard and copy
 //! (`errno = 0;` outside a rejecting arm) withdraws the credit, as does a
-//! type name only a header this file does not read declares.
+//! type name no prescanned file declares.
 
 use super::ast_utils::{self, get_node_text};
 use super::expr_type;
 use super::guard_dominance;
 use super::library_effects;
 use super::nonzero_facts::Between;
+use crate::analyze::context::VisibleTypes;
 use crate::analyze::noreturn;
 use crate::settings::AnalysisSettings;
 use lang_parsing_substrate::query;
@@ -73,10 +79,13 @@ use tree_sitter::Node;
 ///
 /// `settings` decides whether a call to a standard noreturn function
 /// (`abort()`, `exit(1)`) ends a rejecting arm; without them it does not.
+/// `visible` holds the typedefs the file's headers declare, so a type name
+/// only a header declares is no macro use; without it such a name is.
 pub fn strcpy_fits_by_length_guard(
     call: &Node,
     source: &str,
     settings: Option<&AnalysisSettings>,
+    visible: Option<&VisibleTypes>,
 ) -> bool {
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
@@ -116,6 +125,10 @@ pub fn strcpy_fits_by_length_guard(
                 let e = strip_parens(&e);
                 e.kind() == "call_expression"
                     && noreturn::calls_stdlib_noreturn(&e, source, settings)
+                    // `#define exit(c) mock_exit(c)`, a test stub, returns.
+                    && !e.child_by_field_name("function").is_some_and(|f| {
+                        file_defines_macro(&f, get_node_text(&strip_parens(&f), source), source)
+                    })
             })
     };
     guard_dominance::dominating_conditions_with_branches(call)
@@ -132,7 +145,7 @@ pub fn strcpy_fits_by_length_guard(
                 .flatten();
             in_every_configuration_of(&cond, call)
                 && !entered_between(&func, &cond, call)
-                && !touched_between(&func, &proof, call, skipped, &objects, source)
+                && !touched_between(&func, &proof, call, skipped, &objects, visible, source)
         })
 }
 
@@ -593,6 +606,7 @@ fn touched_between(
     call: &Node,
     skipped: Option<(usize, usize)>,
     objects: &Objects,
+    visible: Option<&VisibleTypes>,
     source: &str,
 ) -> bool {
     let between = Between::new(proof, call, source);
@@ -617,7 +631,14 @@ fn touched_between(
     // A name that resolves to no declaration is a macro or an undeclared
     // library object, and may expand to a write of either object
     // (`#define RESET_SRC (src = big)` used as a statement). Only the
-    // `strlen` callee is known.
+    // `strlen` callee is known. An enumeration constant or standard
+    // constant is known too, unless the file defines a macro by its name.
+    let macros = std::cell::OnceCell::new();
+    let defines_macro = |n: &Node, name: &str| {
+        macros
+            .get_or_init(|| file_macro_names(n, source))
+            .contains(name)
+    };
     let unresolved_name = |n: &Node| {
         let strlen_callee = get_node_text(n, source) == "strlen"
             && n.parent().is_some_and(|p| {
@@ -628,13 +649,16 @@ fn touched_between(
         let name = get_node_text(n, source);
         !strlen_callee
             && declarator_id(n, source).is_none()
-            && !ast_utils::enumerator_in_scope(n, name, source)
-            && library_effects::standard_object_name(name).is_none()
+            && ((!ast_utils::enumerator_in_scope(n, name, source)
+                && library_effects::standard_object_name(name).is_none())
+                || defines_macro(n, name))
     };
     // The same for a name in type position, which a macro may hide a write
     // in (`#define T src = big; (void)` then `T x;`): it must resolve to a
-    // typedef, or be a standard type name. A struct, union or enum tag is
-    // no macro use.
+    // typedef in scope or one a prescanned header declares, or be a
+    // standard type name, and not be a macro the file defines. A struct,
+    // union or enum tag is no macro use.
+    let header_typedef = |name: &str| visible.is_some_and(|v| v.typedef_types.contains_key(name));
     let unresolved_type = |n: &Node| {
         let tag = n.parent().is_some_and(|p| {
             matches!(
@@ -644,8 +668,10 @@ fn touched_between(
         });
         let name = get_node_text(n, source);
         !tag && declarator_id(n, source).is_none()
-            && ast_utils::typedef_definition_in_scope(n, name, source).is_none()
-            && (!standard_type_name(name) || file_defines_macro(n, name, source))
+            && ((ast_utils::typedef_definition_in_scope(n, name, source).is_none()
+                && !header_typedef(name)
+                && !standard_type_name(name))
+                || defines_macro(n, name))
     };
     query::find_first_descendant(*func, |n| {
         between.holds(&n)
@@ -672,8 +698,6 @@ fn touched_between(
     .is_some()
 }
 
-/// The identifier an lvalue is rooted at: `buf` for `buf`, `buf[i]`,
-/// `*buf`, `buf.f`, `(buf)`, `(char *)buf`.
 /// A type name the standard headers declare
 /// ([`expr_type::is_standard_typedef_name`]), or any `_t` name, a suffix
 /// POSIX reserves for types.
@@ -692,6 +716,24 @@ fn file_defines_macro(node: &Node, name: &str, source: &str) -> bool {
     .is_some()
 }
 
+/// The names the file holding `node` defines a macro by, in any arm.
+fn file_macro_names<'s>(node: &Node, source: &'s str) -> std::collections::HashSet<&'s str> {
+    let mut names = std::collections::HashSet::new();
+    let mut stack = vec![ast_utils::tree_root(node)];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
+            if let Some(m) = n.child_by_field_name("name") {
+                names.insert(get_node_text(&m, source));
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    names
+}
+
+/// The identifier an lvalue is rooted at: `buf` for `buf`, `buf[i]`,
+/// `*buf`, `buf.f`, `(buf)`, `(char *)buf`.
 fn root_identifier<'a>(node: &Node<'a>) -> Option<Node<'a>> {
     let mut n = guard_dominance::strip_arg_wrappers(node);
     loop {

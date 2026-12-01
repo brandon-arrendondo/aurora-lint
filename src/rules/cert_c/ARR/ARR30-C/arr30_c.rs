@@ -12190,6 +12190,7 @@ impl Arr30C {
             node,
             source,
             self.settings.borrow().as_deref(),
+            Some(&self.visible_types.borrow()),
         ) {
             return violations;
         }
