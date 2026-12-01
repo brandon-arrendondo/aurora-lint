@@ -1966,8 +1966,10 @@ fn time_series(
 /// name made of one long run of `L` under WIN00-C times that rule's reading
 /// of the names a flags macro may use, a deep chain of macro aliases, or of
 /// macros each reading a parameter, read at local initializers under MSC13-C
-/// times its reading of each macro, and functions of `sizeof`-sized array
-/// chains under MEM05-C time its reading of each array size.
+/// times its reading of each macro, functions of `sizeof`-sized array
+/// chains under MEM05-C time its reading of each array size, and one long
+/// condition beside an alias under MEM30-C times its reading of each
+/// identifier for a macro that may step the alias.
 /// Each series' time must grow no faster than [`SIZE_SERIES_MAX_SLOPE`]
 /// over its sizes, so a step that rescans the whole file per item fails
 /// here rather than as a watchdog hang on a large real file. Every series'
@@ -1977,7 +1979,7 @@ fn time_series(
 #[ignore = "size series: run in release with --ignored (CI robustness job)"]
 fn generated_size_series_scale_near_linearly() {
     let _runner = timed();
-    let series: [Series; 10] = [
+    let series: [Series; 11] = [
         (
             "one_line_functions",
             Some("MSC04-C"),
@@ -2033,8 +2035,30 @@ fn generated_size_series_scale_near_linearly() {
             address_table_with_live_file_scope_key,
             2_000,
         ),
+        (
+            "long_condition_with_an_alias",
+            Some("MEM30-C"),
+            long_condition_with_an_alias,
+            400,
+        ),
     ];
     assert_series_near_linear(&series);
+}
+
+/// One function that holds an alias into an array and computes one flat
+/// condition of `n` terms naming a parameter (`c == 0 || c == 1 || ...`),
+/// the shape of a long hand-written character-class test. The operator
+/// chain is a tree as deep as it is long, so work done per identifier in
+/// proportion to its depth is quadratic in the condition.
+fn long_condition_with_an_alias(n: usize) -> Vec<u8> {
+    format!(
+        "#include <stdlib.h>\nint f(int c, char **p) {{ char **q = p; int s = {}; free(p[0]); free(q[0]); return s; }}\n",
+        (0..n)
+            .map(|k| format!("c == {k}"))
+            .collect::<Vec<_>>()
+            .join(" || ")
+    )
+    .into_bytes()
 }
 
 /// Time every series in `series` and fail any whose time against size has a

@@ -1007,6 +1007,12 @@ impl ObjectMacroTimeline {
         self.names.keys()
     }
 
+    /// Whether the file defines or undefines `name` anywhere it does not
+    /// prove dead.
+    pub fn defines(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
     /// What `name` may stand for on `line` (from 1): the directives before
     /// it, each replacing the alternatives it overrides. A line past the end
     /// gives what the file leaves in force for whoever includes it.

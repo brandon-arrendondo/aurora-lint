@@ -3998,6 +3998,105 @@ fn released_param_indices(
     out
 }
 
+/// The identifiers a replacement list may write as it is written, before
+/// any macro it uses expands: the operand of `++` or `--` (`q++`,
+/// `*q++`), the left operand of `=` or a compound assignment, a pointer
+/// written through (`*q = 0`, `q[i] = 0`, `q->f = 0`), and an identifier
+/// whose address is taken (`step(&q)`), and the root of a member so
+/// written (`s` of `s.v++`). A read (`(void)q`, `q != NULL`) is none, and
+/// neither is a member name (`q` of `s.q`, `s->q`).
+pub fn identifiers_body_may_write(body: &str) -> Vec<String> {
+    let addressed = address_taken_identifiers(body);
+    let mut out: Vec<String> = body_identifiers(body)
+        .into_iter()
+        .filter(|id| {
+            addressed.contains(id)
+                || writes_through_pointer(body, id)
+                || is_stepped_or_assigned(body, id)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether some occurrence of `ident` in `text` that is not a member name
+/// is the operand of `++`/`--` or the left operand of an assignment.
+fn is_stepped_or_assigned(text: &str, ident: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let id: Vec<char> = ident.chars().collect();
+    let (n, m) = (chars.len(), id.len());
+    if m == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i + m <= n {
+        let whole = chars[i..i + m] == id[..]
+            && (i == 0 || !is_ident_char(chars[i - 1]))
+            && (i + m >= n || !is_ident_char(chars[i + m]));
+        if !whole {
+            i += 1;
+            continue;
+        }
+        let mut b = i;
+        while b > 0 && chars[b - 1].is_whitespace() {
+            b -= 1;
+        }
+        let member = (b > 0 && chars[b - 1] == '.') || (b >= 2 && chars[b - 2..b] == ['-', '>']);
+        let mut before = b;
+        while before > 0 && (chars[before - 1].is_whitespace() || chars[before - 1] == '(') {
+            before -= 1;
+        }
+        let prefix_step =
+            before >= 2 && matches!(chars[before - 2..before], ['+', '+'] | ['-', '-']);
+        let mut j = i + m;
+        loop {
+            while j < n && (chars[j].is_whitespace() || chars[j] == ')') {
+                j += 1;
+            }
+            // A member of it stepped or assigned (`s.v++`, `s->v = r`)
+            // writes what it holds.
+            let member_at = if j < n && chars[j] == '.' {
+                Some(j + 1)
+            } else if j + 1 < n && chars[j] == '-' && chars[j + 1] == '>' {
+                Some(j + 2)
+            } else {
+                None
+            };
+            let Some(mut k) = member_at else { break };
+            while k < n && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= n || !is_ident_start(chars[k]) {
+                break;
+            }
+            while k < n && is_ident_char(chars[k]) {
+                k += 1;
+            }
+            j = k;
+        }
+        let rest: String = chars[j..(j + 3).min(n)].iter().collect();
+        let postfix_step = rest.starts_with("++") || rest.starts_with("--");
+        let assigned = (rest.starts_with('=') && !rest.starts_with("=="))
+            || rest.starts_with("<<=")
+            || rest.starts_with(">>=")
+            || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+                .iter()
+                .any(|op| rest.starts_with(op));
+        if !member && (prefix_step || postfix_step || assigned) {
+            return true;
+        }
+        i += m;
+    }
+    false
+}
+
+/// Every `IDENT(args...)` in a replacement list as written, with the
+/// argument list split at top-level commas, nested calls included.
+pub fn calls_in_body(body: &str) -> Vec<(String, Vec<String>)> {
+    calls_in(body)
+}
+
 /// Every `IDENT(args...)` in `text`, with the argument list split at
 /// top-level commas. Calls nested inside another call's arguments are
 /// listed too, in textual order.
@@ -5806,6 +5905,26 @@ mod macro_write_tests {
         );
         assert!(macro_free_identifier_must_writes(&chk).contains("ret"));
         assert!(macro_free_identifiers_written_first(&chk).contains("ret"));
+    }
+
+    #[test]
+    fn identifiers_a_body_may_write() {
+        let w = |b: &str| identifiers_body_may_write(b);
+        assert_eq!(w("(q++)"), vec!["q"]);
+        assert_eq!(w("(*q++)"), vec!["q"]);
+        assert_eq!(w("(++(q))"), vec!["q"]);
+        assert_eq!(w("(q += 2)"), vec!["q"]);
+        assert_eq!(w("(q = r)"), vec!["q"]);
+        assert_eq!(w("(*q = 0)"), vec!["q"]);
+        assert_eq!(w("step(&q)"), vec!["q"]);
+        assert_eq!(w("(s.v++)"), vec!["s"]);
+        assert_eq!(w("(s->v = r)"), vec!["s"]);
+        assert!(w("((void)q)").is_empty());
+        assert!(w("(q != NULL)").is_empty());
+        assert!(w("(q == r)").is_empty());
+        assert!(w("(q <= r)").is_empty());
+        assert!(w("(s.q++)").iter().all(|id| id != "q"));
+        assert!(w("(s->q = 0)").iter().all(|id| id != "q"));
     }
 
     #[test]

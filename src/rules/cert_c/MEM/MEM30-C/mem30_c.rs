@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 BISSELL Homecare, Inc.
 
 use super::super::{CertRule, RuleViolation};
-use crate::analyze::check_macros::ObjectMacroTimeline;
+use crate::analyze::check_macros::{MacroDefinition, ObjectMacroTimeline};
 use crate::analyze::const_eval;
 use crate::analyze::context::ProjectContext;
 use crate::analyze::context::ScopedTable;
@@ -68,6 +68,11 @@ pub struct Mem30C {
     /// a value against are told apart by VALUE where the value is known:
     /// `x == A` and `x == B` partition nothing if both are 1.
     project_macros: RefCell<Arc<const_eval::MacroConstantMap>>,
+    /// Every `#define` of every scanned file and header
+    /// (`ProjectContext::macro_definitions`): an object-like macro a header
+    /// defines (`#define HADVQ (q++)`) steps what it writes in a file that
+    /// neither defines nor undefines the name.
+    project_macro_definitions: RefCell<Arc<HashMap<String, Vec<MacroDefinition>>>>,
 }
 
 impl Mem30C {
@@ -110,6 +115,7 @@ impl CertRule for Mem30C {
         *self.pointer_typedef_names.borrow_mut() = context.pointer_typedef_names.clone();
         *self.project_typedef_types.borrow_mut() = context.typedef_types.clone();
         *self.project_macros.borrow_mut() = context.macro_constants.clone();
+        *self.project_macro_definitions.borrow_mut() = context.macro_definitions.clone();
         *self.project_ambiguous_macros.borrow_mut() = Arc::new(
             context
                 .macro_gaps
@@ -270,6 +276,7 @@ impl CertRule for Mem30C {
             self.project_typedef_types.borrow().clone(),
             macro_constants,
         );
+        analyzer.header_macros = Arc::clone(&self.project_macro_definitions.borrow());
         analyzer.analyze_node(node, source, &mut violations);
 
         violations
@@ -432,7 +439,176 @@ fn assignment_target_of_call<'a>(call_node: &Node<'a>) -> Option<Node<'a>> {
     }
 }
 
-/// Tracks global variables and cross-function memory patterns
+/// The value of an integer literal (`2`, `0x10`, `3u`).
+fn integer_literal_value(node: &Node, source: &str) -> Option<i64> {
+    if node.kind() != "number_literal" {
+        return None;
+    }
+    let text = get_node_text(node, source).trim_end_matches(['u', 'U', 'l', 'L']);
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok(),
+        None if text.len() > 1 && text.starts_with('0') => i64::from_str_radix(&text[1..], 8).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// One element's own slot, `p[K]`: `p` a variable or a field path with no
+/// subscript of its own, and `K` an integer literal or the loop index
+/// `index` names, bound to its value. Keyed as a pseudo-field `[K]` of the
+/// array, apart from it and from every other element, since `lvalue_of`
+/// drops the index and `p[0]` and `p[1]` would share one key.
+fn element_lvalue(node: &Node, source: &str, index: Option<(&str, i64)>) -> Option<LValue> {
+    let node = crate::analyze::init_state::strip_arg_casts(node);
+    if node.kind() != "subscript_expression" {
+        return None;
+    }
+    let base = node.child_by_field_name("argument")?;
+    if !matches!(base.kind(), "identifier" | "field_expression") || path_has_subscript(&base) {
+        return None;
+    }
+    let at = node.child_by_field_name("index")?;
+    let value = match (at.kind(), index) {
+        ("identifier", Some((name, value))) if get_node_text(&at, source) == name => value,
+        _ => integer_literal_value(&at, source)?,
+    };
+    Some(LValue::Field(
+        std::rc::Rc::new(lvalue_of(&base, source)?),
+        format!("[{value}]"),
+    ))
+}
+
+/// The name a `for` initializer binds and its integer start: `int k = 0`
+/// (one declarator) or `k = 0`.
+fn loop_index_start<'t>(init: &Node<'t>, source: &str) -> Option<(Node<'t>, i64)> {
+    let (name, value) = match init.kind() {
+        "declaration" => {
+            let mut declarators = init
+                .named_child_nodes()
+                .filter(|c| c.kind() == "init_declarator");
+            let d = declarators.next()?;
+            if declarators.next().is_some() {
+                return None;
+            }
+            (
+                d.child_by_field_name("declarator")?,
+                d.child_by_field_name("value")?,
+            )
+        }
+        "assignment_expression"
+            if init.child_by_field_name("operator").map(|o| o.kind()) == Some("=") =>
+        {
+            (
+                init.child_by_field_name("left")?,
+                init.child_by_field_name("right")?,
+            )
+        }
+        _ => return None,
+    };
+    (name.kind() == "identifier").then_some(())?;
+    Some((name, integer_literal_value(&value, source)?))
+}
+
+/// Whether `node` is the identifier `name`.
+fn names(node: Option<Node>, name: &str, source: &str) -> bool {
+    node.is_some_and(|n| n.kind() == "identifier" && get_node_text(&n, source) == name)
+}
+
+/// The first value a `for` condition on `name` stops at: `k < 2`, `k != 2`
+/// or `k <= 1`.
+fn loop_index_end(condition: &Node, name: &str, source: &str) -> Option<i64> {
+    if condition.kind() != "binary_expression"
+        || !names(condition.child_by_field_name("left"), name, source)
+    {
+        return None;
+    }
+    let bound = integer_literal_value(&condition.child_by_field_name("right")?, source)?;
+    match condition.child_by_field_name("operator")?.kind() {
+        "<" | "!=" => Some(bound),
+        "<=" => bound.checked_add(1),
+        _ => None,
+    }
+}
+
+/// Whether a `for` update steps `name` by one: `k++`, `++k` or `k += 1`.
+fn steps_by_one(update: &Node, name: &str, source: &str) -> bool {
+    match update.kind() {
+        "update_expression" => {
+            names(update.child_by_field_name("argument"), name, source)
+                && update.child_by_field_name("operator").map(|o| o.kind()) == Some("++")
+        }
+        "assignment_expression" => {
+            names(update.child_by_field_name("left"), name, source)
+                && update.child_by_field_name("operator").map(|o| o.kind()) == Some("+=")
+                && update
+                    .child_by_field_name("right")
+                    .and_then(|r| integer_literal_value(&r, source))
+                    == Some(1)
+        }
+        _ => false,
+    }
+}
+
+/// The index name and its values when `node` is a `for` over constant
+/// bounds (`for (int k = 0; k < 2; k++)`, `<=`, `!=`, `++k`, `k += 1`) that
+/// runs at most 16 times.
+fn constant_loop_indices(node: &Node, source: &str) -> Option<(String, Vec<i64>)> {
+    let (name, start) = loop_index_start(&node.child_by_field_name("initializer")?, source)?;
+    let name = get_node_text(&name, source).to_string();
+    let end = loop_index_end(&node.child_by_field_name("condition")?, &name, source)?;
+    let update = node.child_by_field_name("update")?;
+    (steps_by_one(&update, &name, source) && start < end && end - start <= 16)
+        .then(|| (name, (start..end).collect()))
+}
+
+/// One statement of a loop body [`MemoryAnalyzer::summarise_element_loop`] applies
+/// per index value: a free of an indexed element, or a store into one.
+enum ElementStep<'t> {
+    Free(Node<'t>, Node<'t>),
+    Assign(Node<'t>, Node<'t>),
+}
+
+/// The steps of a loop body made only of frees of, and plain assignments
+/// to, elements indexed by `name`, with at least one free; `None` for any
+/// other body.
+fn element_loop_steps<'t>(
+    body: &Node<'t>,
+    name: &str,
+    source: &str,
+) -> Option<Vec<ElementStep<'t>>> {
+    let statements: Vec<Node> = if body.kind() == "compound_statement" {
+        body.named_child_nodes()
+            .filter(|s| s.kind() != "comment")
+            .collect()
+    } else {
+        vec![*body]
+    };
+    let indexed = |n: &Node| element_lvalue(n, source, Some((name, 0))).is_some();
+    let mut steps = Vec::new();
+    for statement in &statements {
+        (statement.kind() == "expression_statement").then_some(())?;
+        let expr = statement.named_child(0)?;
+        let left = expr.child_by_field_name("left");
+        let step = match expr.kind() {
+            "call_expression" => {
+                let arg = call_roles::freed_argument(&expr, source).filter(|a| indexed(a))?;
+                ElementStep::Free(expr, arg)
+            }
+            "assignment_expression"
+                if expr.child_by_field_name("operator").map(|o| o.kind()) == Some("=")
+                    && left.is_some_and(|l| indexed(&l)) =>
+            {
+                ElementStep::Assign(expr, left?)
+            }
+            _ => return None,
+        };
+        steps.push(step);
+    }
+    steps
+        .iter()
+        .any(|s| matches!(s, ElementStep::Free(..)))
+        .then_some(steps)
+}
+
 /// True if a field-access chain (`a[i].f`, `p->arr[i].f`, `a[i]->f`) passes
 /// through a subscript anywhere below its top.
 fn path_has_subscript(node: &Node) -> bool {
@@ -479,6 +655,7 @@ fn is_address_of(node: &Node, source: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Tracks global variables and cross-function memory patterns
 struct GlobalTracker {
     /// Global variable declarations
     global_vars: HashSet<String>,
@@ -1749,6 +1926,7 @@ struct BranchState {
     freed_at: HashMap<LValue, usize>,
     nullified_vars: HashSet<LValue>,
     aliases: AliasMap,
+    element_cut: HashSet<LValue>,
     realloc_updated: HashSet<LValue>,
     realloc_invalidated: HashSet<LValue>,
 }
@@ -1761,6 +1939,7 @@ impl BranchState {
             freed_at: analyzer.freed_at.clone(),
             nullified_vars: analyzer.nullified_vars.clone(),
             aliases: analyzer.aliases.clone(),
+            element_cut: analyzer.element_cut.clone(),
             realloc_updated: analyzer.realloc_updated.clone(),
             realloc_invalidated: analyzer.realloc_invalidated.clone(),
         }
@@ -1772,6 +1951,7 @@ impl BranchState {
         analyzer.freed_at = self.freed_at.clone();
         analyzer.nullified_vars = self.nullified_vars.clone();
         analyzer.aliases = self.aliases.clone();
+        analyzer.element_cut = self.element_cut.clone();
         analyzer.realloc_updated = self.realloc_updated.clone();
         analyzer.realloc_invalidated = self.realloc_invalidated.clone();
     }
@@ -1797,6 +1977,12 @@ struct MemoryAnalyzer {
     freed_at: HashMap<LValue, usize>,
     // Track aliases: if alias = ptr, then aliases[alias] = ptr
     aliases: AliasMap,
+    // Alias keys whose link is not followed for an ELEMENT key: one side was
+    // stepped (`q++`, `p++`) since the alias was made, so `q[0]` and `p[0]`
+    // name different slots. The scalar alias itself stays (a use of `q`
+    // after `free(p)` is still one of the freed block). A union at merges:
+    // not following a link only forgets.
+    element_cut: HashSet<LValue>,
     // Track which variables have been set to NULL after free
     nullified_vars: HashSet<LValue>,
     // Track realloc old pointers that have been updated to new pointer
@@ -1881,6 +2067,13 @@ struct MemoryAnalyzer {
     /// The file's object-like macros, shared by its functions' walks; see
     /// [`MacroWriteTable`].
     object_macros: Arc<OnceLock<ObjectMacroTimeline>>,
+    /// Every `#define` of the scanned files and headers, for an object-like
+    /// macro this file does not define (`MacroWriteTable::header_macros`).
+    header_macros: Arc<HashMap<String, Vec<MacroDefinition>>>,
+    /// [`MacroWriteTable::names_memo`], kept for the function.
+    macro_names: RefCell<HashMap<(String, usize), MacroNames>>,
+    /// [`MacroWriteTable::expansions`], kept for the function.
+    macro_expansions: std::cell::Cell<usize>,
 }
 
 /// Whether the lvalue `node` names is reached through a pointer: a `*`
@@ -1983,6 +2176,8 @@ type MacroWrites = Option<KnownMacroWrites>;
 struct KnownMacroWrites {
     /// The parameter positions it writes, after nested macros expand.
     written: Vec<usize>,
+    /// The parameter positions every live definition writes.
+    written_in_every_build: Vec<usize>,
     /// The identifiers its body names that are not parameters
     /// (`#define RETRY() (rc = g())` writes the caller's `rc`).
     free: Vec<String>,
@@ -2002,7 +2197,53 @@ struct MacroWriteTable<'a> {
     /// The file's object-like `#define`s, read the first time a bare
     /// identifier statement asks.
     objects: &'a OnceLock<ObjectMacroTimeline>,
+    /// Every `#define` of the scanned files and headers: where an
+    /// object-like macro the file neither defines nor undefines gets its
+    /// replacement lists.
+    header_macros: &'a HashMap<String, Vec<MacroDefinition>>,
+    /// [`Self::names_in_every_build`] by name and line, for the answers no
+    /// cycle cut short: a macro used twice in one expansion is followed
+    /// once.
+    names_memo: &'a RefCell<HashMap<(String, usize), MacroNames>>,
+    /// The definitions [`Self::names_in_every_build`] has expanded in the
+    /// function so far. Macros that name each other in cycles can be
+    /// reached by exponentially many paths, which a memo of uncut answers
+    /// does not shorten: past `MAX_EXPANSIONS` every walk in the function
+    /// answers `Unknown`, which cuts every link, so it can only miss a
+    /// finding.
+    expansions: &'a std::cell::Cell<usize>,
     source: &'a str,
+}
+
+/// What a macro name stands for to the element-alias cut
+/// ([`MacroWriteTable::names_in_every_build`]).
+#[derive(Clone)]
+enum MacroNames {
+    /// The name is no macro on the line.
+    NotMacro,
+    /// The variables it may write in every build.
+    Writes(HashSet<String>),
+    /// Its expansion nests past what is followed: it may write anything.
+    Unknown,
+}
+
+/// One walk of [`MacroWriteTable::names_in_every_build`] from a use.
+#[derive(Default)]
+struct MacroWalk {
+    /// A cycle or a cap stopped the walk below the macro being read, so
+    /// its answer depends on where the walk began and is not memoised.
+    cut_short: bool,
+}
+
+/// The definitions of a macro name on a line, as
+/// [`MacroWriteTable::definitions_at`] finds them.
+enum MacroDefinitionsAt {
+    NotMacro,
+    /// Some build leaves the name undefined, or one of its definitions is
+    /// unreadable: a fact every build must hold names nothing.
+    NamesNothing,
+    /// Each live definition's replacement list and parameters.
+    Bodies(Vec<(String, Vec<String>)>),
 }
 
 impl MacroWriteTable<'_> {
@@ -2030,8 +2271,14 @@ impl MacroWriteTable<'_> {
                 name,
                 &is_all_caps_name,
             );
+            let written_in_every_build = crate::analyze::macro_expand::macro_writes_param_indices(
+                self.table,
+                name,
+                crate::analyze::macro_expand::Live::All,
+            );
             Some(KnownMacroWrites {
                 written,
+                written_in_every_build,
                 free,
                 addressed,
                 addressed_free,
@@ -2071,6 +2318,259 @@ impl MacroWriteTable<'_> {
             addressed: named(crate::analyze::macro_expand::address_taken_identifiers),
         }
     }
+
+    /// The variables an object-like macro defined as `name` on `line`
+    /// (from 1), by this file or by a header it does not override, may
+    /// write in every build that compiles the line, through the macros its
+    /// body uses in turn: `ADVQ2` under `#define ADVQ2 ADVQ` and
+    /// `#define ADVQ (q++)` writes `q`. `Writes(empty)` or `NotMacro` when
+    /// it writes nothing or is no object-like macro there.
+    fn object_names_in_every_build(&self, name: &str, line: usize) -> MacroNames {
+        if self.table.contains_key(name)
+            && !self
+                .objects
+                .get_or_init(|| ObjectMacroTimeline::of(self.source))
+                .defines(name)
+        {
+            // A function-like macro's name with no call is no expansion.
+            return MacroNames::NotMacro;
+        }
+        self.names_in_every_build(name, line, &mut Vec::new(), &mut MacroWalk::default())
+    }
+
+    /// The live definitions of the macro `name` on `line`: this file's
+    /// object-like ones in force there, else the function-like table's,
+    /// else, for a name the file never defines or undefines, the
+    /// object-like ones the scanned headers give it.
+    fn definitions_at(&self, name: &str, line: usize) -> MacroDefinitionsAt {
+        let timeline = self
+            .objects
+            .get_or_init(|| ObjectMacroTimeline::of(self.source));
+        let in_force = timeline.in_force(name, line);
+        if !in_force.bodies.is_empty() {
+            if in_force.inherits {
+                return MacroDefinitionsAt::NamesNothing;
+            }
+            return MacroDefinitionsAt::Bodies(
+                in_force
+                    .bodies
+                    .into_iter()
+                    .map(|body| (body, Vec::new()))
+                    .collect(),
+            );
+        }
+        if let Some(m) = self.table.get(name) {
+            let own = [Some(m.clone())];
+            let all: &[Option<FunctionMacro>] = if m.alternatives.is_empty() {
+                &own
+            } else {
+                &m.alternatives
+            };
+            if all.iter().any(Option::is_none) {
+                return MacroDefinitionsAt::NamesNothing;
+            }
+            return MacroDefinitionsAt::Bodies(
+                all.iter()
+                    .flatten()
+                    .map(|d| (d.body.clone(), d.params.clone()))
+                    .collect(),
+            );
+        }
+        if timeline.defines(name) {
+            return MacroDefinitionsAt::NotMacro;
+        }
+        let Some(defs) = self.header_macros.get(name).filter(|d| !d.is_empty()) else {
+            return MacroDefinitionsAt::NotMacro;
+        };
+        let mut bodies = Vec::new();
+        for def in defs {
+            match def {
+                MacroDefinition::Object { body } => bodies.push((body.clone(), Vec::new())),
+                _ => return MacroDefinitionsAt::NamesNothing,
+            }
+        }
+        MacroDefinitionsAt::Bodies(bodies)
+    }
+
+    /// The variables that are no macro which the macro `name` may write on
+    /// `line` in every build, after the macros its body uses expand in
+    /// turn (the parameters of a function-like one left out). A body
+    /// writes what it steps, assigns, writes through or takes the address
+    /// of, what it hands to a written parameter of a function-like macro,
+    /// and anything it hands to an all-caps macro whose definition is not
+    /// in sight; a read (`(void)q`, `q != NULL`) writes nothing. A step one
+    /// build's definition makes and another's does not is a step only some
+    /// build makes, and a fact that keeps a finding quiet must hold in
+    /// every build (ADR-0010 D1), so the definitions in force meet by
+    /// intersection. A name some build leaves undefined writes nothing, and
+    /// so does a macro met again inside its own expansion. One nested past
+    /// `MAX_NESTING`, or met after `MAX_EXPANSIONS` definitions have been
+    /// expanded in the function ([`Self::expansions`]), is `Unknown`: it
+    /// may write anything. Answers no cycle cut short are kept by name and
+    /// place among the file's directives: between two directives a macro
+    /// stands for the same definitions on every line.
+    fn names_in_every_build(
+        &self,
+        name: &str,
+        line: usize,
+        active: &mut Vec<String>,
+        walk: &mut MacroWalk,
+    ) -> MacroNames {
+        let position = self
+            .objects
+            .get_or_init(|| ObjectMacroTimeline::of(self.source))
+            .position(line);
+        let key = (name.to_string(), position);
+        if let Some(found) = self.names_memo.borrow().get(&key) {
+            return found.clone();
+        }
+        let outer_cut_short = std::mem::replace(&mut walk.cut_short, false);
+        let found = self.names_in_every_build_unmemoised(name, line, active, walk);
+        if !walk.cut_short {
+            self.names_memo.borrow_mut().insert(key, found.clone());
+        }
+        walk.cut_short |= outer_cut_short;
+        found
+    }
+
+    /// [`Self::names_in_every_build`] without the memo.
+    fn names_in_every_build_unmemoised(
+        &self,
+        name: &str,
+        line: usize,
+        active: &mut Vec<String>,
+        walk: &mut MacroWalk,
+    ) -> MacroNames {
+        const MAX_NESTING: usize = 64;
+        const MAX_EXPANSIONS: usize = 16384;
+        let definitions = match self.definitions_at(name, line) {
+            MacroDefinitionsAt::NotMacro => return MacroNames::NotMacro,
+            MacroDefinitionsAt::NamesNothing => return MacroNames::Writes(HashSet::new()),
+            MacroDefinitionsAt::Bodies(bodies) => bodies,
+        };
+        if active.iter().any(|a| a == name) {
+            walk.cut_short = true;
+            return MacroNames::Writes(HashSet::new());
+        }
+        let expanded = self.expansions.get() + 1;
+        self.expansions.set(expanded);
+        if active.len() >= MAX_NESTING || expanded > MAX_EXPANSIONS {
+            walk.cut_short = true;
+            return MacroNames::Unknown;
+        }
+        active.push(name.to_string());
+        let mut every: Option<HashSet<String>> = None;
+        let mut unknown = false;
+        for (body, params) in definitions {
+            let mut written = HashSet::new();
+            let own = |id: &String| id != name && !params.contains(id);
+            for id in crate::analyze::macro_expand::identifiers_body_may_write(&body) {
+                if own(&id) && !self.is_macro_at(&id, line) {
+                    written.insert(id);
+                }
+            }
+            for (callee, args) in crate::analyze::macro_expand::calls_in_body(&body) {
+                if !own(&callee) {
+                    continue;
+                }
+                let positions: Vec<usize> = if self.table.contains_key(&callee) {
+                    crate::analyze::macro_expand::macro_writes_param_indices(
+                        self.table,
+                        &callee,
+                        crate::analyze::macro_expand::Live::All,
+                    )
+                } else if is_all_caps_name(&callee) && !self.is_macro_at(&callee, line) {
+                    (0..args.len()).collect()
+                } else {
+                    Vec::new()
+                };
+                for at in positions {
+                    let Some(arg) = args.get(at) else { continue };
+                    written.extend(
+                        crate::analyze::macro_expand::body_identifiers(arg)
+                            .into_iter()
+                            .filter(|id| own(id) && !self.is_macro_at(id, line)),
+                    );
+                }
+            }
+            for id in crate::analyze::macro_expand::body_identifiers(&body) {
+                if !own(&id) {
+                    continue;
+                }
+                match self.names_in_every_build(&id, line, active, walk) {
+                    MacroNames::NotMacro => {}
+                    MacroNames::Writes(inner) => written.extend(inner),
+                    MacroNames::Unknown => unknown = true,
+                }
+            }
+            every = Some(match every {
+                None => written,
+                Some(so_far) => so_far.intersection(&written).cloned().collect(),
+            });
+        }
+        active.pop();
+        if unknown {
+            return MacroNames::Unknown;
+        }
+        MacroNames::Writes(every.unwrap_or_default())
+    }
+
+    /// Whether `name` is a macro on `line` ([`Self::definitions_at`]).
+    fn is_macro_at(&self, name: &str, line: usize) -> bool {
+        !matches!(
+            self.definitions_at(name, line),
+            MacroDefinitionsAt::NotMacro
+        )
+    }
+}
+
+/// The operands of a subscript the walk visits for what they do: the
+/// index, and the array operand unless it is a plain path. A step or a
+/// rebinding there (`(q++)[0]`, `a[q++ != 0]`, `a[(q = r) != 0]`,
+/// `NEXT[0]`) changes what `q` points at. A path operand (`s->v[i]`) is
+/// checked with the subscript and not visited twice.
+fn evaluated_subscript_operands<'a>(subscript: &Node<'a>, source: &str) -> Vec<Node<'a>> {
+    let mut out = Vec::new();
+    if let Some(array) = subscript.child_by_field_name("argument") {
+        if array.kind() == "identifier" || lvalue_of(&array, source).is_none() {
+            out.push(array);
+        }
+    }
+    if let Some(index) = subscript.child_by_field_name("index") {
+        if !is_preproc_if_zero(&index, source) && index.kind() != "sizeof_expression" {
+            out.push(index);
+        }
+    }
+    out
+}
+
+/// Whether `identifier` is read by the preprocessor rather than expanded
+/// in code: the name an `#ifdef`/`#ifndef` tests, or anything in an
+/// `#if`/`#elif` condition (`defined(ADVQ)` included).
+fn in_preprocessor_condition(identifier: &Node) -> bool {
+    let mut child = *identifier;
+    while let Some(parent) = child.parent() {
+        let kind = parent.kind();
+        if kind == "preproc_defined" {
+            return true;
+        }
+        if kind.starts_with("preproc_") {
+            let field = |f: &str| {
+                parent
+                    .child_by_field_name(f)
+                    .is_some_and(|n| n.id() == child.id())
+            };
+            return field("name") || field("condition");
+        }
+        // Only an expression climbs to a directive's condition: anything
+        // else (a statement, a declaration) is code, and stopping there
+        // keeps the climb short in deeply nested code.
+        if !kind.ends_with("_expression") && kind != "argument_list" {
+            return false;
+        }
+        child = parent;
+    }
+    false
 }
 
 /// What an object-like macro statement may write: every identifier its
@@ -2760,6 +3260,7 @@ impl MemoryAnalyzer {
             freed_under: HashMap::new(),
             freed_at: HashMap::new(),
             aliases: HashMap::new(),
+            element_cut: HashSet::new(),
             nullified_vars: HashSet::new(),
             realloc_updated: HashSet::new(),
             realloc_invalidated: HashSet::new(),
@@ -2782,6 +3283,9 @@ impl MemoryAnalyzer {
             write_index: WriteIndex::default(),
             macro_writes: RefCell::new(HashMap::new()),
             object_macros: Arc::new(OnceLock::new()),
+            header_macros: Arc::new(HashMap::new()),
+            macro_names: RefCell::new(HashMap::new()),
+            macro_expansions: std::cell::Cell::new(0),
         }
     }
 
@@ -2807,6 +3311,7 @@ impl MemoryAnalyzer {
                 self.macro_constants.clone(),
             );
             func_analyzer.object_macros = Arc::clone(&self.object_macros);
+            func_analyzer.header_macros = Arc::clone(&self.header_macros);
             func_analyzer.analyze_function(node, source, violations);
             return; // Don't recurse further - function handled completely
         }
@@ -2822,6 +3327,9 @@ impl MemoryAnalyzer {
             table: &self.function_macros,
             cache: &self.macro_writes,
             objects: &self.object_macros,
+            header_macros: &self.header_macros,
+            names_memo: &self.macro_names,
+            expansions: &self.macro_expansions,
             source,
         }
     }
@@ -3159,6 +3667,7 @@ impl MemoryAnalyzer {
                             push_children(&mut stack, &n, source, &no_skip);
                         }
                         "call_expression" => {
+                            self.call_refills_elements(&n, source);
                             if let Some(targets) = self.freeing_call_targets(&n, source) {
                                 // The arguments the call releases are still
                                 // skipped: passing a pointer to be freed is the
@@ -3192,10 +3701,12 @@ impl MemoryAnalyzer {
                         }
                         "subscript_expression" => {
                             // Check for array access on freed memory (arr[i]).
-                            // Don't recurse into it — we already checked the
-                            // argument, which prevents double-checking field
-                            // expressions that are subscript arguments.
                             self.check_subscript_access(&n, source, violations);
+                            stack.extend(
+                                evaluated_subscript_operands(&n, source)
+                                    .into_iter()
+                                    .map(Frame::Visit),
+                            );
                         }
                         "binary_expression" => {
                             // Check for pointer arithmetic on freed memory (ptr + n)
@@ -3215,7 +3726,13 @@ impl MemoryAnalyzer {
                             if n.kind() == "for_statement" {
                                 // Check for dangerous loop free patterns
                                 self.check_for_loop_pattern(&n, source, violations);
+                                self.summarise_element_loop(&n, source, violations);
                             }
+                            // An element the loop may refill is unknown on
+                            // every path out of it, the one that skips the
+                            // body included (after the summary, which has
+                            // reported what its index values free).
+                            self.forget_elements_refilled_in(&n, source);
                             self.breakables.push(Some(Vec::new()));
                             stack.push(Frame::AfterLoop {
                                 body: n.child_by_field_name("body"),
@@ -3224,6 +3741,18 @@ impl MemoryAnalyzer {
                             });
                             push_children(&mut stack, &n, source, &no_skip);
                         }
+                        "update_expression" => {
+                            // `p++` makes `p[0]` another element.
+                            if let Some(array) = n
+                                .child_by_field_name("argument")
+                                .and_then(|a| lvalue_of(&a, source))
+                            {
+                                self.cut_element_links_of(&array);
+                                self.forget_elements_of(&array);
+                            }
+                            push_children(&mut stack, &n, source, &no_skip);
+                        }
+                        "identifier" => self.object_macro_refills_elements(&n, source),
                         "break_statement" => self.record_loop_exit(false),
                         "continue_statement" => self.record_loop_exit(true),
                         "labeled_statement" => {
@@ -3459,6 +3988,7 @@ impl MemoryAnalyzer {
             .extend(other.realloc_invalidated.iter().cloned());
         self.realloc_updated
             .extend(other.realloc_updated.iter().cloned());
+        self.element_cut.extend(other.element_cut.iter().cloned());
         for (k, v) in other.aliases.iter() {
             self.aliases.entry(k.clone()).or_insert_with(|| v.clone());
         }
@@ -3947,6 +4477,7 @@ impl MemoryAnalyzer {
             nullified_vars.extend(s.nullified_vars.iter().cloned());
             realloc_invalidated.extend(s.realloc_invalidated.iter().cloned());
             realloc_updated.extend(s.realloc_updated.iter().cloned());
+            analyzer.element_cut.extend(s.element_cut.iter().cloned());
         }
         // A variable nullified in EVERY live arm was safely NULL-guarded
         // everywhere it could have been freed — don't treat it as freed
@@ -3988,6 +4519,7 @@ impl MemoryAnalyzer {
             analyzer.nullified_vars = pre_state.nullified_vars.clone();
             analyzer.realloc_invalidated = pre_state.realloc_invalidated.clone();
             analyzer.realloc_updated = pre_state.realloc_updated.clone();
+            analyzer.element_cut = pre_state.element_cut.clone();
         } else if then_returns {
             // Only then returns - use else branch state
             analyzer.freed_vars = else_state.freed_vars.clone();
@@ -3996,6 +4528,7 @@ impl MemoryAnalyzer {
             analyzer.nullified_vars = else_state.nullified_vars.clone();
             analyzer.realloc_invalidated = else_state.realloc_invalidated.clone();
             analyzer.realloc_updated = else_state.realloc_updated.clone();
+            analyzer.element_cut = else_state.element_cut.clone();
         } else if else_returns {
             // Only else returns - use then branch state
             analyzer.freed_vars = then_state.freed_vars.clone();
@@ -4004,6 +4537,7 @@ impl MemoryAnalyzer {
             analyzer.nullified_vars = then_state.nullified_vars.clone();
             analyzer.realloc_invalidated = then_state.realloc_invalidated.clone();
             analyzer.realloc_updated = then_state.realloc_updated.clone();
+            analyzer.element_cut = then_state.element_cut.clone();
         } else {
             // Neither returns - merge states
             // For use-after-free detection: if freed in EITHER branch, it's potentially freed after
@@ -4056,6 +4590,11 @@ impl MemoryAnalyzer {
                 realloc_updated.insert(var.clone());
             }
             analyzer.realloc_updated = realloc_updated;
+            analyzer.element_cut = then_state
+                .element_cut
+                .union(&else_state.element_cut)
+                .cloned()
+                .collect();
         }
     }
 
@@ -4107,6 +4646,7 @@ impl MemoryAnalyzer {
         self.nullified_vars.clear();
         self.realloc_updated.clear();
         self.realloc_invalidated.clear();
+        self.element_cut.clear();
     }
 
     fn unconditionally_diverges(&self, node: &Node, source: &str) -> bool {
@@ -4946,6 +5486,14 @@ impl MemoryAnalyzer {
             return None;
         }
 
+        // `free(p[1])` with a constant index frees that element's own slot;
+        // `p[1] = p[0]` made it the same block as `p[0]`.
+        if let Some(element) = self.element_key(&arg, source, None) {
+            let display_name = get_node_text(&arg, source).to_string();
+            self.mark_lvalue_freed(node, element, &display_name, source, violations);
+            return None;
+        }
+
         // For subscript expressions like free(arr[i]),
         // the memory at arr[i] is freed, not arr itself.
         // Skip tracking to avoid false positives.
@@ -5398,6 +5946,27 @@ impl MemoryAnalyzer {
         violations: &mut Vec<RuleViolation>,
     ) {
         self.process_assignment_inner(node, source, violations);
+        // `p[1] = p[0]`: the element's own slot, which the inner pass, keyed
+        // on the whole array, leaves alone.
+        if let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) {
+            let element = self.element_key(&left, source, None).or_else(|| {
+                // `*p = x` stores into `p[0]`.
+                let deref = crate::analyze::init_state::strip_arg_casts(&left);
+                (deref.kind() == "pointer_expression"
+                    && deref.child_by_field_name("operator").map(|o| o.kind()) == Some("*"))
+                .then(|| deref.child_by_field_name("argument"))
+                .flatten()
+                .and_then(|a| lvalue_of(&a, source))
+                .map(|a| LValue::Field(std::rc::Rc::new(self.element_base(&a)), "[0]".to_string()))
+            });
+            match element {
+                Some(element) => self.assign_element(element, &right, source, None),
+                None => self.store_refills_elements(&left, source),
+            }
+        }
         // Only now, with the right-hand side accounted for: `ptr =
         // realloc(ptr, n)` needs `old_ptr -> ptr` still in place while the
         // realloc tracking above marks the aliases of the OLD block
@@ -5813,6 +6382,385 @@ impl MemoryAnalyzer {
         for path in stale {
             self.forget_freed_path(&path);
         }
+        // An element of a rebound array (`p[1]` aliasing `p[0]`) aliases
+        // nothing any more, either way.
+        let element_inside = |path: &LValue| {
+            path.is_inside(lv) && matches!(path, LValue::Field(_, f) if f.starts_with('['))
+        };
+        self.aliases
+            .retain(|alias, target| !element_inside(alias) && !element_inside(target));
+    }
+
+    /// [`element_lvalue`] with the array resolved through the aliases: after
+    /// `q = p`, `q[0]` is `p[0]`.
+    fn element_key(&self, node: &Node, source: &str, index: Option<(&str, i64)>) -> Option<LValue> {
+        match element_lvalue(node, source, index)? {
+            LValue::Field(base, slot) => Some(LValue::Field(
+                std::rc::Rc::new(self.element_base(&base)),
+                slot,
+            )),
+            other => Some(other),
+        }
+    }
+
+    /// The array an element of `base` is a slot of: `base` followed through
+    /// the aliases, stopping at a link [`Self::element_cut`] marks.
+    fn element_base(&self, base: &LValue) -> LValue {
+        let mut at = base.clone();
+        for _ in 0..=self.aliases.len() {
+            if self.element_cut.contains(&at) {
+                break;
+            }
+            match self.aliases.get(&at) {
+                Some(next) if *next != at => at = next.clone(),
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// `pointer` was stepped (`p++`, `--p`): cut every alias link from it
+    /// and every link whose chain passes through it, so no element key
+    /// resolves across the step in either direction.
+    fn cut_element_links_of(&mut self, pointer: &LValue) {
+        if !self.aliases.contains_key(pointer) && !self.aliases.values().any(|t| t == pointer) {
+            return;
+        }
+        // Walk the links backwards from `pointer` once: every alias whose
+        // chain reaches it, found in time linear in the alias map.
+        let mut into: HashMap<&LValue, Vec<&LValue>> = HashMap::new();
+        for (alias, target) in &self.aliases {
+            if alias != target {
+                into.entry(target).or_default().push(alias);
+            }
+        }
+        let mut cut: HashSet<LValue> = HashSet::new();
+        if self.aliases.contains_key(pointer) {
+            cut.insert(pointer.clone());
+        }
+        let mut pending = vec![pointer];
+        while let Some(at) = pending.pop() {
+            for alias in into.get(at).into_iter().flatten() {
+                if cut.insert((*alias).clone()) {
+                    pending.push(alias);
+                }
+            }
+        }
+        self.element_cut.extend(cut);
+    }
+
+    /// Forget every element of `array` (and of anything inside it): its
+    /// freed state and the aliases to or from it. A store whose index is not
+    /// a constant, a call handed the array or an element's address, or the
+    /// array stepped (`p++`), may have refilled any of them.
+    fn forget_elements_of(&mut self, array: &LValue) {
+        let array = self.element_base(array);
+        let element_inside = |path: &LValue| {
+            matches!(path, LValue::Field(_, f) if f.starts_with('[')) && path.is_inside(&array)
+        };
+        let stale: Vec<LValue> = self
+            .freed_vars
+            .iter()
+            .chain(self.nullified_vars.iter())
+            .filter(|p| element_inside(p))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.forget_freed_path(&path);
+        }
+        self.aliases
+            .retain(|alias, target| !element_inside(alias) && !element_inside(target));
+    }
+
+    /// The array whose elements a store into `left` may refill without
+    /// naming one by a constant index: `p[i] = x` (any non-constant index)
+    /// refills some element of `p`.
+    fn store_refills_elements(&mut self, left: &Node, source: &str) {
+        let left = crate::analyze::init_state::strip_arg_casts(left);
+        if left.kind() != "subscript_expression" || element_lvalue(&left, source, None).is_some() {
+            return;
+        }
+        if let Some(array) = left
+            .child_by_field_name("argument")
+            .and_then(|b| lvalue_of(&b, source))
+        {
+            self.forget_elements_of(&array);
+        }
+    }
+
+    /// Every element-refilling store or call in `node`
+    /// ([`Self::store_refills_elements`], [`Self::call_refills_elements`]),
+    /// applied up front: a loop's merge with the path that skips it would
+    /// otherwise bring an element's freed state back.
+    fn forget_elements_refilled_in(&mut self, node: &Node, source: &str) {
+        let mut pending = vec![*node];
+        while let Some(n) = pending.pop() {
+            match n.kind() {
+                "assignment_expression" => {
+                    if let Some(left) = n.child_by_field_name("left") {
+                        self.store_refills_elements(&left, source);
+                    }
+                }
+                "call_expression" => self.call_refills_elements(&n, source),
+                "identifier" => self.object_macro_refills_elements(&n, source),
+                _ => {}
+            }
+            pending.extend(n.named_child_nodes());
+        }
+    }
+
+    /// A call handed an array (`refill(p)`, `memcpy(p, ...)`) or the address
+    /// of one of its elements or of the object holding it (`get(&p[0])`,
+    /// `memcpy(&s, ...)`) may store into any of its elements.
+    fn call_refills_elements(&mut self, call: &Node, source: &str) {
+        for arg in crate::analyze::macro_semantics::positional_args(call) {
+            let arg = crate::analyze::init_state::strip_arg_casts(&arg);
+            let target = match arg.kind() {
+                "identifier" | "field_expression" => Some(arg),
+                "pointer_expression"
+                    if arg.child_by_field_name("operator").map(|o| o.kind()) == Some("&") =>
+                {
+                    arg.child_by_field_name("argument").map(|a| {
+                        let a = crate::analyze::init_state::strip_arg_casts(&a);
+                        match a.kind() {
+                            "subscript_expression" => {
+                                a.child_by_field_name("argument").unwrap_or(a)
+                            }
+                            _ => a,
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(array) = target.and_then(|t| lvalue_of(&t, source)) {
+                self.forget_elements_of(&array);
+                if arg.kind() == "pointer_expression" {
+                    // `advance(&q)` may step `q` itself.
+                    self.cut_element_links_of(&array);
+                }
+            }
+        }
+        for stepped in self.macro_written_variables(call, source) {
+            self.forget_elements_of(&stepped);
+            self.cut_element_links_of(&stepped);
+        }
+    }
+
+    /// An object-like macro the file defines, wherever its name appears
+    /// (`ADVQ;`, `(void)ADVQ;`, `if (ADVQ)`, `c = TAKE;` under
+    /// `#define TAKE (*q++)`, a `for` increment), may step or refill
+    /// whatever it names in every build, through the macros its body uses.
+    fn object_macro_refills_elements(&mut self, identifier: &Node, source: &str) {
+        if !self.holds_element_state() {
+            // Nothing a step could cut or forget.
+            return;
+        }
+        let line = identifier.start_position().row + 1;
+        let name = get_node_text(identifier, source);
+        let macros = self.macro_write_table(source);
+        if !macros.is_macro_at(name, line) || in_preprocessor_condition(identifier) {
+            // No macro, or `#ifdef ADVQ`, `#if defined(ADVQ)`: a test, not
+            // an expansion.
+            return;
+        }
+        let stepped = match macros.object_names_in_every_build(name, line) {
+            MacroNames::NotMacro => return,
+            MacroNames::Writes(names) => names,
+            MacroNames::Unknown => {
+                // An expansion nested past what is followed may step any
+                // pointer: no element link survives it.
+                self.cut_every_element_link();
+                return;
+            }
+        };
+        for stepped in stepped {
+            let stepped = LValue::Var(stepped);
+            self.forget_elements_of(&stepped);
+            self.cut_element_links_of(&stepped);
+        }
+    }
+
+    /// Every pointer an alias names may have been stepped:
+    /// [`Self::forget_elements_of`] and [`Self::cut_element_links_of`] for
+    /// each of them, in one pass over the state rather than one per pointer.
+    fn cut_every_element_link(&mut self) {
+        let roots: HashSet<String> = self
+            .aliases
+            .iter()
+            .flat_map(|(alias, target)| [alias.root_var(), target.root_var()])
+            .map(str::to_string)
+            .collect();
+        let element_of_a_root = |path: &LValue| {
+            matches!(path, LValue::Field(_, f) if f.starts_with('['))
+                && roots.contains(path.root_var())
+        };
+        let stale: Vec<LValue> = self
+            .freed_vars
+            .iter()
+            .chain(self.nullified_vars.iter())
+            .filter(|p| element_of_a_root(p))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.forget_freed_path(&path);
+        }
+        self.element_cut.extend(self.aliases.keys().cloned());
+        self.aliases
+            .retain(|alias, target| !element_of_a_root(alias) && !element_of_a_root(target));
+    }
+
+    /// Whether the function holds anything a step could change: an alias
+    /// link, or an element's freed or nulled state.
+    fn holds_element_state(&self) -> bool {
+        fn has_element(path: &LValue) -> bool {
+            match path {
+                LValue::Var(_) => false,
+                LValue::Field(base, f) => f.starts_with('[') || has_element(base),
+            }
+        }
+        !self.aliases.is_empty()
+            || self
+                .freed_vars
+                .iter()
+                .chain(self.nullified_vars.iter())
+                .any(has_element)
+    }
+
+    /// The variables a function-like macro invocation may write in every
+    /// build: every variable in an argument each live definition writes
+    /// (`STEP(q)` under `#define STEP(x) ((x)++)`), or in any argument of a
+    /// macro whose definition is not in sight, and the variables each
+    /// definition's body names, through the macros it uses in turn
+    /// (`G_FREE()` under `#define G_FREE() ADV_Q()` and
+    /// `#define ADV_Q() (q++)` names `q`). Empty for anything that is not a
+    /// macro invocation.
+    fn macro_written_variables(&self, call: &Node, source: &str) -> Vec<LValue> {
+        let macros = self.macro_write_table(source);
+        let Some((name, writes)) = call
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "identifier")
+            .map(|f| get_node_text(&f, source))
+            .and_then(|name| macros.writes(name).map(|w| (name, w)))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let args = crate::analyze::macro_semantics::positional_args(call);
+        for (i, arg) in args.iter().enumerate() {
+            if writes
+                .as_ref()
+                .is_some_and(|known| !known.written_in_every_build.contains(&i))
+            {
+                continue;
+            }
+            let mut pending = vec![*arg];
+            while let Some(n) = pending.pop() {
+                if n.kind() == "identifier" {
+                    out.push(LValue::Var(get_node_text(&n, source).to_string()));
+                }
+                pending.extend(n.child_nodes());
+            }
+        }
+        if writes.is_some() {
+            let line = call.start_position().row + 1;
+            match macros.names_in_every_build(
+                name,
+                line,
+                &mut Vec::new(),
+                &mut MacroWalk::default(),
+            ) {
+                MacroNames::NotMacro => {}
+                MacroNames::Writes(names) => out.extend(names.into_iter().map(LValue::Var)),
+                MacroNames::Unknown => out.extend(
+                    self.aliases
+                        .iter()
+                        .flat_map(|(alias, target)| [alias, target])
+                        .map(|lv| LValue::Var(lv.root_var().to_string())),
+                ),
+            }
+        }
+        out
+    }
+
+    /// `p[J] = value`: the element holds a new pointer, so it is no longer
+    /// freed and nothing that aliased it refers to what it now holds. Copied
+    /// from another constant element or a variable (`p[1] = p[0]`, `p[1] =
+    /// q`), it aliases that pointer: freeing both is a double free.
+    fn assign_element(
+        &mut self,
+        element: LValue,
+        right: &Node,
+        source: &str,
+        index: Option<(&str, i64)>,
+    ) {
+        self.forget_freed_path(&element);
+        self.sever_aliases_of(&element);
+        self.rebind_forgets_paths_inside(&element);
+        let right = crate::analyze::init_state::strip_arg_casts(right);
+        let copied = match right.kind() {
+            "identifier" => Some(LValue::Var(get_node_text(&right, source).to_string())),
+            _ => self.element_key(&right, source, index),
+        };
+        if let Some(copied) = copied {
+            let canonical = resolve_canonical(&self.aliases, &copied);
+            if self.is_actually_freed(&canonical) {
+                self.freed_vars.insert(element.clone());
+            }
+            self.aliases.insert(element, canonical);
+        }
+    }
+
+    /// A `for` over constant bounds whose body only frees or assigns
+    /// elements indexed by the loop index (`for (k = 0; k < 2; k++)
+    /// free(p[k]);`), run once per index value: the walk reads the body
+    /// once, with the index unknown, and so tracks none of its elements.
+    fn summarise_element_loop(
+        &mut self,
+        node: &Node,
+        source: &str,
+        violations: &mut Vec<RuleViolation>,
+    ) {
+        let Some((name, values)) = constant_loop_indices(node, source) else {
+            return;
+        };
+        let Some(steps) = node
+            .child_by_field_name("body")
+            .and_then(|b| element_loop_steps(&b, &name, source))
+        else {
+            return;
+        };
+        for value in values {
+            let index = Some((name.as_str(), value));
+            for step in &steps {
+                self.apply_element_step(step, index, source, violations);
+            }
+        }
+    }
+
+    /// One [`ElementStep`] with the loop index bound to a value.
+    fn apply_element_step(
+        &mut self,
+        step: &ElementStep,
+        index: Option<(&str, i64)>,
+        source: &str,
+        violations: &mut Vec<RuleViolation>,
+    ) {
+        match step {
+            ElementStep::Free(call, arg) => {
+                if let Some(element) = self.element_key(arg, source, index) {
+                    let display = get_node_text(arg, source).to_string();
+                    self.mark_lvalue_freed(call, element, &display, source, violations);
+                }
+            }
+            ElementStep::Assign(expr, left) => {
+                if let (Some(element), Some(right)) = (
+                    self.element_key(left, source, index),
+                    expr.child_by_field_name("right"),
+                ) {
+                    self.assign_element(element, &right, source, index);
+                }
+            }
+        }
     }
 
     fn forget_freed_path(&mut self, lv: &LValue) {
@@ -5861,6 +6809,7 @@ impl MemoryAnalyzer {
             // LHS the path IS the root, so that case is unchanged.
             self.freed_vars.insert(left_lv.clone());
             self.aliases.insert(left_lv.clone(), right_var.clone());
+            self.element_cut.remove(left_lv);
         } else {
             // Reassigning the pointer to a live value overwrites any
             // prior dangling state: `free(p); p = newbuf;` and the
@@ -5876,6 +6825,7 @@ impl MemoryAnalyzer {
             if right.kind() == "identifier" && left.kind() == "identifier" {
                 // Track a fresh pointer-to-pointer alias.
                 self.aliases.insert(left_var.clone(), right_var.clone());
+                self.element_cut.remove(left_var);
             }
         }
         // Either way the assigned location now holds a different pointer,
@@ -5916,7 +6866,12 @@ impl MemoryAnalyzer {
     /// declarators are cleared here.
     fn process_plain_declarators(&mut self, node: &Node, source: &str) {
         for child in node.child_nodes() {
-            if !matches!(child.kind(), "identifier" | "pointer_declarator") {
+            // `buf_t parts[2];`: an array of a pointer typedef, whose
+            // elements are tracked.
+            if !matches!(
+                child.kind(),
+                "identifier" | "pointer_declarator" | "array_declarator"
+            ) {
                 continue;
             }
             let name = self.extract_declarator_name(&child, source);
@@ -6014,6 +6969,7 @@ impl MemoryAnalyzer {
             if value.kind() == "identifier" {
                 let right_var = LValue::Var(get_node_text(&value, source).to_string());
                 self.aliases.insert(left_var.clone(), right_var.clone());
+                self.element_cut.remove(&left_var);
                 // If source is freed, the new variable is also freed
                 if self.is_freed(&right_var) {
                     self.freed_vars.insert(left_var);
