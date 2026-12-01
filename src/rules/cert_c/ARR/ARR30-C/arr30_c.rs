@@ -46,8 +46,8 @@ use crate::analyze::buffer_size::{self, BufferInfo, BufferSize};
 use crate::analyze::cfg::{BlockId, FunctionCfg};
 use crate::analyze::const_eval::{self, VarRangeMap};
 use crate::analyze::context::{
-    array_typedefs_in_reach, ArrayTypedefsByFile, IncludeClosure, ProjectContext, TypedefLayer,
-    TypedefSize,
+    array_typedefs_in_reach, ArrayTypedef, ArrayTypedefsByFile, IncludeClosure, ProjectContext,
+    TypedefLayer, TypedefSize,
 };
 use crate::analyze::dataflow::{
     compute_reaching_definitions, Definition, DefinitionKind, ReachingDefs,
@@ -344,11 +344,13 @@ pub struct Arr30C {
     file_path: RefCell<Option<std::path::PathBuf>>,
     include_closure: RefCell<Option<Option<IncludeClosure>>>,
     /// The array typedefs of the project's files
-    /// (`ProjectContext::array_typedefs_by_file`), and per typedef name the
-    /// layers its definitions in this file's headers agree on, looked up
-    /// once per file ([`Self::header_typedef_layers`]).
+    /// (`ProjectContext::array_typedefs_by_file`), and per typedef name its
+    /// definitions in this file's headers, looked up once per file
+    /// ([`Self::header_typedef_definitions`]). Only the lookup is kept: the
+    /// layers it gives depend on the macro constants a caller resolves a
+    /// named size with.
     array_typedefs_by_file: RefCell<Arc<ArrayTypedefsByFile>>,
-    header_typedef_layers: RefCell<HashMap<String, Option<Vec<TypeLayer>>>>,
+    header_typedef_definitions: RefCell<HashMap<String, Option<Rc<Vec<ArrayTypedef>>>>>,
     /// Per function: the writes to the objects its subscripts name and the
     /// definitions reaching each block over its CFG. Cleared per file.
     function_reach_cache: RefCell<FunctionReachCache>,
@@ -613,7 +615,7 @@ impl CertRule for Arr30C {
     fn set_file_path(&self, path: &std::path::Path) {
         *self.file_path.borrow_mut() = Some(path.to_path_buf());
         *self.include_closure.borrow_mut() = None;
-        self.header_typedef_layers.borrow_mut().clear();
+        self.header_typedef_definitions.borrow_mut().clear();
         self.header_typedefs.borrow_mut().set_file(path);
     }
 
@@ -731,7 +733,7 @@ impl Arr30C {
             file_path: RefCell::default(),
             include_closure: RefCell::default(),
             array_typedefs_by_file: RefCell::default(),
-            header_typedef_layers: RefCell::default(),
+            header_typedef_definitions: RefCell::default(),
             function_reach_cache: RefCell::default(),
             index_test_site_cache: RefCell::default(),
             static_macros: RefCell::new(HashSet::new()),
@@ -11517,19 +11519,32 @@ impl Arr30C {
     /// which this file sees one it cannot tell). Each array's line is left
     /// 0 for the caller to place. `None` when the file's include closure is
     /// unknown, no header in it defines the name, or none of its
-    /// definitions is an array. Memoized per file.
+    /// definitions is an array.
     fn header_typedef_layers(
         &self,
         name: &str,
         macros: &HashMap<String, i64>,
     ) -> Option<Vec<TypeLayer>> {
-        if let Some(known) = self.header_typedef_layers.borrow().get(name) {
+        self.find_header_typedef_layers(name, macros, 0)
+            .filter(|layers| layers.iter().any(|l| matches!(l, TypeLayer::Array(..))))
+    }
+
+    /// The definitions of the typedef `name` in the headers this file
+    /// reaches ([`array_typedefs_in_reach`]), looked up once per file.
+    fn header_typedef_definitions(&self, name: &str) -> Option<Rc<Vec<ArrayTypedef>>> {
+        if let Some(known) = self.header_typedef_definitions.borrow().get(name) {
             return known.clone();
         }
-        let found = self
-            .find_header_typedef_layers(name, macros, 0)
-            .filter(|layers| layers.iter().any(|l| matches!(l, TypeLayer::Array(..))));
-        self.header_typedef_layers
+        let found = self.include_closure().and_then(|closure| {
+            let file = self
+                .file_path
+                .borrow()
+                .as_deref()
+                .map(crate::analyze::compile_commands::real_path)?;
+            array_typedefs_in_reach(&self.array_typedefs_by_file.borrow(), &file, &closure, name)
+                .map(Rc::new)
+        });
+        self.header_typedef_definitions
             .borrow_mut()
             .insert(name.to_string(), found.clone());
         found
@@ -11546,16 +11561,9 @@ impl Arr30C {
         if depth > 16 {
             return None;
         }
-        let closure = self.include_closure()?;
-        let file = self
-            .file_path
-            .borrow()
-            .as_deref()
-            .map(crate::analyze::compile_commands::real_path)?;
-        let definitions =
-            array_typedefs_in_reach(&self.array_typedefs_by_file.borrow(), &file, &closure, name)?;
+        let definitions = self.header_typedef_definitions(name)?;
         let mut agreed: Option<Vec<TypeLayer>> = None;
-        for definition in definitions {
+        for definition in definitions.iter() {
             let mut layers: Vec<TypeLayer> = definition
                 .layers
                 .iter()

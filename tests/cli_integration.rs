@@ -5318,12 +5318,25 @@ fn arr30_rows_of_an_included_header_array_typedef_are_checked() {
 }
 
 /// No row is reported where the header's typedef is indexed in bounds,
-/// where its arms give the row two lengths, where a block's typedef hides
-/// it, or where the typedef is in a header the file does not include.
+/// where a block's typedef hides it, or where the typedef is in a header
+/// the file does not include.
 #[test]
 fn arr30_header_array_typedef_rows_in_bounds_or_out_of_reach_are_clean() {
     let project = fixtures().join("crossfile_arr30_header_typedef");
     assert!(arr30_findings(&project, "clean.c").is_empty());
+}
+
+/// A recall limit, pinned so that a change to it is seen: where the
+/// header's arms give a typedef's rows two lengths, an index past the
+/// shorter row is out of bounds in a configuration that compiles that arm,
+/// and so a finding (ADR-0010, Decision 1). ARR30-C gives the typedef rows
+/// only when every definition in reach agrees, and so misses it. Reporting
+/// it would take the row from the arm whose configuration is out of
+/// bounds, never a length that combines arms (Decision 4).
+#[test]
+fn arr30_header_array_typedef_rows_that_arms_disagree_on_are_a_recall_limit() {
+    let project = fixtures().join("crossfile_arr30_header_typedef");
+    assert!(arr30_findings(&project, "arms.c").is_empty());
 }
 
 #[test]

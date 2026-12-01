@@ -8833,13 +8833,15 @@ fn typedef_declarator_layers(
             let inner = declarator.child_by_field_name("declarator")?;
             let (name, mut layers) = typedef_declarator_layers(&inner, source)?;
             let size = match declarator.child_by_field_name("size") {
-                Some(n) if n.kind() == "number_literal" => get_node_text(&n, source)
-                    .parse::<u64>()
-                    .map_or(TypedefSize::Unread, TypedefSize::Static),
                 Some(n) if n.kind() == "identifier" => {
                     TypedefSize::Name(get_node_text(&n, source).to_string())
                 }
-                _ => TypedefSize::Unread,
+                // A size of literals alone, read as C reads them: `010` is
+                // eight and `0x8 / 4u` two.
+                Some(n) => crate::analyze::const_eval::literal_constant_value(&n, source)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .map_or(TypedefSize::Unread, TypedefSize::Static),
+                None => TypedefSize::Unread,
             };
             layers.push(TypedefLayer::Array(size));
             Some((name, layers))
@@ -11240,6 +11242,9 @@ mod tests {
              typedef M Alias;\n\
              typedef long scalar_t;\n\
              typedef int (*fn_t)(int);\n\
+             typedef int Octal[010];\n\
+             typedef int Hex[0x8 / 4u];\n\
+             typedef int Sum[N + 1];\n\
              #if 0\n\
              typedef int Dead[2][2];\n\
              #endif\n\
@@ -11274,6 +11279,11 @@ mod tests {
         assert_eq!(found["Ms"][0].through.as_deref(), Some("M"));
         assert_eq!(found["Alias"][0].layers, []);
         assert_eq!(found["Arms"].len(), 2);
+        // A size of literals is read as C reads them; one with a name in an
+        // expression is not read.
+        assert_eq!(found["Octal"][0].layers, [array(TypedefSize::Static(8))]);
+        assert_eq!(found["Hex"][0].layers, [array(TypedefSize::Static(2))]);
+        assert_eq!(found["Sum"][0].layers, [array(TypedefSize::Unread)]);
         for absent in ["scalar_t", "fn_t", "Dead", "Local"] {
             assert!(!found.contains_key(absent), "{absent}");
         }

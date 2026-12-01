@@ -10,13 +10,6 @@ void in_bounds(void)
     p[4][1][7] = 1;
 }
 
-/* The arms give the rows 16 or 8: this file cannot tell which it has. */
-void arms(void)
-{
-    Arms x;
-    x[0][9] = 1;
-}
-
 /* The block's own typedef hides the header's. */
 void hidden(void)
 {

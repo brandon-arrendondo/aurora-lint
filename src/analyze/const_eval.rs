@@ -5632,6 +5632,18 @@ pub fn integer_literal_value(node: &Node, source: &str) -> Option<i64> {
     }
 }
 
+/// The value of an integer constant expression built from integer literals
+/// and character constants alone (`010`, `0x8`, `0x8 / 4u`, `'a'`), read as
+/// C reads them: octal, hexadecimal and binary prefixes and any suffix.
+/// `None` for one holding a name, a call, a cast or a floating literal, whose
+/// value depends on more than its text.
+pub fn literal_constant_value(node: &Node, source: &str) -> Option<i64> {
+    if !is_integer_constant_expression(node, source) {
+        return None;
+    }
+    try_evaluate_expr(node, source, &MacroConstantMap::new())
+}
+
 /// Whether `node` is built from integer literals and character constants
 /// alone, through operators and parentheses: no name, call, member, cast or
 /// floating literal, any of which may hold a value that is not an integer.

@@ -737,15 +737,16 @@ pub enum TypedefLayer {
     Pointer,
 }
 
-/// An array size as an [`ArrayTypedef`] records it: a decimal integer
-/// literal's value, a name (a macro or an enumerator, for the reader to
-/// resolve with its own constants), or neither (`[]`, `[N + 1]`), which is
-/// no size the reader takes.
+/// An array size as an [`ArrayTypedef`] records it: the value of a size
+/// built from integer literals alone (`8`, `010`, `0x8 / 4u`), a name (a
+/// macro or an enumerator, for the reader to resolve with its own
+/// constants), or neither (`[]`, `[N + 1]`), which is no size the reader
+/// takes.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum TypedefSize {
-    /// A decimal integer literal's value.
+    /// The value of a size of integer literals alone.
     Static(u64),
     /// A name, resolved by the reader.
     Name(String),
