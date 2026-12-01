@@ -5336,7 +5336,7 @@ impl Arr30C {
         // computed.
         if Self::in_unevaluated_operand(node)
             && !Self::yields_variable_length_array(node, source, buffers)
-            && !Self::sizes_sizeof_type(node)
+            && !Self::sizes_sizeof_type(node, source, buffers)
         {
             return violations;
         }
@@ -11648,20 +11648,26 @@ impl Arr30C {
     /// an integer constant expression, so an array size it is part of
     /// makes the type a variable length array, and `sizeof` evaluates that
     /// size (C11 6.5.3.4p2); the `sizeof` itself is then a value like any
-    /// other, evaluated only where its own context is. So the walk goes on
-    /// past such a `sizeof`, and stops with `false` at an operand that is
-    /// never evaluated: the expression operand of a `sizeof`, any operand
-    /// of `_Alignof`, and the controlling expression of `_Generic`
+    /// other, evaluated only where its own context is. An expression operand
+    /// of variable length array type is evaluated too, and with it the size
+    /// in a cast inside it (`sizeof(*(int (*)[z[0][5]])p)`,
+    /// [`Self::has_variable_length_array_type`]). So the walk goes on past
+    /// such a `sizeof`, and stops with `false` at an operand that is never
+    /// evaluated: any other expression operand of a `sizeof`, any operand of
+    /// `_Alignof`, and the controlling expression of `_Generic`
     /// (`_Alignof(int[sizeof(int[z[0][5]])])`,
     /// `sizeof(int[_Generic(z[0][5], int: 1, default: 2)])`).
-    fn sizes_sizeof_type(node: &Node) -> bool {
+    fn sizes_sizeof_type(node: &Node, source: &str, buffers: &HashMap<String, BufferInfo>) -> bool {
         let mut through_type = false;
         let mut crossed_sizeof = false;
         let mut child = *node;
         while let Some(parent) = child.parent() {
             match parent.kind() {
                 "sizeof_expression" => {
-                    if !(through_type && child.kind() == "type_descriptor") {
+                    let sized_type = through_type && child.kind() == "type_descriptor";
+                    let evaluated_operand = child.kind() != "type_descriptor"
+                        && Self::has_variable_length_array_type(&child, source, buffers);
+                    if !sized_type && !evaluated_operand {
                         return false;
                     }
                     crossed_sizeof = true;
@@ -11686,6 +11692,92 @@ impl Arr30C {
             child = parent;
         }
         crossed_sizeof
+    }
+
+    /// Whether the expression `operand` has a variable length array type,
+    /// which makes `sizeof` evaluate it (C11 6.5.3.4p2): a subscript of a
+    /// declared variable length array that leaves one
+    /// ([`Self::yields_variable_length_array`]), or one dereference or
+    /// subscript of a cast to a pointer to an array whose size is not a
+    /// constant, `*(int (*)[n])p` and `((int (*)[n])p)[0]`. A size counts as
+    /// not constant only on evidence: a subscript, never an integer constant
+    /// expression, or a name that resolves to an object's declaration. A
+    /// name that may be a macro or an enumerator is no evidence, so
+    /// `sizeof(*(int (*)[N])p)` stays unevaluated.
+    fn has_variable_length_array_type(
+        operand: &Node,
+        source: &str,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> bool {
+        fn peel<'t>(mut n: Node<'t>) -> Node<'t> {
+            while n.kind() == "parenthesized_expression"
+                && Arr30C::dereferenced_operand(&n).is_none()
+            {
+                match n.named_child(0) {
+                    Some(inner) => n = inner,
+                    None => break,
+                }
+            }
+            n
+        }
+        let operand = peel(*operand);
+        if operand.kind() == "subscript_expression"
+            && Self::yields_variable_length_array(&operand, source, buffers)
+        {
+            return true;
+        }
+        // `(*e)` is a dereference the peel above kept.
+        let operand = match Self::dereferenced_operand(&operand) {
+            Some(_) => operand.named_child(0).unwrap_or(operand),
+            None => operand,
+        };
+        let pointer = match operand.kind() {
+            "subscript_expression" => operand.child(0),
+            "pointer_expression"
+                if operand
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "*") =>
+            {
+                operand.child_by_field_name("argument")
+            }
+            _ => None,
+        };
+        let Some(cast) = pointer.map(peel).filter(|p| p.kind() == "cast_expression") else {
+            return false;
+        };
+        let Some(array) = cast
+            .child_by_field_name("type")
+            .and_then(|t| t.child_by_field_name("declarator"))
+            .filter(|d| d.kind() == "abstract_array_declarator")
+        else {
+            return false;
+        };
+        // `(*)` alone inside the array: a pointer to the array, and no more.
+        let mut inner = array.child_by_field_name("declarator");
+        while let Some(d) = inner.filter(|d| d.kind() == "abstract_parenthesized_declarator") {
+            inner = d.named_child(0);
+        }
+        let pointer_to_array = inner.is_some_and(|d| {
+            d.kind() == "abstract_pointer_declarator"
+                && d.child_by_field_name("declarator").is_none()
+        });
+        pointer_to_array
+            && array.child_by_field_name("size").is_some_and(|size| {
+                std::iter::once(size)
+                    .chain(query::find_descendants_of_kind(
+                        size,
+                        "subscript_expression",
+                    ))
+                    .chain(query::find_descendants_of_kind(size, "identifier"))
+                    .any(|n| match n.kind() {
+                        "subscript_expression" => true,
+                        "identifier" => {
+                            resolve_identifier_declarator(&n, get_node_text(&n, source), source)
+                                .is_some()
+                        }
+                        _ => false,
+                    })
+            })
     }
 
     /// Whether the subscript `node` yields a variable length array: some
