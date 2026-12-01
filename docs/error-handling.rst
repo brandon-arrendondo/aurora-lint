@@ -220,6 +220,18 @@ whose other builds it did not check:
 
     Warning: INT31-C checked at most 16 builds of `widen_all` in src/win.c; conversions of T9 were not checked in the others
 
+INT31-C also follows at most 8 sets of conditions on the ``#include`` lines
+that reach one header from a file; a header reached only past them is not
+read there. It tries at most 64 builds of one type name against the later
+conditional ``#define`` and ``#undef`` lines of that name, and past that it
+reads the definition as in force, which keeps the finding. Each warning
+names the file:
+
+.. code-block:: text
+
+    Warning: INT31-C followed at most 8 sets of conditions on the `#include`s reaching one header from src/win.c; a header reached only past them was not read there
+    Warning: INT31-C tried at most 64 builds of `DWORD` against its later conditional `#define`s and `#undef`s in src/win.c; a definition past them was read as in force
+
 Stopping early is never treated as "nothing found". An analysis that is cut
 short has not shown that the code is safe, so treating it as safe would be
 unsound. That is why a bound is reported exactly like a crash.

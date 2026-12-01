@@ -12853,7 +12853,12 @@ fn int31_header_condition_findings(file: &str, extra: &[&str]) -> Vec<(u64, bool
 /// line does. A header's own `#include "cfg.h"` names the cfg.h beside it,
 /// not the a/cfg.h it includes only under `#ifdef Y`. A later `#define` or
 /// `#undef` of a name in a conditional arm, the header's or the file's own,
-/// ends the earlier `#define` in every build that takes the arm.
+/// ends the earlier `#define` in every build that takes the arm, and so does
+/// a header taken in below the file's `#define` that `#define`s or
+/// `#undef`s the name, in every build that takes in the header. One under a
+/// condition nothing reads leaves the definition unsure, as does an
+/// `#include` under one: neither gives a finding. Overrides that leave one
+/// way out are tried first, so many of them still give an exact answer.
 #[test]
 fn int31_reads_a_headers_own_conditions() {
     assert_eq!(int31_header_condition_findings("sock.c", &[]), [(6, true)]);
@@ -12870,6 +12875,26 @@ fn int31_reads_a_headers_own_conditions() {
         [(7, true)]
     );
     assert_eq!(int31_header_condition_findings("over.c", &[]), [(6, true)]);
+    for silent in [
+        "later/always.c",
+        "later/undef.c",
+        "later/cond/f.c",
+        "later/unread_include.c",
+        "later/unread_override.c",
+    ] {
+        assert!(
+            int31_header_condition_findings(silent, &[]).is_empty(),
+            "{silent}"
+        );
+    }
+    assert_eq!(
+        int31_header_condition_findings("later/under_c.c", &[]),
+        [(10, false), (12, true)]
+    );
+    assert_eq!(
+        int31_header_condition_findings("later/forced.c", &[]),
+        [(66, true)]
+    );
     let project = fixtures().join("int31_header_conditions");
     let search = project.join("spell/inc/sub");
     let search = ["-I", search.to_str().unwrap()];

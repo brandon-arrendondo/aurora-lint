@@ -568,7 +568,8 @@ pub fn reads_as_type_name(body: &str) -> bool {
 pub struct MacroLeftInForce {
     /// Every replacement list in force, each once, sorted, with an empty
     /// string for one that does not read as a type
-    /// ([`reads_as_type_name`]).
+    /// ([`reads_as_type_name`]). None for a name the file only `#undef`s or
+    /// defines function-like.
     pub bodies: Vec<String>,
     /// Whether some build leaves the file with none of its definitions of
     /// the name applying, so what the name was before the file stands.
@@ -590,13 +591,13 @@ pub struct MacroLeftInForce {
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DefinedUnder {
     /// The macro states the `#define`'s arms fix
-    /// ([`crate::analyze::dead_regions::arm_assumptions`]).
+    /// ([`crate::analyze::dead_regions::marked_arm_assumptions`]).
     pub arms: Vec<(String, bool)>,
     /// For each later `#define` or `#undef` of the name in a conditional
-    /// arm that fixes some state, the states it fixes: a build keeps this
-    /// definition only where, for each, one of them does not hold. One in
-    /// arms nothing reads is not listed, so it does not end the definition
-    /// in any build.
+    /// arm, the states it fixes: a build keeps this definition only where,
+    /// for each, one of them does not hold. One in arms nothing reads
+    /// carries `UNREAD_CONDITION` alone, and a reader takes it as ending the
+    /// definition in every build.
     pub overridden_under: Vec<Vec<(String, bool)>>,
 }
 
@@ -611,7 +612,9 @@ pub struct NameDirective {
     /// `None` for a function-like `#define` or an `#undef`.
     pub body: Option<String>,
     /// The macro states its arms fix
-    /// ([`crate::analyze::dead_regions::arm_assumptions`]).
+    /// ([`crate::analyze::dead_regions::marked_arm_assumptions`]): empty
+    /// only where every build compiles it, and `UNREAD_CONDITION` alone
+    /// under a conditional nothing reads.
     pub arms: Vec<(String, bool)>,
 }
 
@@ -664,7 +667,7 @@ pub fn name_directives(
             byte: node.start_byte(),
             line: node.start_position().row + 1,
             body,
-            arms: crate::analyze::dead_regions::arm_assumptions(&node, source),
+            arms: crate::analyze::dead_regions::marked_arm_assumptions(&node, source),
         });
     }
     for directives in out.values_mut() {
@@ -676,8 +679,10 @@ pub fn name_directives(
 /// The names `source` leaves defined, at its end, by an object-like
 /// `#define` in a live arm whose body reads as a type ([`MacroLeftInForce`]),
 /// for reading a type name a header defines as a macro in the files that
-/// include it. A name the file `#undef`s again, or defines only as
-/// something other than a type (an include guard, `#define WORD 16`), is
+/// include it, and the names it `#undef`s or defines function-like
+/// without leaving a type, with no body, as a header taking these in ends
+/// a definition above its `#include`. A name the file defines only as
+/// something other than a type (an include guard, `#define WORD 16`) is
 /// left out.
 ///
 /// `root` is `source`'s syntax tree, for the arms each `#define` sits in
@@ -686,65 +691,77 @@ pub fn type_macros_left_in_force(
     root: &tree_sitter::Node,
     source: &str,
 ) -> HashMap<String, MacroLeftInForce> {
-    if !source.contains("define") {
+    if !source.contains("define") && !source.contains("undef") {
         return HashMap::new();
     }
     let timeline = ObjectMacroTimeline::of(source);
     let directives = name_directives(root, source);
-    timeline
-        .names()
-        .filter_map(|name| {
-            let in_force = timeline.in_force(name, usize::MAX);
-            if !in_force.bodies.iter().any(|b| reads_as_type_name(b)) {
-                return None;
-            }
-            let bodies: Vec<String> = in_force
-                .bodies
-                .iter()
-                .map(|b| {
-                    if reads_as_type_name(b) {
-                        b.trim().to_string()
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect();
-            let of_name = directives.get(name).map(Vec::as_slice).unwrap_or_default();
-            let conditions = bodies
-                .iter()
-                .filter(|b| !b.is_empty())
-                .filter_map(|body: &String| {
-                    let spelled = body.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let sites: Vec<DefinedUnder> = of_name
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, d)| d.body.as_deref() == Some(spelled.as_str()))
-                        .map(|(i, d)| DefinedUnder {
-                            arms: d.arms.clone(),
-                            overridden_under: of_name[i + 1..]
-                                .iter()
-                                .filter(|later| !later.arms.is_empty())
-                                .map(|later| later.arms.clone())
-                                .collect(),
-                        })
-                        .collect();
-                    (!sites.is_empty()
-                        && sites
-                            .iter()
-                            .all(|s| !s.arms.is_empty() || !s.overridden_under.is_empty()))
-                    .then(|| (body.clone(), sites))
-                })
-                .collect();
-            Some((
+    let mut out: HashMap<String, MacroLeftInForce> = directives
+        .iter()
+        .filter(|(_, of_name)| of_name.iter().any(|d| d.body.is_none()))
+        .map(|(name, _)| {
+            (
                 name.clone(),
                 MacroLeftInForce {
-                    bodies,
-                    inherits: in_force.inherits,
-                    conditions,
+                    bodies: Vec::new(),
+                    inherits: true,
+                    conditions: std::collections::BTreeMap::new(),
                 },
-            ))
+            )
         })
-        .collect()
+        .collect();
+    out.extend(timeline.names().filter_map(|name| {
+        let in_force = timeline.in_force(name, usize::MAX);
+        if !in_force.bodies.iter().any(|b| reads_as_type_name(b)) {
+            return None;
+        }
+        let bodies: Vec<String> = in_force
+            .bodies
+            .iter()
+            .map(|b| {
+                if reads_as_type_name(b) {
+                    b.trim().to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        let of_name = directives.get(name).map(Vec::as_slice).unwrap_or_default();
+        let conditions = bodies
+            .iter()
+            .filter(|b| !b.is_empty())
+            .filter_map(|body: &String| {
+                let spelled = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let sites: Vec<DefinedUnder> = of_name
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.body.as_deref() == Some(spelled.as_str()))
+                    .map(|(i, d)| DefinedUnder {
+                        arms: d.arms.clone(),
+                        overridden_under: of_name[i + 1..]
+                            .iter()
+                            .filter(|later| !later.arms.is_empty())
+                            .map(|later| later.arms.clone())
+                            .collect(),
+                    })
+                    .collect();
+                (!sites.is_empty()
+                    && sites
+                        .iter()
+                        .all(|s| !s.arms.is_empty() || !s.overridden_under.is_empty()))
+                .then(|| (body.clone(), sites))
+            })
+            .collect();
+        Some((
+            name.clone(),
+            MacroLeftInForce {
+                bodies,
+                inherits: in_force.inherits,
+                conditions,
+            },
+        ))
+    }));
+    out
 }
 
 /// What [`ObjectMacroTimeline::in_force`] finds for one name.

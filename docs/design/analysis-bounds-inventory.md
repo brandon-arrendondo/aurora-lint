@@ -211,6 +211,20 @@ is checked in the first 16 only. The scan names the file, the function and
 the type names left out as a warning (`containment::bound_reached`), and the
 findings it made stand.
 
+Two more INT31-C bounds are reported the same way, each once per file:
+
+- `MAX_PATH_CONDITIONS` = 8: the sets of macro states kept per header for
+  the `#include` paths reaching it from one file, after a set another one
+  covers is dropped. A path past them is not followed, so a header it alone
+  reaches is not read there, which can drop a finding or a build. The
+  warning is given only when no unconditional path reached the header in
+  the end.
+- `MAX_OVERRIDE_CHOICES` = 64: the builds tried for one definition and use
+  against the later conditional `#define`s and `#undef`s of the name.
+  Overrides leaving one way out are tried first, so only overrides that
+  leave a build a choice use it up. Past it the definition is read as in
+  force, which keeps its finding.
+
 Two rules slice text by byte offset and can panic on non-ASCII source:
 FIO17-C's 200-character window and ARR00-C's 50-character lookback. Under
 ADR-0017 that is now a reported rule failure, and each is a bug to fix.
