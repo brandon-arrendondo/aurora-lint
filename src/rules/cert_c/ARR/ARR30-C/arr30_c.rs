@@ -10787,7 +10787,14 @@ impl Arr30C {
                 // own local declarations back on, so a real local buffer
                 // that happens to shadow a parameter name (rare, but valid
                 // C) is still tracked correctly.
-                for param_name in collect_param_names(node, source) {
+                // An old-style definition names its parameters in an
+                // identifier list, `void f(grid) int grid[][4]; {...}`.
+                let old_style =
+                    crate::utility::cert_c::ast_utils::old_style_parameter_names(node, source);
+                for param_name in collect_param_names(node, source)
+                    .into_iter()
+                    .chain(old_style.iter().map(|name| name.to_string()))
+                {
                     let rows = Self::dimension_key(&param_name, 1);
                     local_buffers.retain(|key, _| key != &param_name && !key.starts_with(&rows));
                 }
@@ -10809,6 +10816,21 @@ impl Arr30C {
                                 macro_constants,
                             );
                         }
+                    }
+                }
+                // An old-style definition declares them in the list before
+                // its body, and an array there is adjusted the same way
+                // (C11 6.9.1p10).
+                if !old_style.is_empty() {
+                    for declaration in
+                        crate::utility::cert_c::ast_utils::old_style_parameter_declarations(node)
+                    {
+                        self.extract_multidimensional_buffers(
+                            &declaration,
+                            source,
+                            &mut local_buffers,
+                            macro_constants,
+                        );
                     }
                 }
                 if let Some(body) = node.child_by_field_name("body") {

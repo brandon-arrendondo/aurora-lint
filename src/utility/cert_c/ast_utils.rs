@@ -599,9 +599,13 @@ impl<'a> Binders<'a> {
 }
 
 /// One function's parameters: the `(name, type)` pairs
-/// [`get_function_parameters`] reads, and its `parameter_declaration`s.
+/// [`resolver_parameters`] reads, and its `parameter_declaration`s, then the
+/// declarations of an old-style definition's declaration list.
 struct FunctionParameters<'a> {
     listed: Option<Vec<(String, String)>>,
+    /// The names an old-style definition's identifier list gives its
+    /// parameters, which alone its declaration list binds.
+    old_style: Vec<String>,
     /// Each name's first pair in `listed`, once asked of twice.
     asked: std::cell::Cell<bool>,
     first: std::cell::OnceCell<HashMap<String, usize>>,
@@ -616,19 +620,24 @@ impl<'a> FunctionParameters<'a> {
                 params
                     .child_nodes()
                     .filter(|p| p.kind() == "parameter_declaration")
+                    .chain(old_style_parameter_declarations(function))
                     .collect()
             })
             .unwrap_or_default();
         Self {
-            listed: get_function_parameters(function, source),
+            listed: resolver_parameters(function, source),
+            old_style: old_style_parameter_names(function, source)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             asked: std::cell::Cell::new(false),
             first: std::cell::OnceCell::new(),
             declarations: Binders::new(declarations),
         }
     }
 
-    /// The type of the first parameter [`get_function_parameters`] lists
-    /// under `name`.
+    /// The type of the first parameter [`resolver_parameters`] lists under
+    /// `name`.
     fn type_of(&self, name: &str) -> Option<&str> {
         let listed = self.listed.as_ref()?;
         let index = if self.asked.replace(true) {
@@ -650,13 +659,15 @@ impl<'a> FunctionParameters<'a> {
         Some(&listed[index].1)
     }
 
-    /// The `parameter_declaration` binding `name`, as
-    /// [`find_parameter_declaration`] finds it.
+    /// The declaration binding `name`, as [`resolver_parameter_declaration`]
+    /// finds it.
     fn declaration(&self, name: &str, source: &str) -> Option<Node<'a>> {
+        let old_style = self.old_style.iter().any(|n| n == name);
         self.declarations
             .may_bind(name, source)
             .iter()
             .copied()
+            .filter(|p| p.kind() == "parameter_declaration" || old_style)
             .find(|p| declaration_declarator_for(p, name, source).is_some())
     }
 }
@@ -2104,7 +2115,7 @@ pub fn typedef_definition_in_scope<'a>(
                 }
             }
             "function_definition" => {
-                let is_parameter = get_function_parameters(&scope, source)
+                let is_parameter = resolver_parameters(&scope, source)
                     .is_some_and(|params| params.iter().any(|(n, _)| n == name));
                 if is_parameter {
                     return None;
@@ -2518,7 +2529,7 @@ fn resolve_identifier_declarator_climbing<'a>(
         IdentifierBinding::Local(decl) | IdentifierBinding::Global(decl) => decl,
         IdentifierBinding::Parameter(_) => {
             let func = find_containing_function(ident_node)?;
-            find_parameter_declaration(&func, name, source)?
+            resolver_parameter_declaration(&func, name, source)?
         }
     };
     let declarator = declaration_declarator_for(&decl, name, source)?;
@@ -2795,7 +2806,7 @@ fn resolve_identifier_binding_climbing<'a>(
         return Some(IdentifierBinding::Local(decl));
     }
     if let Some(func) = find_containing_function(ident_node) {
-        if let Some(params) = get_function_parameters(&func, source) {
+        if let Some(params) = resolver_parameters(&func, source) {
             if let Some((_, ptype)) = params.iter().find(|(n, _)| n == name) {
                 return Some(IdentifierBinding::Parameter(ptype.clone()));
             }
@@ -3561,6 +3572,85 @@ pub fn get_function_parameters(
 ) -> Option<Vec<(String, String)>> {
     let declarator = own_function_declarator(function_node)?;
     extract_parameters(&declarator, source)
+}
+
+/// The names an old-style (K&R) definition's identifier list gives its
+/// parameters, `a` and `b` in `int f(a, b) int a; char *b; { ... }`, in
+/// order. Empty for a prototype-style definition.
+pub fn old_style_parameter_names<'a>(function_node: &Node<'a>, source: &'a str) -> Vec<&'a str> {
+    own_function_declarator(function_node)
+        .and_then(|d| d.child_by_field_name("parameters"))
+        .map(|params| {
+            params
+                .named_child_nodes()
+                .filter(|p| p.kind() == "identifier")
+                .map(|p| get_node_text(&p, source))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The declarations of an old-style definition's declaration list, the
+/// ones between its declarator and its body (`int a; char *b;` in
+/// `int f(a, b) int a; char *b; { ... }`), which declare the parameters its
+/// identifier list names (C11 6.9.1p6). tree-sitter-c makes them children of
+/// the `function_definition`, outside every block, so a lookup through the
+/// blocks around a use never meets them. Empty for any other definition.
+pub fn old_style_parameter_declarations<'a>(function_node: &Node<'a>) -> Vec<Node<'a>> {
+    if function_node.kind() != "function_definition" {
+        return Vec::new();
+    }
+    function_node
+        .named_child_nodes()
+        .filter(|c| c.kind() == "declaration")
+        .collect()
+}
+
+/// The `(name, type)` pairs the resolver binds parameters with:
+/// [`get_function_parameters`], and for an old-style definition each name of
+/// its identifier list with the type its declaration list gives it,
+/// `struct wide *p` for `p` in `int f(p) struct wide *p; { ... }`. A listed
+/// name the declaration list leaves undeclared is an `int` parameter (C90
+/// 6.7.1), so it still binds, and a same-named global does not answer for it.
+fn resolver_parameters(function_node: &Node, source: &str) -> Option<Vec<(String, String)>> {
+    let mut params = get_function_parameters(function_node, source).unwrap_or_default();
+    let names = old_style_parameter_names(function_node, source);
+    if !names.is_empty() {
+        let declarations = old_style_parameter_declarations(function_node);
+        for name in names {
+            let declared = declarations.iter().find_map(|decl| {
+                let declarator = declaration_declarator_for(decl, name, source)?;
+                Some(format!(
+                    "{} {}",
+                    declaration_type_text(decl, source),
+                    get_node_text(&declarator, source)
+                ))
+            });
+            params.push((name.to_string(), declared.unwrap_or_else(|| "int".into())));
+        }
+    }
+    (!params.is_empty()).then_some(params)
+}
+
+/// The node the resolver hands back for parameter `name` of
+/// `function_node`: its `parameter_declaration`
+/// ([`find_parameter_declaration`]), or for an old-style definition the
+/// declaration in its declaration list that declares the name, when the
+/// identifier list names it. `None` for an undeclared (implicitly `int`)
+/// old-style parameter, which has no declaration to point at.
+fn resolver_parameter_declaration<'a>(
+    function_node: &Node<'a>,
+    name: &str,
+    source: &str,
+) -> Option<Node<'a>> {
+    find_parameter_declaration(function_node, name, source).or_else(|| {
+        if !old_style_parameter_names(function_node, source).contains(&name) {
+            return None;
+        }
+        old_style_parameter_declarations(function_node)
+            .into_iter()
+            .find(|decl| declaration_declarator_for(decl, name, source).is_some())
+    })
 }
 
 /// For every function this file defines or declares, the indices of its
@@ -5125,6 +5215,68 @@ mod tests {
                 assert_eq!(free, &climbed, "{name} at byte {}", id.start_byte());
             }
         }
+    }
+
+    /// An old-style definition's declaration list binds the parameters its
+    /// identifier list names (C11 6.9.1p6), so a same-named global never
+    /// answers for one: `p` in the body is the `struct wide *p` of the list,
+    /// not the file's `struct decoy *p`, and `n`, listed but never declared,
+    /// is an `int` parameter with no declaration (C90 6.7.1), not the global
+    /// `n`. A declaration of a name the list does not give (`q`) binds
+    /// nothing, and a prototype-style definition is unchanged. Indexed and
+    /// climbing resolutions agree.
+    #[test]
+    fn an_old_style_declaration_list_binds_its_parameters_over_globals() {
+        let code = "struct decoy { signed char len; };\n\
+            struct wide { int len; };\n\
+            struct decoy *p; long n; int q;\n\
+            int kr(p, n, x) struct wide *p; int x, q; { return p->len + n + x + q; }\n\
+            int proto(int x) { return p->len + x; }\n";
+        let (tree, src) = parse_c_code(code);
+        let root = tree.root_node();
+        let uses: Vec<Node> = query::find_descendants_of_kind(root, "identifier")
+            .into_iter()
+            .filter(|id| query::find_ancestor(*id, |n| n.kind() == "return_statement").is_some())
+            .collect();
+        let at = |name: &str, nth: usize| {
+            *uses
+                .iter()
+                .filter(|id| get_node_text(id, &src) == name)
+                .nth(nth)
+                .unwrap()
+        };
+        let indexed = ScopeDeclarations::indexed(root);
+        let declared = |id: Node| {
+            let name = get_node_text(&id, &src);
+            let free = resolve_identifier_declarator(&id, name, &src)
+                .map(|(d, r)| (get_node_text(&d, &src).to_string(), r.id()));
+            let climbed = resolve_identifier_declarator_climbing(&id, name, &src)
+                .map(|(d, r)| (get_node_text(&d, &src).to_string(), r.id()));
+            let through = indexed
+                .resolve_identifier_declarator_indexed(&id, name, &src)
+                .flatten()
+                .map(|(d, r)| (get_node_text(&d, &src).to_string(), r.id()));
+            assert_eq!(free, climbed, "`{name}` at {}", id.start_byte());
+            assert_eq!(free, through, "`{name}` at {}", id.start_byte());
+            free.map(|(d, _)| d)
+        };
+        assert_eq!(declared(at("p", 0)).as_deref(), Some("struct wide *p;"));
+        assert_eq!(declared(at("x", 0)).as_deref(), Some("int x, q;"));
+        assert_eq!(declared(at("n", 0)), None);
+        assert!(matches!(
+            resolve_identifier_binding(&at("n", 0), "n", &src),
+            Some(IdentifierBinding::Parameter(t)) if t == "int"
+        ));
+        assert!(matches!(
+            resolve_identifier_binding(&at("p", 0), "p", &src),
+            Some(IdentifierBinding::Parameter(t)) if t == "struct wide *p"
+        ));
+        assert_eq!(
+            resolve_identifier_declared_type(&at("p", 0), "p", &src).as_deref(),
+            Some("struct wide *")
+        );
+        assert_eq!(declared(at("q", 0)).as_deref(), Some("int q;"));
+        assert_eq!(declared(at("p", 1)).as_deref(), Some("struct decoy *p;"));
     }
 
     /// Every identifier of a function of 300 guarded blocks, with shadowing
