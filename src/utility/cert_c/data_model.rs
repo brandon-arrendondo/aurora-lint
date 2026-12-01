@@ -789,8 +789,9 @@ impl IntFacts {
     }
 
     /// The most bytes a `wchar_t` of undeclared width can take: it is an
-    /// integer type, so it is no wider than the widest integer type the
-    /// facts declare, `long long`. `None` when the facts fix no width for
+    /// integer type, so it is no wider than `intmax_t`, which the facts
+    /// size as `long long` (an extended integer type wider than `long long`
+    /// is not modelled). `None` when the facts fix no width for
     /// `long long`, and then nothing bounds it. Every rule that bounds an
     /// unknown `sizeof(wchar_t)` takes the bound from here, so none can
     /// disagree on it.

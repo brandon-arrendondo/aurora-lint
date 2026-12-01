@@ -1527,6 +1527,11 @@ impl Arr30C {
     /// destination size. With the width undeclared the message names no
     /// byte count it cannot know.
     ///
+    /// A source that is itself a plain byte allocation bounds the copy by its
+    /// own bytes, whatever the width: `wcslen` stops inside it, so the copy
+    /// takes at most its byte count with the terminator, one `wchar_t` fewer
+    /// without, and that is compared with the destination's bytes directly.
+    ///
     /// A destination scaled by `sizeof(wchar_t)` is left to the byte
     /// comparison, which sizes both sides at the same width so the width
     /// cancels.
@@ -1548,12 +1553,25 @@ impl Arr30C {
             BufferSize::Static(s) | BufferSize::DynamicCalculated(s) if s == dest_bytes => {}
             _ => return None,
         }
+        let model = self.data_model.get();
+        let declared_width = model
+            .wchar_bits()
+            .map(|bits| (bits / model.min_width(Rank::Char)).max(1) as usize);
+        if let Some(source_bytes) = Self::wcslen_source_byte_allocation(&compact, buffers) {
+            let bytes = if compact.contains("+1") {
+                source_bytes
+            } else {
+                source_bytes.saturating_sub(declared_width.unwrap_or(1))
+            };
+            return Some(
+                (bytes > dest_bytes)
+                    .then(|| format!("memcpy copies {bytes} bytes into {dest_bytes}-byte buffer")),
+            );
+        }
         // The source's element count, through the strlen-family resolver
         // at one byte per element.
         let elements = self.resolve_strlen_plus_one(count_expr, buffers)?;
-        let model = self.data_model.get();
-        if let Some(bits) = model.wchar_bits() {
-            let width = (bits / model.min_width(Rank::Char)).max(1) as usize;
+        if let Some(width) = declared_width {
             let bytes = elements.checked_mul(width)?;
             return Some(
                 (bytes > dest_bytes)
@@ -1569,6 +1587,23 @@ impl Arr30C {
                 "memcpy copies {elements} * sizeof(wchar_t) bytes into {dest_bytes}-byte buffer"
             )
         }))
+    }
+
+    /// The byte count of the `wcslen` argument in a whitespace-free count
+    /// expression, when that argument is a plain byte allocation
+    /// (`malloc(m)`, no `sizeof`), whose size is a byte count rather than a
+    /// count of `wchar_t` elements.
+    fn wcslen_source_byte_allocation(
+        compact: &str,
+        buffers: &HashMap<String, BufferInfo>,
+    ) -> Option<usize> {
+        let (_, after) = compact.split_once("wcslen(")?;
+        let source = buffers.get(after.split(')').next()?)?;
+        let bytes = source.alloc_bytes?;
+        match source.size {
+            BufferSize::Static(s) | BufferSize::DynamicCalculated(s) if s == bytes => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Resolve strlen(VAR)+1 or wcslen(VAR)+1 (without sizeof wrapper)
