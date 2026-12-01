@@ -90,6 +90,7 @@ use crate::utility::cert_c::guard_dominance::{
 };
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::nonzero_facts;
+use crate::utility::cert_c::string_copy_guard;
 
 /// A constant store to an index: its byte span and value.
 type StoreValue = (usize, usize, isize);
@@ -12177,6 +12178,12 @@ impl Arr30C {
         buffers: &HashMap<String, BufferInfo>,
     ) -> Vec<RuleViolation> {
         let mut violations = Vec::new();
+
+        // A dominating `strlen(src) < sizeof(dst)` guard (or `>=` then a
+        // return) leaves room for the copy and its terminator.
+        if string_copy_guard::strcpy_fits_by_length_guard(node, source) {
+            return violations;
+        }
 
         // strcpy(dest, src) - arguments are in argument_list node
         if let Some(args) = self.get_function_arguments(node, source) {

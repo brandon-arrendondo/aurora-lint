@@ -9,6 +9,7 @@ use crate::analyze::context::ProjectContext;
 use crate::manifest::Severity;
 use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils;
+use crate::utility::cert_c::string_copy_guard;
 use lang_parsing_substrate::query;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2272,7 +2273,13 @@ impl Str31C {
 
             "strcpy" => {
                 if let Some(arguments) = node.child_by_field_name("arguments") {
-                    if !self.check_strcpy_safety(&arguments, source, &root) {
+                    // A dominating `strlen(src) < sizeof(dst)` guard (or `>=`
+                    // then a return) leaves room for the copy and its
+                    // terminator. Not for wcscpy: `sizeof` counts bytes and
+                    // `wcslen` wide characters.
+                    if !self.check_strcpy_safety(&arguments, source, &root)
+                        && !string_copy_guard::strcpy_fits_by_length_guard(node, source)
+                    {
                         violations.push(self.str31_violation(node, Severity::Medium, "Potential buffer overflow with strcpy(). Cannot verify destination buffer is large enough.".to_string(), "Use strncpy() with explicit size limit or verify buffer size"));
                     }
                 }

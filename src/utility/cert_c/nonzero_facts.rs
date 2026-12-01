@@ -975,13 +975,13 @@ fn spans(outer: &Node, inner: &Node) -> bool {
 /// loop) to the site, plus the whole body of every loop holding the site
 /// but not the condition, whose later statements run again before the site
 /// on the next iteration. Never the code holding the site itself.
-struct Between {
+pub(crate) struct Between {
     spans: Vec<(usize, usize)>,
     site: (usize, usize),
 }
 
 impl Between {
-    fn new(cond: &Node, site: &Node, source: &str) -> Self {
+    pub(crate) fn new(cond: &Node, site: &Node, source: &str) -> Self {
         // A loop's condition is known false after the whole loop, so the
         // writes that count start where the loop ends.
         let from = cond
@@ -1037,7 +1037,7 @@ impl Between {
     }
 
     /// Whether `n` starts in the stretch and does not hold the site.
-    fn holds(&self, n: &Node) -> bool {
+    pub(crate) fn holds(&self, n: &Node) -> bool {
         let holds_site = n.start_byte() <= self.site.0 && n.end_byte() >= self.site.1;
         !holds_site
             && self

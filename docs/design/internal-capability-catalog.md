@@ -869,6 +869,15 @@ effect is applied.
 
 ## Arithmetic-overflow-detection helpers
 
+### `src/utility/cert_c/string_copy_guard.rs`
+**Problem solved:** a `strcpy(dst, src)` behind `if (strlen(src) < sizeof(dst))`,
+or after `if (strlen(src) >= sizeof dst) return;`, reported as a possible
+overflow by rules that size the source by its buffer or not at all.
+
+| Function | Signature | Description |
+|---|---|---|
+| `strcpy_fits_by_length_guard` | `(call: &Node, source) -> bool` | A condition from `guard_dominance::dominating_conditions_with_branches`, on the branch the call needs (a conjunct on the true branch, a disjunct on the false one, `!` negating), proves `strlen(src) + 1 <= sizeof(dst)`: `strlen` of the object the source argument names against `sizeof` of the object the destination names, each by resolved declaration (ADR-0006), with integer-literal offsets (`strlen(s) + 1 <= sizeof d`, `strlen(s) <= sizeof(d) - 1`). The destination must be an array declared in a `declaration`; an array parameter is a pointer. Nothing between guard and call may write either object (rooted assignment, `++`/`--`, `&`) or call anything but `strlen`. A write through an alias of the source is not modelled. `strcpy` only: for `wcscpy`, `sizeof` counts bytes and `wcslen` wide characters. ARR30-C and STR31-C. |
+
 ### `src/utility/cert_c/overflow_helpers.rs`
 **Problem solved:** `INT30-C` (~2760 lines) and `INT32-C` (~2920 lines)
 independently defined ~20 identically-named private helpers for the same

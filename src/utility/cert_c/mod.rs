@@ -96,6 +96,9 @@ pub mod signal_handlers;
 pub mod size_analysis;
 /// Lookup of known C standard library / POSIX / Windows socket function names.
 pub mod std_functions;
+/// Whether a dominating `strlen(src) < sizeof(dst)` guard proves a
+/// `strcpy(dst, src)` fits, read by resolved declaration.
+pub mod string_copy_guard;
 /// Whether any node of a subtree satisfies a predicate, answered bottom-up
 /// once per node and remembered, for a rule that asks it of every operand of
 /// a deep expression.
