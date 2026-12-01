@@ -1352,9 +1352,21 @@ impl Arr38C {
             let size_arg = &args[1];
             let count_arg = &args[2];
 
+            // With a one-byte element the count is a byte count, so a count
+            // taken from `sizeof` is exactly the right one.
+            let byte_elements = node
+                .child_by_field_name("arguments")
+                .and_then(|arguments| {
+                    arguments
+                        .named_children(&mut arguments.walk())
+                        .filter(|arg| arg.kind() != "comment")
+                        .nth(1)
+                })
+                .is_some_and(|size| Self::element_size_is_one_byte(&size, source, 0));
+
             // Check if count uses sizeof but size also uses sizeof - indicates total bytes
             // used as count
-            if count_arg.contains("sizeof(") && !count_arg.contains("/") {
+            if !byte_elements && count_arg.contains("sizeof(") && !count_arg.contains("/") {
                 // Resolve count_arg through size_vars if it's a variable
                 let resolved_count = size_vars.get(count_arg.trim()).unwrap_or(count_arg);
                 if resolved_count.contains("sizeof(") && !resolved_count.contains("/") {
@@ -1377,7 +1389,8 @@ impl Arr38C {
             }
 
             // Check if count is a variable that was assigned sizeof(buffer) without division
-            if let Some(resolved_count) = size_vars.get(count_arg.trim()) {
+            if let Some(resolved_count) = size_vars.get(count_arg.trim()).filter(|_| !byte_elements)
+            {
                 if resolved_count.contains("sizeof(") && !resolved_count.contains("/") {
                     let start_point = node.start_position();
                     violations.push(RuleViolation {
@@ -1707,6 +1720,120 @@ impl Arr38C {
                 }
             _ => {}
         }
+    }
+
+    /// Whether fread/fwrite's element-size argument `size` is one byte in
+    /// every C configuration: the constant `1` (through parentheses and
+    /// casts), `sizeof` of a character type (or of `int8_t`/`uint8_t`, which
+    /// exist only where a byte has 8 bits), or `sizeof` of an object of one of
+    /// those types, or of an element (`*buf`, `buf[i]`) of an array or
+    /// pointer to one, each resolved by its declaration. A name is read
+    /// through the initializer of its declaration. Anything else,
+    /// `sizeof(wchar_t)` included, may be wider than a byte.
+    fn element_size_is_one_byte(size: &Node, source: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match size.kind() {
+            "parenthesized_expression" => size
+                .named_child(0)
+                .is_some_and(|inner| Self::element_size_is_one_byte(&inner, source, depth + 1)),
+            "cast_expression" => size
+                .child_by_field_name("value")
+                .is_some_and(|value| Self::element_size_is_one_byte(&value, source, depth + 1)),
+            "number_literal" => {
+                crate::analyze::const_eval::integer_literal_value(size, source) == Some(1)
+            }
+            "identifier" => {
+                let name = get_node_text(size, source);
+                ast_utils::resolve_identifier_declarator(size, name, source)
+                    .and_then(|(_, declarator)| {
+                        // The resolver hands back the declarator inside an
+                        // `init_declarator`; only a plain name's initializer
+                        // is its value (`size_t *p = ...` is not a size).
+                        if declarator.kind() != "identifier" {
+                            return None;
+                        }
+                        declarator
+                            .parent()
+                            .filter(|p| p.kind() == "init_declarator")?
+                            .child_by_field_name("value")
+                    })
+                    .is_some_and(|value| Self::element_size_is_one_byte(&value, source, depth + 1))
+            }
+            "sizeof_expression" => {
+                if let Some(type_descriptor) = size.child_by_field_name("type") {
+                    return Self::is_byte_type(get_node_text(&type_descriptor, source));
+                }
+                size.child_by_field_name("value")
+                    .is_some_and(|operand| Self::names_a_byte_object(&operand, source))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `operand` of a `sizeof` is a one-byte object: a name declared
+    /// with a byte type and no declarator around it, or an element (`*p`,
+    /// `p[i]`) of a name declared as one array or pointer of a byte type.
+    fn names_a_byte_object(operand: &Node, source: &str) -> bool {
+        let mut operand = *operand;
+        while operand.kind() == "parenthesized_expression" {
+            match operand.named_child(0) {
+                Some(inner) => operand = inner,
+                None => return false,
+            }
+        }
+        let (ident, element) = match operand.kind() {
+            "identifier" => (operand, false),
+            "pointer_expression" | "subscript_expression" => {
+                let is_deref = operand.kind() == "subscript_expression"
+                    || operand.child(0).is_some_and(|op| op.kind() == "*");
+                match operand.child_by_field_name("argument") {
+                    Some(arg) if is_deref && arg.kind() == "identifier" => (arg, true),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let name = get_node_text(&ident, source);
+        let Some((declaration, declarator)) =
+            ast_utils::resolve_identifier_declarator(&ident, name, source)
+        else {
+            return false;
+        };
+        let declarator = if declarator.kind() == "init_declarator" {
+            match declarator.child_by_field_name("declarator") {
+                Some(inner) => inner,
+                None => return false,
+            }
+        } else {
+            declarator
+        };
+        let shape_fits = if element {
+            matches!(declarator.kind(), "array_declarator" | "pointer_declarator")
+                && declarator
+                    .child_by_field_name("declarator")
+                    .is_some_and(|inner| inner.kind() == "identifier")
+        } else {
+            declarator.kind() == "identifier"
+        };
+        shape_fits
+            && declaration
+                .child_by_field_name("type")
+                .is_some_and(|t| Self::is_byte_type(get_node_text(&t, source)))
+    }
+
+    /// A character type, or an 8-bit exact-width type, which exists only
+    /// where it is a byte. Qualifiers are ignored.
+    fn is_byte_type(spelling: &str) -> bool {
+        let words: Vec<&str> = spelling
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "const" | "volatile"))
+            .collect();
+        matches!(
+            words.as_slice(),
+            ["char"] | ["signed", "char"] | ["unsigned", "char"] | ["int8_t"] | ["uint8_t"]
+        )
     }
 
     fn get_function_arguments(&self, node: &Node, source: &str) -> Vec<String> {
