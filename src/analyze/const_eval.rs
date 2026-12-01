@@ -3456,29 +3456,11 @@ fn try_evaluate_range_uncached(
         // narrow type the member is declared with.
         "field_expression" => bound_from_field_type(node, source),
         "update_expression" => {
-            // data++ / data-- / ++data / --data
-            let arg = node.child_by_field_name("argument")?;
-            let op = node.child_by_field_name("operator").or_else(|| {
-                // Operator may be first or last child depending on prefix/postfix
-                for c in node.child_nodes() {
-                    let k = c.kind();
-                    if k == "++" || k == "--" {
-                        return Some(c);
-                    }
-                }
-                None
-            })?;
-            let op_text = op.utf8_text(source.as_bytes()).ok()?;
-            let r = try_evaluate_range_inner(&arg, source, macros, var_ranges, fmacros, memo)?;
-            let one = ValueRange::exact(1);
-            let computed = match op_text {
-                "++" => r.add(&one),
-                "--" => r.sub(&one),
-                _ => None,
-            }?;
+            let (arg, prefix, computed) =
+                update_arithmetic(node, source, macros, var_ranges, fmacros, memo)?;
             // `++E` is `E += 1` (C11 6.5.3.1p2), so its value is the one
             // stored in `E`, converted as a compound assignment's is.
-            if op.start_byte() < arg.start_byte() {
+            if prefix {
                 stored_in_narrow_target(&arg, computed, source, macros)
             } else {
                 Some(computed)
@@ -3486,6 +3468,50 @@ fn try_evaluate_range_uncached(
         }
         _ => None,
     }
+}
+
+/// An increment or decrement's operand `E`, whether its operator is a
+/// prefix one, and the range of the arithmetic it does, `E + 1` or `E - 1`,
+/// before that result is converted back to `E`'s type.
+fn update_arithmetic<'t>(
+    node: &Node<'t>,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    fmacros: Option<&HashMap<String, FunctionMacro>>,
+    memo: Option<&ConstMemo>,
+) -> Option<(Node<'t>, bool, ValueRange)> {
+    let arg = node.child_by_field_name("argument")?;
+    // The operator is the first child of `++E` and the last of `E++`.
+    let op = node
+        .child_by_field_name("operator")
+        .or_else(|| node.child_nodes().find(|c| matches!(c.kind(), "++" | "--")))?;
+    let r = try_evaluate_range_inner(&arg, source, macros, var_ranges, fmacros, memo)?;
+    let one = ValueRange::exact(1);
+    let computed = match op.kind() {
+        "++" => r.add(&one),
+        "--" => r.sub(&one),
+        _ => None,
+    }?;
+    Some((arg, op.start_byte() < arg.start_byte(), computed))
+}
+
+/// The range of the arithmetic `node` does, which is what a question of
+/// whether it fits a width, or wraps, asks about. That is its value, except
+/// for an increment or decrement: the value of `++c` is the one stored in
+/// `c` (C11 6.5.3.1p2, 6.5.16p3), which a narrow `c` always holds, while the
+/// `c + 1` computed before that store may not fit `c`'s type.
+fn arithmetic_range(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    memo: Option<&ConstMemo>,
+) -> Option<ValueRange> {
+    if node.kind() == "update_expression" {
+        return update_arithmetic(node, source, macros, var_ranges, None, memo).map(|(_, _, r)| r);
+    }
+    try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
 }
 
 /// The range of `x % c`, or of `x %= c`, when the range of `x` is not known
@@ -4846,7 +4872,7 @@ fn expression_fits_in_signed_given(
     let mut var_ranges = loop_ranges.clone();
     resolve_identifiers_in_expr_with(node, source, macros, &loop_ranges, &mut var_ranges, memo);
 
-    if let Some(range) = range_of(node, &var_ranges) {
+    if let Some(range) = arithmetic_range(node, source, macros, &var_ranges, memo) {
         // For left shift: shifting negative values is UB even if result fits
         if node.kind() == "binary_expression" {
             if is_shift_operator(node, source) && range.min < 0 {
@@ -4890,7 +4916,7 @@ fn expression_fits_in_unsigned_with(
     let mut var_ranges = loop_ranges.clone();
     resolve_identifiers_in_expr_with(node, source, macros, &loop_ranges, &mut var_ranges, memo);
 
-    if let Some(range) = try_evaluate_range_inner(node, source, macros, &var_ranges, None, memo) {
+    if let Some(range) = arithmetic_range(node, source, macros, &var_ranges, memo) {
         return range.fits_in_unsigned(bits);
     }
     false
@@ -4938,8 +4964,7 @@ fn expression_fits_in_signed_vra_within(
 ) -> bool {
     // Try VRA-provided ranges first
     if let Some(var_ranges) = vra_var_ranges {
-        if let Some(range) = try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
-        {
+        if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             // For left shift: shifting negative values is UB even if result fits
             if node.kind() == "binary_expression" && is_shift_operator(node, source) {
                 if range.min < 0 {
@@ -5302,7 +5327,7 @@ pub fn expression_overflows_signed_vra_with(
                 }
             }
         }
-        if let Some(range) = range_of(node, var_ranges) {
+        if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             let signed_max = (1i64 << (bits - 1)) - 1;
             let signed_min = -(1i64 << (bits - 1));
             // Definite overflow: the whole range is above max or below min.
@@ -5350,8 +5375,7 @@ pub fn expression_overflows_unsigned_vra_with(
         return false;
     }
     if let Some(var_ranges) = vra_var_ranges {
-        if let Some(range) = try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
-        {
+        if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             // A range entirely below zero wraps whatever the width is: `0u - 1`
             // is as much a wrap in `size_t` as in `unsigned`. Answering this
             // half only for widths under 64 made a caller that correctly
@@ -5412,8 +5436,7 @@ pub fn expression_fits_in_unsigned_vra_with(
     // widening data to UINT_MAX after `data=2` in a bounded loop), and the
     // syntactic path has separate constant-propagation that handles those cases.
     if let Some(var_ranges) = vra_var_ranges {
-        if let Some(range) = try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
-        {
+        if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             if range.fits_in_unsigned(bits) {
                 return true;
             }
@@ -5439,8 +5462,7 @@ pub fn expression_fits_in_unsigned_vra_given(
     memo: Option<&ConstMemo>,
 ) -> bool {
     if let Some(var_ranges) = vra_var_ranges {
-        if let Some(range) = try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
-        {
+        if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             if range.fits_in_unsigned(bits) {
                 return true;
             }

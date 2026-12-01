@@ -10,6 +10,11 @@
  * range, and no sum, difference or product of it with a small constant
  * leaves int. That range is known where the data model fixes the width
  * of `char` and `short`; under ISO C's widths alone it is not.
+ *
+ * The operands here are unsigned, so the increment itself is no concern
+ * of this rule's. A signed one can be: its result may not fit back in its
+ * operand, the store tests/fail/narrow_prefix_increment_past_its_type.c
+ * reports, while the arithmetic on what was stored still cannot overflow.
  */
 #include <stdint.h>
 
@@ -21,15 +26,4 @@ int sum(unsigned char c)
 int product(uint8_t c)
 {
     return (++c) * 1000;
-}
-
-int difference(signed char c)
-{
-    return (--c) - 1;
-}
-
-int at_the_maximum(signed char s)
-{
-    s = 127;
-    return (++s) + 128;
 }
