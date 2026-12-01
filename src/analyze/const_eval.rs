@@ -4853,8 +4853,7 @@ pub fn operation_outside_its_type<'t>(
         let Some((min, max)) = values.guaranteed_bounds() else {
             return Some(n);
         };
-        let Some(range) = try_evaluate_range_inner(&n, source, macros, var_ranges, None, None)
-        else {
+        let Some(range) = range_or_type(&n, source, macros, var_ranges, env, facts, 0) else {
             return Some(n);
         };
         if i128::from(range.min) < min || i128::from(range.max) > max {
@@ -4862,6 +4861,53 @@ pub fn operation_outside_its_type<'t>(
         }
     }
     None
+}
+
+/// The range of `node`, or failing that the range its type allows: an
+/// operand whose value no range reaches still holds no more than its type
+/// does, so `p->len + 1` with an `unsigned short` member is at most 65536
+/// whatever `len` is. A sum, difference or product of such operands is
+/// bounded by theirs. `None` when neither is known, or the type's range is
+/// not one the data model fixes or `i64` holds.
+fn range_or_type(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    env: &crate::utility::cert_c::expr_type::TypeEnv,
+    facts: IntFacts,
+    depth: u32,
+) -> Option<ValueRange> {
+    use crate::utility::cert_c::absolute_value::IntegerValues;
+    use crate::utility::cert_c::expr_type::expr_type;
+    if let Some(range) = try_evaluate_range_inner(node, source, macros, var_ranges, None, None) {
+        return Some(range);
+    }
+    if depth > 32 {
+        return None;
+    }
+    let recurse = |n: Node| range_or_type(&n, source, macros, var_ranges, env, facts, depth + 1);
+    match node.kind() {
+        "parenthesized_expression" => return recurse(node.named_child(0)?),
+        "binary_expression" => {
+            let op = ast_utils::get_node_text(&node.child_by_field_name("operator")?, source);
+            if matches!(op, "+" | "-" | "*") {
+                let left = recurse(node.child_by_field_name("left")?)?;
+                let right = recurse(node.child_by_field_name("right")?)?;
+                return match op {
+                    "+" => left.add(&right),
+                    "-" => left.sub(&right),
+                    _ => left.mul(&right),
+                };
+            }
+        }
+        _ => {}
+    }
+    let (min, max) = IntegerValues::of(&expr_type(node, source, env)?, facts)?.bounds()?;
+    Some(ValueRange::new(
+        i64::try_from(min).ok()?,
+        i64::try_from(max).ok()?,
+    ))
 }
 
 /// Returns true only when the expression *definitely* overflows the signed
