@@ -27,16 +27,21 @@
 //!   `case` between them lets control reach the copy past the guard;
 //! * nothing after the proving comparison, later conjuncts of the same
 //!   condition included, and before the call may change either object: a
-//!   write that is not to a plain variable other than the source, `&` of
-//!   either, or any call other than `strlen` (a callee may write through an
-//!   argument or through an alias of a global); and the function never takes
-//!   the source's address.
+//!   write that is not to a plain declared variable other than the source,
+//!   `&` of either, any call other than `strlen` (a callee may write through
+//!   an argument or through an alias of a global), any name that resolves to
+//!   no declaration (a macro may expand to a write: `RESET_SRC;`), or inline
+//!   asm; and the function never takes the source's address.
 //!
 //! Not modelled: a write to the source from outside the function's own code
 //! between guard and copy -- another thread, or a signal handler. Every write
 //! the function itself makes there is refused unless it is to a plain
-//! variable other than the source, so a write through an alias of the source
-//! pointer or of its buffer is refused too. Conservative: a copy on the
+//! declared variable other than the source, so a write through an alias of
+//! the source pointer or of its buffer, or one spelled through a macro, is
+//! refused too. `strlen` is matched by its spelling, so a program that
+//! redefines it as a macro (undefined behavior, C11 7.1.3) is not modelled.
+//! Conservative: an undeclared name between guard and copy (`errno = 0;`)
+//! withdraws the credit, and a copy on the
 //! `else` arm of a rejecting guard is not credited when the rejecting arm
 //! makes a call, because the stretch checked runs through that arm.
 
@@ -478,8 +483,23 @@ fn touched_between(
     let may_write_source = |operand: Option<Node>| {
         operand.is_some_and(|op| {
             let op = guard_dominance::strip_arg_wrappers(&op);
-            op.kind() != "identifier" || rooted_at_object(Some(op))
+            op.kind() != "identifier"
+                || declarator_id(&op, source).is_none()
+                || rooted_at_object(Some(op))
         })
+    };
+    // A name that resolves to no declaration is a macro or an undeclared
+    // library object, and may expand to a write of either object
+    // (`#define RESET_SRC (src = big)` used as a statement). Only the
+    // `strlen` callee is known.
+    let unresolved_name = |n: &Node| {
+        let strlen_callee = get_node_text(n, source) == "strlen"
+            && n.parent().is_some_and(|p| {
+                p.kind() == "call_expression"
+                    && p.child_by_field_name("function")
+                        .is_some_and(|f| f.id() == n.id())
+            });
+        !strlen_callee && declarator_id(n, source).is_none()
     };
     query::find_first_descendant(*func, |n| {
         between.holds(&n)
@@ -494,6 +514,10 @@ fn touched_between(
                 "call_expression" => !n.child_by_field_name("function").is_some_and(|f| {
                     f.kind() == "identifier" && get_node_text(&f, source) == "strlen"
                 }),
+                "identifier" => unresolved_name(&n),
+                // An output operand or a "memory" clobber writes what the
+                // asm names, which the AST does not say.
+                "gnu_asm_expression" => true,
                 _ => false,
             }
     })
