@@ -486,7 +486,11 @@ whose width is unknown: a product that includes one is not evaluated, so a wrap
 that needs the exact size to show is not reported. An unknown ``wchar_t`` is
 still an integer type, no wider than the widest integer the facts declare, and
 is bounded by it: ``calloc(n, sizeof(wchar_t))`` cannot wrap a 64-bit
-``size_t`` whatever ``wchar_t`` is, and can wrap a 32-bit one.
+``size_t`` whatever ``wchar_t`` is, and can wrap a 32-bit one. Where only
+the floor decides, an unknown ``wchar_t`` may be wider than a byte: ARR39-C
+reports a count scaled by ``sizeof(wchar_t)`` added to a ``wchar_t`` array,
+which scales twice at every such width, and a declared ``wchar_t_bits`` that
+makes it one byte removes the finding.
 
 ``allocators`` and ``deallocators`` declare functions the scan has no body
 for, such as a platform hook the build supplies: a deallocator frees the
