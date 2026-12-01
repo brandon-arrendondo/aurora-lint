@@ -12,16 +12,17 @@
 //! Uses intra-function taint tracking: only flags system()/popen() calls when
 //! the argument is tainted by external input sources (recv, scanf, fgets, etc.).
 //!
-//! Also covers SQL injection (CWE-89): `sqlite3_exec`,
-//! `mysql_query`, `mysql_real_query`, and `PQexec` build/execute a SQL
-//! statement from a single string with no separate parameter binding, so
-//! they are exactly the "complex subsystem" this rule's CERT text
-//! describes -- the same shape as `system()`/`popen()`, just a different
-//! interpreter. Deliberately excludes the parameterized-query APIs
-//! (`sqlite3_prepare_v2` + `sqlite3_bind_*`, `PQexecParams`,
-//! `mysql_stmt_prepare` + `mysql_stmt_bind_param`) since those don't build
-//! a query by string concatenation at all -- there's nothing for this rule
-//! to sanitize.
+//! Also covers SQL injection (CWE-89) and LDAP injection (CWE-90), through
+//! the calls in `QUERY_SINKS`: `sqlite3_exec`, `sqlite3_get_table`,
+//! `mysql_query`, `mysql_real_query` and `PQexec` run a SQL statement
+//! built from one string, and the OpenLDAP `ldap_search*` calls read their
+//! filter argument as an RFC 4515 filter, so they are exactly the "complex
+//! subsystem" this rule's CERT text describes -- the same shape as
+//! `system()`/`popen()`, just a different interpreter. The
+//! `sqlite3_prepare*` calls are sinks too: a statement prepared from a
+//! string built from input is injected as surely as one executed at once.
+//! Only bound parameters are safe, and a literal statement with `?`
+//! placeholders is never reported, since a literal argument never is.
 //!
 //! `query_buffer_inputs_all_validated` recognizes one real-world defensive
 //! shape found while validating this against hostap: a raw
@@ -122,10 +123,78 @@ const TAINT_SOURCES: &[&str] = &[
 
 /// Functions that copy/concatenate taint: if any source arg is tainted,
 /// the destination becomes tainted. (dest is typically first arg.)
+/// `_snprintf` and `_snwprintf` are the Microsoft C runtime's spellings.
 const TAINT_PROPAGATORS: &[&str] = &[
-    "strcpy", "strncpy", "strcat", "strncat", "sprintf", "snprintf", "memcpy", "memmove", "wcscpy",
-    "wcsncpy", "wcscat", "wcsncat", "swprintf",
+    "strcpy",
+    "strncpy",
+    "strcat",
+    "strncat",
+    "sprintf",
+    "snprintf",
+    "_snprintf",
+    "memcpy",
+    "memmove",
+    "wcscpy",
+    "wcsncpy",
+    "wcscat",
+    "wcsncat",
+    "swprintf",
+    "_snwprintf",
 ];
+
+/// What a query sink's string argument is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interpreter {
+    Sql,
+    Ldap,
+}
+
+/// Calls that hand one string to an interpreter other than the shell, with
+/// the index of that argument: a SQL statement, or an LDAP search filter
+/// (RFC 4515), for the OpenLDAP calls and their Windows spellings. A
+/// statement prepared from a string (`sqlite3_prepare_v2`)
+/// is built from that string as much as one executed at once; only its
+/// bound parameters are not, and a literal statement with `?` placeholders
+/// is never reported. The OpenLDAP search calls take the filter fourth.
+const QUERY_SINKS: &[(&str, usize, Interpreter)] = &[
+    ("sqlite3_exec", 1, Interpreter::Sql),
+    ("sqlite3_get_table", 1, Interpreter::Sql),
+    ("sqlite3_prepare", 1, Interpreter::Sql),
+    ("sqlite3_prepare_v2", 1, Interpreter::Sql),
+    ("sqlite3_prepare_v3", 1, Interpreter::Sql),
+    ("sqlite3_prepare16", 1, Interpreter::Sql),
+    ("sqlite3_prepare16_v2", 1, Interpreter::Sql),
+    ("sqlite3_prepare16_v3", 1, Interpreter::Sql),
+    ("mysql_query", 1, Interpreter::Sql),
+    ("mysql_real_query", 1, Interpreter::Sql),
+    ("PQexec", 1, Interpreter::Sql),
+    ("ldap_search", 3, Interpreter::Ldap),
+    ("ldap_search_s", 3, Interpreter::Ldap),
+    ("ldap_search_st", 3, Interpreter::Ldap),
+    ("ldap_search_ext", 3, Interpreter::Ldap),
+    ("ldap_search_ext_s", 3, Interpreter::Ldap),
+    // The Windows LDAP API's narrow and wide spellings of the same calls,
+    // which `<winldap.h>` maps the plain names to.
+    ("ldap_searchA", 3, Interpreter::Ldap),
+    ("ldap_searchW", 3, Interpreter::Ldap),
+    ("ldap_search_sA", 3, Interpreter::Ldap),
+    ("ldap_search_sW", 3, Interpreter::Ldap),
+    ("ldap_search_stA", 3, Interpreter::Ldap),
+    ("ldap_search_stW", 3, Interpreter::Ldap),
+    ("ldap_search_extA", 3, Interpreter::Ldap),
+    ("ldap_search_extW", 3, Interpreter::Ldap),
+    ("ldap_search_ext_sA", 3, Interpreter::Ldap),
+    ("ldap_search_ext_sW", 3, Interpreter::Ldap),
+];
+
+/// The query sink `name` is, if any: the index of its interpreted argument
+/// and what reads it.
+fn query_sink(name: &str) -> Option<(usize, Interpreter)> {
+    QUERY_SINKS
+        .iter()
+        .find(|(sink, _, _)| *sink == name)
+        .map(|&(_, index, interpreter)| (index, interpreter))
+}
 
 /// A callee an alias can reach for this rule to report: a source of
 /// tainted data, a function that passes it on, or a command/query sink. An
@@ -135,10 +204,8 @@ const TAINT_PROPAGATORS: &[&str] = &[
 fn accused_callee(name: &str) -> bool {
     TAINT_SOURCES.contains(&name)
         || (TAINT_PROPAGATORS.contains(&name) && !TAINT_OVERWRITE_PROPAGATORS.contains(&name))
-        || matches!(
-            name,
-            "system" | "popen" | "sqlite3_exec" | "mysql_query" | "mysql_real_query" | "PQexec"
-        )
+        || matches!(name, "system" | "popen")
+        || query_sink(name).is_some()
         || name.starts_with("exec")
         || name.starts_with("_exec")
 }
@@ -154,8 +221,17 @@ fn accused_callee(name: &str) -> bool {
 /// without this, `cmd` reads as permanently tainted for the rest of the
 /// function.
 const TAINT_OVERWRITE_PROPAGATORS: &[&str] = &[
-    "strcpy", "strncpy", "sprintf", "snprintf", "memcpy", "memmove", "wcscpy", "wcsncpy",
+    "strcpy",
+    "strncpy",
+    "sprintf",
+    "snprintf",
+    "_snprintf",
+    "memcpy",
+    "memmove",
+    "wcscpy",
+    "wcsncpy",
     "swprintf",
+    "_snwprintf",
 ];
 
 pub struct Str02C {
@@ -527,10 +603,16 @@ impl Str02C {
                         node, source, &func_name, &resolved, tainted, func_scope, violations,
                     );
                 }
-                "sqlite3_exec" | "mysql_query" | "mysql_real_query" | "PQexec" => {
-                    let arg_index = 1; // query is the 2nd argument for all four
+                name if query_sink(name).is_some() => {
+                    let (arg_index, interpreter) = query_sink(name).expect("matched above");
                     self.check_sql_injection_risk(
-                        node, source, &func_name, &resolved, arg_index, tainted, func_scope,
+                        node,
+                        source,
+                        &func_name,
+                        &resolved,
+                        (arg_index, interpreter),
+                        tainted,
+                        func_scope,
                         violations,
                     );
                 }
@@ -543,8 +625,8 @@ impl Str02C {
         }
     }
 
-    /// Check sqlite3_exec()/mysql_query()/mysql_real_query()/PQexec() calls
-    /// for SQL injection risk (CWE-89). Only flags when the query argument
+    /// Check a query sink ([`QUERY_SINKS`]) for SQL injection (CWE-89) or
+    /// LDAP injection (CWE-90). Only flags when the query or filter argument
     /// (at `arg_index`) is tainted by external input -- mirrors
     /// `check_command_injection_risk` exactly, including the cross-function
     /// suppression, since these are the same "tainted string reaches a
@@ -556,7 +638,7 @@ impl Str02C {
         source: &str,
         display_name: &str,
         resolved_name: &str,
-        arg_index: usize,
+        (arg_index, interpreter): (usize, Interpreter),
         tainted: &HashSet<String>,
         func_scope: &Node,
         violations: &mut Vec<RuleViolation>,
@@ -617,20 +699,36 @@ impl Str02C {
             resolved_name.to_string()
         };
 
+        let (message, suggestion) = match interpreter {
+            Interpreter::Sql => (
+                format!(
+                    "Call to {}() with tainted query argument '{}'. Data from external input sources must be sanitized (or passed via a parameterized query) before being used to build a SQL statement.",
+                    label, arg_text.trim()
+                ),
+                format!(
+                    "Use a parameterized query (sqlite3_prepare_v2 with a literal statement + sqlite3_bind_*, PQexecParams, or mysql_stmt_prepare+mysql_stmt_bind_param) instead of building the SQL statement passed to {}() from unsanitized input.",
+                    resolved_name
+                ),
+            ),
+            Interpreter::Ldap => (
+                format!(
+                    "Call to {}() with tainted filter argument '{}'. Data from external input sources must be sanitized before being used to build an LDAP search filter.",
+                    label, arg_text.trim()
+                ),
+                format!(
+                    "Escape each value placed in the filter passed to {}() (RFC 4515, e.g. ldap_bv2escaped_filter_value), or validate it against an allow-list.",
+                    resolved_name
+                ),
+            ),
+        };
         violations.push(RuleViolation {
             rule_id: self.rule_id().to_string(),
             severity: self.severity(),
-            message: format!(
-                "Call to {}() with tainted query argument '{}'. Data from external input sources must be sanitized (or passed via a parameterized query) before being used to build a SQL statement.",
-                label, arg_text.trim()
-            ),
+            message,
             file_path: String::new(),
             line: node.start_position().row + 1,
             column: node.start_position().column + 1,
-            suggestion: Some(format!(
-                "Use a parameterized query (sqlite3_prepare_v2+sqlite3_bind_*, PQexecParams, or mysql_stmt_prepare+mysql_stmt_bind_param) instead of building the SQL statement passed to {}() from unsanitized input.",
-                resolved_name
-            )),
+            suggestion: Some(suggestion),
             ..Default::default()
         });
     }
@@ -750,9 +848,20 @@ impl Str02C {
     }
 
     /// True iff any `call_expression` within `condition` has `var` as one
-    /// of its arguments' base variable.
+    /// of its arguments' base variable, other than a call that only measures
+    /// its length: `if (strlen(name) > 100) return;` bounds the input but
+    /// leaves every character an injection needs.
     fn condition_calls_with_arg(&self, condition: &Node, source: &str, var: &str) -> bool {
         for call in query::find_descendants_of_kind(*condition, "call_expression") {
+            let measures_length = call.child_by_field_name("function").is_some_and(|f| {
+                matches!(
+                    self.resolve_name(get_node_text(&f, source)).as_str(),
+                    "strlen" | "strnlen" | "wcslen" | "wcsnlen" | "strlen_s" | "wcslen_s"
+                )
+            });
+            if measures_length {
+                continue;
+            }
             let Some(args_node) = call.child_by_field_name("arguments") else {
                 continue;
             };
@@ -933,10 +1042,19 @@ impl Str02C {
                         }
                     }
                 }
-                "sqlite3_exec" | "mysql_query" | "mysql_real_query" | "PQexec" => {
+                name if query_sink(name).is_some() => {
+                    let (arg_index, interpreter) = query_sink(name).expect("matched above");
+                    let what = match interpreter {
+                        Interpreter::Sql => "query argument",
+                        Interpreter::Ldap => "filter argument",
+                    };
+                    let risk = match interpreter {
+                        Interpreter::Sql => "SQL injection",
+                        Interpreter::Ldap => "LDAP injection",
+                    };
                     if let Some(args_node) = node.child_by_field_name("arguments") {
                         let args = self.collect_argument_nodes(&args_node);
-                        if let Some(&query_arg) = args.get(1) {
+                        if let Some(&query_arg) = args.get(arg_index) {
                             if !self.is_string_literal(&query_arg) {
                                 let arg_text = get_node_text(&query_arg, source);
                                 let label = if func_name != resolved {
@@ -948,16 +1066,22 @@ impl Str02C {
                                     rule_id: self.rule_id().to_string(),
                                     severity: self.severity(),
                                     message: format!(
-                                        "Call to {}() with non-literal query argument '{}' detected. This may allow SQL injection if the string contains unsanitized user input.",
-                                        label, arg_text.trim()
+                                        "Call to {}() with non-literal {} '{}' detected. This may allow {} if the string contains unsanitized user input.",
+                                        label, what, arg_text.trim(), risk
                                     ),
                                     file_path: String::new(),
                                     line: node.start_position().row + 1,
                                     column: node.start_position().column + 1,
-                                    suggestion: Some(format!(
-                                        "Use a parameterized query (sqlite3_prepare_v2+sqlite3_bind_*, PQexecParams, or mysql_stmt_prepare+mysql_stmt_bind_param) instead of building the SQL statement passed to {}() from unsanitized input.",
-                                        resolved
-                                    )),
+                                    suggestion: Some(match interpreter {
+                                        Interpreter::Sql => format!(
+                                            "Use a parameterized query (sqlite3_prepare_v2 with a literal statement + sqlite3_bind_*, PQexecParams, or mysql_stmt_prepare+mysql_stmt_bind_param) instead of building the SQL statement passed to {}() from unsanitized input.",
+                                            resolved
+                                        ),
+                                        Interpreter::Ldap => format!(
+                                            "Escape each value placed in the filter passed to {}() (RFC 4515, e.g. ldap_bv2escaped_filter_value), or validate it against an allow-list.",
+                                            resolved
+                                        ),
+                                    }),
                                     ..Default::default()
                                 });
                             }
@@ -1134,14 +1258,13 @@ fn trailing_identifier(name: &str) -> &str {
 
 /// Extract the base variable name from an expression.
 /// "data" → "data", "&data" → "data", "data + offset" → "data",
-/// "data_buf" → "data_buf", "*ptr" → "ptr",
+/// "data_buf" → "data_buf", "*ptr" → "ptr", "**argv" → "argv",
 /// "(char *)(data + dataLen)" → "data"
 fn extract_base_var(expr: &str) -> String {
-    let s = expr.trim();
-    // Strip leading & or *
-    let s = s.strip_prefix('&').unwrap_or(s);
-    let s = s.strip_prefix('*').unwrap_or(s);
-    let s = s.trim();
+    // Strip every leading & and *: a `char **argv` parameter is `argv`.
+    let s = expr
+        .trim()
+        .trim_start_matches(|c: char| c == '&' || c == '*' || c.is_whitespace());
 
     // Handle cast expressions: (type)(expr) or (type)expr
     // Skip past (type) prefix(es), then extract from the remaining expression
