@@ -1457,15 +1457,15 @@ impl Str31C {
             .unwrap_or(false)
     }
 
-    /// Whether the statement immediately following `loop_node` (skipping
-    /// comments) is `<var>[<index>] = '\0';` — the classic off-by-one
-    /// null-terminator write that lands one past the loop's last valid
-    /// index once `index == bound`.
-    fn next_statement_writes_null_at_index(
-        loop_node: &Node,
+    /// The store `<array>[<index_var>] = '\0'` when it is the statement
+    /// immediately following `loop_node` (comments skipped): the classic
+    /// off-by-one terminator write that lands one past the loop's last
+    /// valid index once `index == bound`.
+    fn next_statement_writes_null_at_index<'t>(
+        loop_node: &Node<'t>,
         index_var: &str,
         source: &str,
-    ) -> bool {
+    ) -> Option<(Node<'t>, Node<'t>)> {
         let mut sibling = loop_node.next_sibling();
         while let Some(s) = sibling {
             if s.kind() == "comment" || !s.is_named() {
@@ -1477,37 +1477,84 @@ impl Str31C {
             } else {
                 Some(s)
             };
-            if let Some(assign) = assignment.filter(|a| a.kind() == "assignment_expression") {
-                let Some(left) = assign.child_by_field_name("left") else {
-                    return false;
+            // The classic pattern always has the null write immediately
+            // after the loop.
+            let assign = assignment.filter(|a| a.kind() == "assignment_expression")?;
+            let left = assign.child_by_field_name("left")?;
+            let right = assign.child_by_field_name("right")?;
+            let matches = left.kind() == "subscript_expression"
+                && left
+                    .child_by_field_name("index")
+                    .is_some_and(|i| ast_utils::get_node_text(&i, source) == index_var)
+                && match right.kind() {
+                    "char_literal" => Self::char_literal_is_null(&right, source),
+                    "number_literal" => ast_utils::get_node_text(&right, source) == "0",
+                    _ => false,
                 };
-                let Some(right) = assign.child_by_field_name("right") else {
-                    return false;
-                };
-                return left.kind() == "subscript_expression"
-                    && left
-                        .child_by_field_name("index")
-                        .is_some_and(|i| ast_utils::get_node_text(&i, source) == index_var)
-                    && right.kind() == "char_literal"
-                    && Self::char_literal_is_null(&right, source);
-            }
-            // First real statement after the loop didn't match — the classic
-            // pattern always has the null-write immediately after the loop.
-            return false;
+            return matches.then_some((assign, left));
         }
-        false
+        None
     }
 
-    /// Detect off-by-one error in manual string copy (dest[i] = '\0' after loop with i < n).
+    /// The operands of `condition` joined by `&&`, parentheses looked
+    /// through: each must hold for the body to run.
+    fn conjuncts<'t>(condition: Node<'t>, out: &mut Vec<Node<'t>>) {
+        let c = Self::unwrap_parens(condition);
+        if c.kind() == "binary_expression"
+            && c.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "&&")
+        {
+            if let Some(left) = c.child_by_field_name("left") {
+                Self::conjuncts(left, out);
+            }
+            if let Some(right) = c.child_by_field_name("right") {
+                Self::conjuncts(right, out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+
+    /// The variable a relational conjunct bounds from above (`v < E`,
+    /// `v <= E`, `E > v`, `E >= v`), with the bound operand.
+    fn upper_bounded<'t>(conjunct: &Node<'t>, source: &str) -> Option<(String, Node<'t>)> {
+        if conjunct.kind() != "binary_expression" {
+            return None;
+        }
+        let op = conjunct.child_by_field_name("operator")?.kind();
+        let left = Self::unwrap_parens(conjunct.child_by_field_name("left")?);
+        let right = Self::unwrap_parens(conjunct.child_by_field_name("right")?);
+        let (var, bound) = match op {
+            "<" | "<=" => (left, right),
+            ">" | ">=" => (right, left),
+            _ => return None,
+        };
+        (var.kind() == "identifier")
+            .then(|| (ast_utils::get_node_text(&var, source).to_string(), bound))
+    }
+
+    /// Off-by-one in a manual string copy: `dest[i] = '\0'` right after a
+    /// loop whose condition bounds `i` only by `i < n`.
     ///
-    /// Structural version of the classic Juliet pattern
-    /// `for (i = 0; i < n; ++i) { dest[i] = src[i]; } dest[i] = '\0';` —
-    /// `i` equals `n` once the loop exits, so `dest[n]` is one past the
-    /// last valid index (should be `dest[i - 1]` or the loop bound should
-    /// be `i < n - 1`).
-    fn detect_off_by_one_error(&self, node: &Node, source: &str) -> bool {
+    /// Structural version of the classic pattern
+    /// `for (i = 0; src[i] && i < n; ++i) { dest[i] = src[i]; } dest[i] = '\0';`
+    /// -- `i` may equal `n` once the loop exits, so `dest[n]` is one past
+    /// the last valid index of an `n`-element `dest` (it should be
+    /// `dest[i - 1]`, or the bound `i < n - 1`). Every conjunct of the
+    /// condition is read: another one bounding `i` (`i < sizeof(dest) - 1`)
+    /// makes the exit index that bound's, not `n`. A store into an array
+    /// whose size is declared is left to the terminator-store check, which
+    /// compares the exit index with the size itself; this shape is for a
+    /// destination sized only by the `n` its caller passes. Gives each such
+    /// store's assignment and subscript.
+    fn detect_off_by_one_error<'t>(
+        &self,
+        node: &Node<'t>,
+        source: &str,
+    ) -> Vec<(Node<'t>, Node<'t>)> {
+        let mut found = Vec::new();
         if node.kind() != "function_definition" {
-            return false;
+            return found;
         }
 
         for loop_node in
@@ -1516,31 +1563,30 @@ impl Str31C {
             let Some(condition) = loop_node.child_by_field_name("condition") else {
                 continue;
             };
-            let condition = Self::unwrap_parens(condition);
-
-            // Find a `<` comparison anywhere in the condition (root included) —
-            // covers both a bare `i < n` condition and a compound guard like
-            // `src[i] && (i < n)`, which still off-by-ones once `i == n`.
-            let bare_lt_bound = query::find_descendants_of_kind(condition, "binary_expression")
-                .into_iter()
-                .filter(|c| {
-                    c.child_by_field_name("operator")
-                        .is_some_and(|o| ast_utils::get_node_text(&o, source) == "<")
-                })
-                .find_map(|c| {
-                    let left = c.child_by_field_name("left")?;
-                    let right = c.child_by_field_name("right")?;
-                    // Bound must be a bare identifier (`i < n`) — `i < n - 1`
-                    // (any subtraction) is the safe form, deliberately unmatched.
-                    if left.kind() == "identifier" && right.kind() == "identifier" {
-                        Some(ast_utils::get_node_text(&left, source))
-                    } else {
-                        None
-                    }
-                });
-            let Some(loop_var) = bare_lt_bound else {
+            let mut conjuncts = Vec::new();
+            Self::conjuncts(condition, &mut conjuncts);
+            let bounds: Vec<(String, Node)> = conjuncts
+                .iter()
+                .filter_map(|c| Self::upper_bounded(c, source))
+                .collect();
+            // Exactly one bound on the variable, the bare `i < n`.
+            let Some(loop_var) = bounds.iter().find_map(|(var, bound)| {
+                let bare_lt = bound.kind() == "identifier"
+                    && bound
+                        .parent()
+                        .and_then(|p| p.child_by_field_name("operator"))
+                        .is_some_and(|o| o.kind() == "<")
+                    && bound
+                        .parent()
+                        .and_then(|p| p.child_by_field_name("right"))
+                        .is_some_and(|r| Self::unwrap_parens(r).id() == bound.id());
+                bare_lt.then_some(var.as_str())
+            }) else {
                 continue;
             };
+            if bounds.iter().filter(|(var, _)| var == loop_var).count() != 1 {
+                continue;
+            }
 
             if !Self::loop_increments_var(&loop_node, loop_var, source) {
                 continue;
@@ -1560,12 +1606,30 @@ impl Str31C {
                 continue;
             }
 
-            if Self::next_statement_writes_null_at_index(&loop_node, loop_var, source) {
-                return true; // Off-by-one: loop_var might equal the bound, accessing out of bounds
+            let Some((assign, subscript)) =
+                Self::next_statement_writes_null_at_index(&loop_node, loop_var, source)
+            else {
+                continue;
+            };
+            // A declared array's size is the terminator-store check's to
+            // compare with.
+            let sized_array =
+                terminator_store::terminator_store(&assign, source).is_some_and(|store| {
+                    resolve_declared_array_size_in_file(
+                        &store.base,
+                        ast_utils::get_node_text(&store.base, source),
+                        source,
+                        &self.macros.borrow(),
+                        &self.file_arrays.borrow(),
+                    )
+                    .is_some()
+                });
+            if !sized_array {
+                found.push((assign, subscript));
             }
         }
 
-        false
+        found
     }
 
     /// Whether `condition` is a null-terminated string-walk test:
@@ -2271,12 +2335,15 @@ impl Str31C {
         self.check_dangerous_call(node, source, root, violations);
 
         // Check for off-by-one errors in manual string copy (dest[i] after loop with i < n)
-        if self.detect_off_by_one_error(node, source) {
-            let start_point = node.start_position();
+        for (_, subscript) in self.detect_off_by_one_error(node, source) {
+            let start_point = subscript.start_position();
             violations.push(RuleViolation {
                 rule_id: self.rule_id().to_string(),
                 severity: Severity::Medium,
-                message: "Off-by-one error: accessing array[i] after loop with condition 'i < n' can access out-of-bounds memory when i == n".to_string(),
+                message: format!(
+                    "Off-by-one error: '{}' after a loop bounded by 'i < n' writes past the end when i == n",
+                    ast_utils::get_node_text(&subscript, source)
+                ),
                 file_path: String::new(),
                 line: start_point.row + 1,
                 column: start_point.column + 1,
