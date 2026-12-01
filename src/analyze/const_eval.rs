@@ -3366,32 +3366,13 @@ fn try_evaluate_range_uncached(
         // `value1 == INT_MAX` from the definite-overflow check. A plain `=`
         // evaluates to its RHS.
         "assignment_expression" => {
-            let left = node.child_by_field_name("left")?;
-            let right = node.child_by_field_name("right")?;
-            let rr = try_evaluate_range_inner(&right, source, macros, var_ranges, None, memo)?;
-            let op_text = assignment_operator_text(node, source);
-            if op_text == "=" {
-                return stored_in_narrow_target(&left, rr, source, macros);
+            let (left, computed, converted) =
+                assignment_arithmetic(node, source, macros, var_ranges, memo)?;
+            if converted {
+                stored_in_narrow_target(&left, computed, source, macros)
+            } else {
+                Some(computed)
             }
-            let Some(lr) = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo)
-            else {
-                return (op_text == "%=")
-                    .then(|| remainder_of_unknown(&left, node, &rr, source))
-                    .flatten();
-            };
-            let computed = match op_text.as_str() {
-                "+=" => lr.add(&rr),
-                "-=" => lr.sub(&rr),
-                "*=" => lr.mul(&rr),
-                "/=" => lr.div(&rr),
-                "%=" => lr.rem(&rr),
-                "<<=" => lr.shl(&rr),
-                "&=" => lr.bitand(&rr),
-                "|=" => lr.bitor(&rr),
-                "^=" => lr.bitxor(&rr),
-                _ => None,
-            }?;
-            stored_in_narrow_target(&left, computed, source, macros)
         }
         "unary_expression" => {
             let arg = node.child_by_field_name("argument")?;
@@ -3470,6 +3451,46 @@ fn try_evaluate_range_uncached(
     }
 }
 
+/// An assignment's target, the range of the value it computes before that
+/// value is converted to the target's type (the right operand of `=`, `E op
+/// R` of `E op= R`), and whether that conversion still applies: the
+/// remainder of a dividend whose range is unknown is already bounded by
+/// what the remainder can be, and is taken as it is.
+fn assignment_arithmetic<'t>(
+    node: &Node<'t>,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    memo: Option<&ConstMemo>,
+) -> Option<(Node<'t>, ValueRange, bool)> {
+    let left = node.child_by_field_name("left")?;
+    let right = node.child_by_field_name("right")?;
+    let rr = try_evaluate_range_inner(&right, source, macros, var_ranges, None, memo)?;
+    let op_text = assignment_operator_text(node, source);
+    if op_text == "=" {
+        return Some((left, rr, true));
+    }
+    let Some(lr) = try_evaluate_range_inner(&left, source, macros, var_ranges, None, memo) else {
+        return (op_text == "%=")
+            .then(|| remainder_of_unknown(&left, node, &rr, source))
+            .flatten()
+            .map(|r| (left, r, false));
+    };
+    let computed = match op_text.as_str() {
+        "+=" => lr.add(&rr),
+        "-=" => lr.sub(&rr),
+        "*=" => lr.mul(&rr),
+        "/=" => lr.div(&rr),
+        "%=" => lr.rem(&rr),
+        "<<=" => lr.shl(&rr),
+        "&=" => lr.bitand(&rr),
+        "|=" => lr.bitor(&rr),
+        "^=" => lr.bitxor(&rr),
+        _ => None,
+    }?;
+    Some((left, computed, true))
+}
+
 /// An increment or decrement's operand `E`, whether its operator is a
 /// prefix one, and the range of the arithmetic it does, `E + 1` or `E - 1`,
 /// before that result is converted back to `E`'s type.
@@ -3498,9 +3519,10 @@ fn update_arithmetic<'t>(
 
 /// The range of the arithmetic `node` does, which is what a question of
 /// whether it fits a width, or wraps, asks about. That is its value, except
-/// for an increment or decrement: the value of `++c` is the one stored in
-/// `c` (C11 6.5.3.1p2, 6.5.16p3), which a narrow `c` always holds, while the
-/// `c + 1` computed before that store may not fit `c`'s type.
+/// for an assignment, increment or decrement: the value of `c += 1` or
+/// `++c` is the one stored in `c` (C11 6.5.16p3, 6.5.3.1p2), which a narrow
+/// `c` always holds, while the `c + 1` computed before that store may not
+/// fit `c`'s type.
 fn arithmetic_range(
     node: &Node,
     source: &str,
@@ -3508,8 +3530,16 @@ fn arithmetic_range(
     var_ranges: &VarRangeMap,
     memo: Option<&ConstMemo>,
 ) -> Option<ValueRange> {
-    if node.kind() == "update_expression" {
-        return update_arithmetic(node, source, macros, var_ranges, None, memo).map(|(_, _, r)| r);
+    match node.kind() {
+        "update_expression" => {
+            return update_arithmetic(node, source, macros, var_ranges, None, memo)
+                .map(|(_, _, r)| r);
+        }
+        "assignment_expression" => {
+            return assignment_arithmetic(node, source, macros, var_ranges, memo)
+                .map(|(_, r, _)| r);
+        }
+        _ => {}
     }
     try_evaluate_range_inner(node, source, macros, var_ranges, None, memo)
 }
