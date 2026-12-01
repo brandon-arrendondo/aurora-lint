@@ -469,6 +469,14 @@ pub struct FunctionSummary {
     /// proof: `can_return_null` stands as the body left it.
     #[serde(default)]
     pub nonnull_return_unless: Option<NonNullReturnDeps>,
+    /// Set when every return is either non-null by construction or the
+    /// parameter at this index, which the body only steps (`s++`,
+    /// `s += n`) and never takes the address of or hands to a call:
+    /// the result is null exactly when that argument is, so a caller's
+    /// non-null argument gives a non-null result. `can_return_null` stays
+    /// set, for a caller that cannot tell.
+    #[serde(default)]
+    pub returns_param: Option<usize>,
     /// Whether this function returns dynamically allocated memory.
     pub returns_allocation: bool,
     /// Whether the declared return type is a pointer. Gates
@@ -2501,7 +2509,11 @@ fn settle_return_nullness(
     }
     if check_all_returns_nonnull(body, source) {
         summary.can_return_null = false;
-    } else if let Some(deps) = nonnull_return_deps(body, source, text_end) {
+        return;
+    }
+    let (deps, returned_param) = nonnull_return_deps(body, source, text_end);
+    summary.returns_param = returned_param;
+    if let Some(deps) = deps {
         // Every return is non-null by construction, or through a local
         // every write of which is; what is left is settled against the
         // other summaries.
@@ -2515,17 +2527,28 @@ fn settle_return_nullness(
 
 /// What every `return` in `body` needs for the function never to return NULL,
 /// or `None` when some return has no such proof. A returned value is
-/// non-null by construction (`&x`, a string literal, a `?:` whose arms both
-/// are), a callee's result (settled later against that callee's summary), or
+/// non-null by construction (`&x`, a string literal, an array object, which
+/// decays to the address of its first element, or such an array plus or
+/// minus an offset, a `?:` whose arms both are), a callee's result (settled later against that callee's summary), or
 /// a local every write of which in the body is one of those. The local is
 /// found by resolving each occurrence to its declarator (ADR-0006), never by
 /// spelling; taking its address, a compound assignment or `++`/`--` on it
 /// defeats the proof, and so does a `static` local with no initializer,
 /// which is NULL until written. A call it is passed to is recorded, since
 /// only a macro can reassign an argument and the macro table is not
-/// complete here. A returned parameter or global stays unproven: what it
-/// holds is its caller's business.
-fn nonnull_return_deps(body: &Node, source: &str, text_end: usize) -> Option<NonNullReturnDeps> {
+/// complete here. A returned name the body dereferences on every path to
+/// the return, after its last write, is non-null too: had it been NULL,
+/// the function would not have got there (`while (*s == ' ') s++;
+/// return s;`). A returned parameter or global stays unproven otherwise:
+/// what it holds is its caller's business. The second answer is the
+/// parameter every unproven return gives back, when that is one
+/// parameter the body only steps (see [`FunctionSummary::returns_param`])
+/// and the other returns need nothing from other summaries.
+fn nonnull_return_deps(
+    body: &Node,
+    source: &str,
+    text_end: usize,
+) -> (Option<NonNullReturnDeps>, Option<usize>) {
     use crate::utility::cert_c::ast_utils;
 
     fn collect_returns<'a>(node: Node<'a>, source: &str, text_end: usize, out: &mut Vec<Node<'a>>) {
@@ -2541,12 +2564,36 @@ fn nonnull_return_deps(body: &Node, source: &str, text_end: usize) -> Option<Non
         }
     }
 
+    // An array object, or arithmetic on one (`table + i`, `i + table`,
+    // `table + n - 1`): a pointer into (or just past) the array, which is
+    // never null.
+    fn array_address(e: &Node, source: &str) -> bool {
+        let e = init_state::strip_arg_casts(e);
+        match e.kind() {
+            "identifier" => names_array_object(&e, source),
+            "binary_expression" => {
+                let side = |f: &str| {
+                    e.child_by_field_name(f)
+                        .is_some_and(|n| array_address(&n, source))
+                };
+                match e.child_by_field_name("operator").map(|o| o.kind()) {
+                    Some("+") => side("left") || side("right"),
+                    // `end - table` is a count, not a pointer.
+                    Some("-") => side("left") && !side("right"),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     // A value the local may be given, or a returned expression other than a
     // local: `Err` when it may be NULL.
     fn value_deps(expr: &Node, source: &str, deps: &mut NonNullReturnDeps) -> Result<(), ()> {
         let e = init_state::strip_arg_casts(expr);
         match e.kind() {
             "string_literal" | "concatenated_string" => Ok(()),
+            "identifier" | "binary_expression" if array_address(&e, source) => Ok(()),
             "pointer_expression"
                 if e.child_by_field_name("operator").map(|o| o.kind()) == Some("&") =>
             {
@@ -2683,20 +2730,351 @@ fn nonnull_return_deps(body: &Node, source: &str, text_end: usize) -> Option<Non
     let mut returns = Vec::new();
     collect_returns(*body, source, text_end, &mut returns);
     if returns.is_empty() {
-        return None;
+        return (None, None);
     }
     let mut deps = NonNullReturnDeps::default();
+    let mut returned_param = None;
     for ret in returns {
-        let value = ret.named_child(0)?;
+        let Some(value) = ret.named_child(0) else {
+            return (None, None);
+        };
         let stripped = init_state::strip_arg_casts(&value);
         let proved = if stripped.kind() == "identifier" {
-            local_deps(&stripped, body, source, &mut deps)
+            if names_array_object(&stripped, source)
+                || dereferenced_before_return(&ret, &stripped, source)
+            {
+                Ok(())
+            } else if let Some(i) = stepped_parameter_index(&stripped, body, source) {
+                if returned_param.is_some_and(|p| p != i) {
+                    return (None, None);
+                }
+                returned_param = Some(i);
+                Ok(())
+            } else {
+                local_deps(&stripped, body, source, &mut deps)
+            }
         } else {
             value_deps(&value, source, &mut deps)
         };
-        proved.ok()?;
+        if proved.is_err() {
+            return (None, None);
+        }
     }
-    Some(deps)
+    match returned_param {
+        Some(i) if deps.callees.is_empty() && deps.macro_args.is_empty() => (None, Some(i)),
+        Some(_) => (None, None),
+        None => (Some(deps), None),
+    }
+}
+
+/// Whether `ident` names an array object (`static char buf[64]`, a local
+/// array, an `extern` one): used as a value it decays to the address of
+/// its first element, which is never null. A parameter declared as an
+/// array is a pointer, and is not one.
+pub(crate) fn names_array_object(ident: &Node, source: &str) -> bool {
+    let Ok(name) = ident.utf8_text(source.as_bytes()) else {
+        return false;
+    };
+    crate::utility::cert_c::ast_utils::resolve_identifier_declarator(ident, name, source)
+        .is_some_and(|(decl, declarator)| {
+            decl.kind() != "parameter_declaration"
+                && crate::utility::cert_c::expr_type::declarator_shape(&declarator).ends_with('[')
+        })
+}
+
+/// Whether `operand` (through parentheses and casts) is the very object
+/// `declarator` declares.
+fn names_declarator(operand: &Node, declarator: &Node, source: &str) -> bool {
+    let operand = init_state::strip_arg_casts(operand);
+    operand.kind() == "identifier"
+        && operand.utf8_text(source.as_bytes()).is_ok_and(|name| {
+            crate::utility::cert_c::ast_utils::resolve_identifier_declarator(&operand, name, source)
+                .is_some_and(|(_, d)| d.id() == declarator.id())
+        })
+}
+
+/// Whether evaluating `node` always dereferences the object `declarator`
+/// declares (`*s`, `s[i]`, `s->f`): not only under the right of `&&` or
+/// `||`, an arm of `?:`, or `sizeof`, which may not evaluate it.
+fn always_dereferences(node: &Node, declarator: &Node, source: &str) -> bool {
+    let operand = match node.kind() {
+        "pointer_expression"
+            if node.child_by_field_name("operator").map(|o| o.kind()) == Some("*") =>
+        {
+            node.child_by_field_name("argument")
+        }
+        "subscript_expression" => node.child_by_field_name("argument"),
+        "field_expression"
+            if node.child_by_field_name("operator").map(|o| o.kind()) == Some("->") =>
+        {
+            node.child_by_field_name("argument")
+        }
+        _ => None,
+    };
+    if operand.is_some_and(|o| names_declarator(&o, declarator, source)) {
+        return true;
+    }
+    match node.kind() {
+        // `assert` is a macro that `NDEBUG` empties.
+        "call_expression"
+            if node
+                .child_by_field_name("function")
+                .is_some_and(|f| f.utf8_text(source.as_bytes()) == Ok("assert")) =>
+        {
+            false
+        }
+        // A GNU statement expression's block may branch around its reads.
+        "sizeof_expression"
+        | "alignof_expression"
+        | "offsetof_expression"
+        | "compound_statement"
+        | "statement_expression" => false,
+        "binary_expression"
+            if matches!(
+                node.child_by_field_name("operator").map(|o| o.kind()),
+                Some("&&" | "||")
+            ) =>
+        {
+            node.child_by_field_name("left")
+                .is_some_and(|l| always_dereferences(&l, declarator, source))
+        }
+        "conditional_expression" => node
+            .child_by_field_name("condition")
+            .is_some_and(|c| always_dereferences(&c, declarator, source)),
+        _ => node
+            .named_child_nodes()
+            .any(|c| always_dereferences(&c, declarator, source)),
+    }
+}
+
+/// Whether `node` may change what the object `declarator` declares holds:
+/// an assignment to it, `++`/`--` on it, its address taken, or the name
+/// handed to a call, which may be a macro that assigns it.
+fn may_write(node: &Node, declarator: &Node, source: &str) -> bool {
+    if node.kind() == "argument_list"
+        && node
+            .named_child_nodes()
+            .any(|a| names_declarator(&a, declarator, source))
+    {
+        return true;
+    }
+    let target = match node.kind() {
+        "assignment_expression" => node.child_by_field_name("left"),
+        "update_expression" => node.child_by_field_name("argument"),
+        "pointer_expression"
+            if node.child_by_field_name("operator").map(|o| o.kind()) == Some("&") =>
+        {
+            node.child_by_field_name("argument")
+        }
+        _ => None,
+    };
+    target.is_some_and(|t| names_declarator(&t, declarator, source))
+        || node
+            .named_child_nodes()
+            .any(|c| may_write(&c, declarator, source))
+}
+
+/// Whether a `break` (or a `goto`, which may leave too) in `body` leaves the
+/// loop it belongs to, not one nested in it or a `switch`.
+fn leaves_loop(node: &Node) -> bool {
+    match node.kind() {
+        "break_statement" | "goto_statement" => true,
+        "for_statement" | "while_statement" | "do_statement" | "switch_statement" => {
+            // A `goto` in a nested loop leaves this one too; a `break` does not.
+            let mut pending: Vec<Node> = node.named_child_nodes().collect();
+            while let Some(n) = pending.pop() {
+                if n.kind() == "goto_statement" {
+                    return true;
+                }
+                pending.extend(n.named_child_nodes());
+            }
+            false
+        }
+        _ => node.named_child_nodes().any(|c| leaves_loop(&c)),
+    }
+}
+
+/// Whether `node` holds a label anywhere, which a `goto` may enter.
+fn contains_label(node: &Node) -> bool {
+    let mut pending = vec![*node];
+    while let Some(n) = pending.pop() {
+        if n.kind() == "labeled_statement" {
+            return true;
+        }
+        pending.extend(n.named_child_nodes());
+    }
+    false
+}
+
+/// Whether `decl` declares a parameter or a block-scope object with
+/// automatic storage: one no callee can assign behind the function's back.
+fn declares_automatic(decl: &Node, source: &str) -> bool {
+    use crate::utility::cert_c::ast_utils::declaration_has_storage_class;
+    if decl.kind() == "parameter_declaration" {
+        return true;
+    }
+    if decl.kind() != "declaration"
+        || declaration_has_storage_class(decl, "static", source)
+        || declaration_has_storage_class(decl, "extern", source)
+    {
+        return false;
+    }
+    let mut up = decl.parent();
+    while let Some(n) = up {
+        match n.kind() {
+            "compound_statement" | "for_statement" => return true,
+            "translation_unit" | "function_definition" => return false,
+            _ => up = n.parent(),
+        }
+    }
+    false
+}
+
+/// Whether the address of the object `declarator` declares is taken
+/// anywhere in the function holding `at`: a write through it is invisible.
+fn address_taken_in_function(at: &Node, declarator: &Node, source: &str) -> bool {
+    let mut up = at.parent();
+    while let Some(n) = up {
+        if n.kind() == "function_definition" {
+            break;
+        }
+        up = n.parent();
+    }
+    let Some(body) = up.and_then(|f| f.child_by_field_name("body")) else {
+        return true;
+    };
+    let mut pending = vec![body];
+    while let Some(n) = pending.pop() {
+        if n.kind() == "pointer_expression"
+            && n.child_by_field_name("operator").map(|o| o.kind()) == Some("&")
+            && n.child_by_field_name("argument")
+                .is_some_and(|a| names_declarator(&a, declarator, source))
+        {
+            return true;
+        }
+        pending.extend(n.named_child_nodes());
+    }
+    false
+}
+
+/// Whether the name `ret` returns is dereferenced on every path to `ret`
+/// after its last write, read from the statements before it in its block:
+/// one that always dereferences it, or a loop whose condition does and
+/// which only its condition leaves (`while (*s == ' ') s++;`), since the
+/// condition is evaluated on the final value (unless it writes the name
+/// itself). A statement that may write
+/// it first, or a label anywhere in one (a jump may enter there), ends the
+/// search. Only a parameter or an automatic local whose address the
+/// function never takes qualifies: a call may assign a global or a static,
+/// and a write through an alias is not seen.
+fn dereferenced_before_return(ret: &Node, returned: &Node, source: &str) -> bool {
+    let Ok(name) = returned.utf8_text(source.as_bytes()) else {
+        return false;
+    };
+    let Some((decl, declarator)) =
+        crate::utility::cert_c::ast_utils::resolve_identifier_declarator(returned, name, source)
+    else {
+        return false;
+    };
+    if !declares_automatic(&decl, source) || address_taken_in_function(ret, &declarator, source) {
+        return false;
+    }
+    let mut statement = ret.prev_named_sibling();
+    while let Some(s) = statement {
+        if contains_label(&s) {
+            return false;
+        }
+        match s.kind() {
+            "while_statement" | "do_statement" | "for_statement" => {
+                let condition = s.child_by_field_name("condition");
+                // `while (*s++ == ' ');` steps past what it read.
+                return condition.is_some_and(|c| {
+                    always_dereferences(&c, &declarator, source)
+                        && !may_write(&c, &declarator, source)
+                }) && !s
+                    .child_by_field_name("body")
+                    .is_some_and(|b| leaves_loop(&b));
+            }
+            "comment" => {}
+            _ => {
+                if may_write(&s, &declarator, source) {
+                    return false;
+                }
+                // Only what the statement always evaluates: an expression
+                // statement or a declaration, or the condition of an `if`
+                // or `switch`, never what an arm, a case or a nested block
+                // may skip.
+                let evaluated = match s.kind() {
+                    "expression_statement" | "declaration" => Some(s),
+                    "if_statement" | "switch_statement" => s.child_by_field_name("condition"),
+                    _ => None,
+                };
+                if evaluated.is_some_and(|e| always_dereferences(&e, &declarator, source)) {
+                    return true;
+                }
+            }
+        }
+        statement = s.prev_named_sibling();
+    }
+    false
+}
+
+/// The index of the parameter `ident` names, when the body only steps it
+/// (`s++`, `--s`, `s += n`, `s -= n`, `s = s + n`) and never takes its
+/// address or hands it to a call, which might be a macro that assigns it.
+fn stepped_parameter_index(ident: &Node, body: &Node, source: &str) -> Option<usize> {
+    let name = ident.utf8_text(source.as_bytes()).ok()?;
+    let (decl, declarator) =
+        crate::utility::cert_c::ast_utils::resolve_identifier_declarator(ident, name, source)?;
+    // An integer parameter cast to a pointer is no argument's pointer state.
+    let shape = crate::utility::cert_c::expr_type::declarator_shape(&declarator);
+    if decl.kind() != "parameter_declaration" || !(shape.starts_with('*') || shape.starts_with('['))
+    {
+        return None;
+    }
+    let list = decl.parent().filter(|l| l.kind() == "parameter_list")?;
+    let index = list
+        .named_child_nodes()
+        .filter(|p| p.kind() == "parameter_declaration")
+        .position(|p| p.id() == decl.id())?;
+    let mut pending = vec![*body];
+    while let Some(n) = pending.pop() {
+        pending.extend(n.named_child_nodes());
+        let stepped = |operand: Option<Node>| {
+            operand.is_some_and(|o| names_declarator(&o, &declarator, source))
+        };
+        match n.kind() {
+            "assignment_expression" if stepped(n.child_by_field_name("left")) => {
+                let step = match n.child_by_field_name("operator").map(|o| o.kind()) {
+                    Some("+=" | "-=") => true,
+                    Some("=") => n
+                        .child_by_field_name("right")
+                        .map(|r| init_state::strip_arg_casts(&r))
+                        .is_some_and(|r| {
+                            r.kind() == "binary_expression"
+                                && matches!(
+                                    r.child_by_field_name("operator").map(|o| o.kind()),
+                                    Some("+" | "-")
+                                )
+                                && stepped(r.child_by_field_name("left"))
+                        }),
+                    _ => false,
+                };
+                if !step {
+                    return None;
+                }
+            }
+            "pointer_expression"
+                if n.child_by_field_name("operator").map(|o| o.kind()) == Some("&")
+                    && stepped(n.child_by_field_name("argument")) =>
+            {
+                return None;
+            }
+            "argument_list" if n.named_child_nodes().any(|a| stepped(Some(a))) => return None,
+            _ => {}
+        }
+    }
+    Some(index)
 }
 
 /// Settle each [`FunctionSummary::nonnull_return_unless`] against the other
@@ -5139,6 +5517,14 @@ pub fn merge_summary_variant(existing: &mut FunctionSummary, mut summary: Functi
             (ours, theirs) => ours.or(theirs),
         }
     };
+    // A result null exactly when argument `i` is holds for the name when
+    // every definition either returns that or never returns NULL.
+    let returns_param =
+        |s: &FunctionSummary, i: usize| !s.can_return_null || s.returns_param == Some(i);
+    existing.returns_param = existing
+        .returns_param
+        .or(summary.returns_param)
+        .filter(|&i| returns_param(existing, i) && returns_param(&summary, i));
     existing.can_return_null |= summary.can_return_null;
     // Same direction, same reason: if ANY definition linked under this name
     // hands back a fresh block, a caller that drops the result may be

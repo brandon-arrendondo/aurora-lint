@@ -584,6 +584,10 @@ fn resolve_pointer_init_state(
     state: &mut StateMap,
     summaries: &(impl SummaryLookup + ?Sized),
 ) {
+    if let Some(through) = returned_argument_state(value, source, state, summaries) {
+        state.insert(var_name, through);
+        return;
+    }
     let rval = classify_rvalue_null(value, source, summaries);
     if rval == NullState::NotNull {
         if let Some(propagated) = try_propagate_notnull_source_state(value, source, state) {
@@ -597,6 +601,60 @@ fn resolve_pointer_init_state(
         propagate_cast_pointee_state(&var_name, value, source, state);
     }
     state.insert(var_name, rval);
+}
+
+/// The state of a call's result that is null exactly when one of its
+/// arguments is (`FunctionSummary::returns_param`): `skip(buf)` or
+/// `same("abc")` is not null, `same(p)` is what `p` is. `None` for
+/// anything else, or for an argument whose state is not known to be
+/// non-null, which leaves the result to the summary's `can_return_null`.
+fn returned_argument_state(
+    value: &Node,
+    source: &str,
+    state: &StateMap,
+    summaries: &(impl SummaryLookup + ?Sized),
+) -> Option<NullState> {
+    let call = crate::analyze::init_state::strip_arg_casts(value);
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    // A local function pointer spelled like a function is not that function.
+    if function.kind() != "identifier"
+        || crate::analyze::side_effects::designates_object(&function, source)
+    {
+        return None;
+    }
+    let index = summaries.get(&get_text(&function, source))?.returns_param?;
+    let arg = call.child_by_field_name("arguments")?.named_child(index)?;
+    argument_not_null(&arg, source, state).then_some(NullState::NotNull)
+}
+
+/// Whether an argument is provably not null: a string literal, an address,
+/// an array object, a tracked name whose state is `NotNull`, or arithmetic
+/// on one of those (`p + 1`). Anything else, a field or a call, is no proof.
+fn argument_not_null(arg: &Node, source: &str, state: &StateMap) -> bool {
+    let arg = crate::analyze::init_state::strip_arg_casts(arg);
+    match arg.kind() {
+        "string_literal" | "concatenated_string" => true,
+        "pointer_expression" => arg.child_by_field_name("operator").map(|o| o.kind()) == Some("&"),
+        "identifier" => match state.get(&get_text(&arg, source)) {
+            Some(&tracked) => tracked == NullState::NotNull,
+            None => crate::analyze::function_summary::names_array_object(&arg, source),
+        },
+        "binary_expression" => {
+            let side = |f: &str| {
+                arg.child_by_field_name(f)
+                    .is_some_and(|o| argument_not_null(&o, source, state))
+            };
+            match arg.child_by_field_name("operator").map(|o| o.kind()) {
+                Some("+") => side("left") || side("right"),
+                Some("-") => side("left"),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// When a pointer initializer provably resolves to `NotNull` on its own
@@ -862,6 +920,10 @@ fn resolve_assignment_null_state(
     state: &mut StateMap,
     summaries: &(impl SummaryLookup + ?Sized),
 ) {
+    if let Some(through) = returned_argument_state(right, source, state, summaries) {
+        state.insert(left_name, through);
+        return;
+    }
     let new_state = classify_rvalue_null(right, source, summaries);
     if new_state == NullState::NotNull {
         if let Some(propagated) = try_propagate_notnull_source_state(right, source, state) {
