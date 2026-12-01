@@ -72,3 +72,6 @@ outlive any one task.
   ran in is one of them](0018-a-benchmark-run-is-pinned-by-five-things.md)
 - [0019 — Every numeric gate default has a recorded source, calibration, or
   proposed change](0019-gate-defaults-have-a-recorded-basis.md)
+- [0020 — A CWE-labelled benchmark is used for CERT C only where both
+  readings agree; a CWE ruleset gets its own
+  oracle](0020-cert-use-of-cwe-benchmarks-and-a-cwe-oracle.md)

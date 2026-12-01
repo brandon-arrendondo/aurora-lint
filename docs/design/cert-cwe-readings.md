@@ -3,8 +3,9 @@
 **Status:** design reference, 2026-11-30. Decided by the maintainer the same
 day: (1) a CWE-labelled benchmark is used for CERT only where CERT and CWE
 agree on what should be flagged; (2) a CWE ruleset, planned for after v0.8,
-gets its own oracle. Everything else here is analysis to support those two
-rulings, not a decision.
+gets its own oracle. Both are recorded in ADR-0020 (proposed 2026-12-01).
+Everything else here is analysis to support those two rulings, not a
+decision.
 
 **Sources.** CERT's guideline pages and front matter are read from
 `cmu-sei/secure-coding-standards` at `cff73483` (2026-11-25). MITRE's pages are
@@ -247,14 +248,20 @@ vulnerable case; a case labelled safe for CWE-415 may still violate MEM30-C.
 These are also the classes a sanitizer or valgrind can confirm, which gives
 their labels a dynamic provenance no reading has.
 
+ADR-0020 Decision 3 lets one adjudication (recorded as an entry per ruleset),
+a dynamic confirmation or a corroboration cross only on an equal link. A
+containment such as MEM30-C ⊃ CWE-415 makes a CWE-415 vulnerable case strong
+evidence for MEM30-C, and the case is still adjudicated for MEM30-C.
+
 ## 4. Using a CWE-labelled benchmark for CERT
 
 The maintainer's ruling (2026-11-30): **adjudicate only where CERT and CWE
 agree on what should be flagged.** Operationally:
 
 1. **Classify each (guideline, CWE) pair** with CERT's relation where the page
-   gives one, or with a written ruling where it does not: equal, rule ⊂ CWE,
-   CWE ⊂ rule, partial overlap, or disjoint. Record the source.
+   gives one, or with a written ruling where it does not: equal,
+   CWE ⊃ guideline, guideline ⊃ CWE, partial overlap, or disjoint. Record the
+   source.
 2. **A case enters CERT scoring for a guideline only if its condition is in
    the intersection,** on both sides of the label:
    - a vulnerable case inside rule ∩ CWE: the guideline is expected to fire;
@@ -281,8 +288,8 @@ oracle's verdicts do not transfer, for the reasons in §3. It needs at least:
   oracle, not differently in each scorer.
 - **A CWE-to-CERT link table** in CERT's vocabulary (§1), with each link's
   source (CERT note, MITRE taxonomy row, or our ruling). Where a link is
-  "equal" or lies in the agreement zone, one adjudication can serve both
-  oracles. Everywhere else, adjudicate per reading.
+  equal, one adjudication can be recorded as an entry in each. Everywhere
+  else, adjudicate per reading (ADR-0020 Decision 3).
 - **Line-level truth,** since most CWE answer keys are per file or per test
   function (§3.9).
 - **Provenance tiers:** dynamically confirmed, read under a written ruling,
@@ -295,7 +302,10 @@ oracle's verdicts do not transfer, for the reasons in §3. It needs at least:
 ## 6. Open questions
 
 - Which CWE view should be canonical: CWE-1000 (Research Concepts), or CWE-699
-  (Software Development)? It decides ancestor matching (§3.4).
+  (Software Development)? It decides ancestor matching (§3.4). Settled:
+  CWE-1000 at CWE 5.0 (ADR-0020 Decision 4, the maintainer, 2026-12-01).
+  Quotations in this document are from CWE 4.20; re-check them in 5.0 before
+  citing them.
 - Should `[references].cwe` record, per CWE, whether CERT's note agrees,
   disagrees (the two pairs in §2), or is silent?
 - For partial-overlap pairs (§3.3), is a per-case condition list maintainable

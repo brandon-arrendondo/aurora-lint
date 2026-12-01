@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. A 2026-12-01 clarification below (ruled; wording proposed) bounds
+the one label field that names dynamic evidence.
 
 ## Context
 
@@ -210,3 +211,22 @@ vulnerability, not only a rule violation), its label is withheld from the
 public oracle until the fix has landed upstream, and it goes through the
 disclosure process above. That case hasn't arisen; the policy will be
 revisited when it does.
+
+## Clarification (ruled 2026-12-01; wording proposed): the basis of a verdict
+
+ADR-0014 Decision 6 records the basis of each verdict, and "dynamically
+confirmed" is published like any other label field (the maintainer,
+2026-12-01). A basis names the kind of evidence; it does not point at the
+reproducer, the sanitizer output or any other part of the write-up, which
+stays out of the public record as above.
+
+This field is the one bounded exception to two lines above. The 2026-09-20
+clarification says a label does not say "that anyone has exercised it", and
+the 2026-09-23 test asks whether an independent person, given the SHA and the
+public tool, could reach the statement. A "dynamically confirmed" basis says
+the code was exercised, and no one can reach that from the tool alone. It is
+permitted because it names only the kind of evidence. It says nothing about
+severity, reachability or filing: first-pass reads of that kind have often
+been revised, as the 2026-09-20 clarification records. The 2026-09-25
+exception still holds: a label on a CVE-worthy finding is withheld in full,
+its basis included, until the fix has landed upstream.
