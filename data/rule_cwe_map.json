@@ -83,8 +83,7 @@
       "CWE-468"
     ],
     "EXP09-C": [
-      "CWE-121",
-      "CWE-122"
+      "CWE-131"
     ],
     "EXP12-C": [
       "CWE-252"
@@ -281,14 +280,12 @@
     "CWE-121": [
       "ARR30-C",
       "ARR38-C",
-      "EXP09-C",
       "MEM35-C",
       "STR31-C"
     ],
     "CWE-122": [
       "ARR30-C",
       "ARR38-C",
-      "EXP09-C",
       "MEM35-C",
       "STR31-C"
     ],
@@ -304,6 +301,9 @@
     "CWE-127": [
       "ARR30-C",
       "ARR38-C"
+    ],
+    "CWE-131": [
+      "EXP09-C"
     ],
     "CWE-134": [
       "FIO30-C"
@@ -1063,7 +1063,7 @@
   "stats": {
     "toml_count": 302,
     "rules_with_cwe": 74,
-    "unique_cwes": 79,
+    "unique_cwes": 80,
     "rules_with_related_cwe": 118
   }
 }

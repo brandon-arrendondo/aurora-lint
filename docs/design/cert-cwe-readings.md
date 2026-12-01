@@ -182,8 +182,10 @@ the operation's signedness and the guideline's exceptions, not by the label.
 ### 3.6 Recommendations against weakness labels
 
 CERT recommendations (00 to 29) are advice. Several carry verified CWEs:
-EXP09-C (hard-coded sizes instead of `sizeof`) lists CWE-121 and CWE-122 from
-Juliet, while CERT's page lists CWE-805. A recommendation finding on a
+EXP09-C (hard-coded sizes instead of `sizeof`) listed CWE-121 and CWE-122,
+Juliet's directory labels, while CERT's page lists CWE-805. It now lists the
+verified CWE-131, whose Juliet cases (the `CWE131` variants) sit inside those
+two directories, and keeps CWE-805 as related. A recommendation finding on a
 CWE-labelled file is evidence about style, not about the weakness.
 
 **Effect:** on a per-file, per-CWE scorer, one EXP09-C finding anywhere in a
