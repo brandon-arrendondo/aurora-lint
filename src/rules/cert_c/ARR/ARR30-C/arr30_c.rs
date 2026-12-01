@@ -466,6 +466,9 @@ pub struct Arr30C {
     /// The typedefs and struct fields this file sees, which type an index by
     /// the declaration it resolves to.
     visible_types: RefCell<crate::analyze::context::VisibleTypes>,
+    /// The typedefs this file's headers declare, for whether a type name
+    /// between a strcpy length guard and its copy is one.
+    header_typedefs: RefCell<string_copy_guard::HeaderTypedefs>,
 }
 
 /// Represents an index value that can be constant or variable
@@ -586,6 +589,7 @@ impl CertRule for Arr30C {
         *self.project_names.borrow_mut() = Some(ProjectNameTables::of(context));
         *self.project_macro_arms.borrow_mut() = Arc::clone(&context.function_macro_arms);
         *self.include_edges.borrow_mut() = Arc::clone(&context.include_edges);
+        self.header_typedefs.borrow_mut().set_project(context);
         *self.array_typedefs_by_file.borrow_mut() = Arc::clone(&context.array_typedefs_by_file);
         *self.macro_constants.borrow_mut() = context.macro_constants.clone();
         *self.project_validated_params.borrow_mut() = context
@@ -610,6 +614,7 @@ impl CertRule for Arr30C {
         *self.file_path.borrow_mut() = Some(path.to_path_buf());
         *self.include_closure.borrow_mut() = None;
         self.header_typedef_layers.borrow_mut().clear();
+        self.header_typedefs.borrow_mut().set_file(path);
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
@@ -754,6 +759,7 @@ impl Arr30C {
             data_model: Cell::new(IntFacts::default()),
             settings: RefCell::default(),
             visible_types: RefCell::default(),
+            header_typedefs: RefCell::default(),
         }
     }
 
@@ -12190,7 +12196,7 @@ impl Arr30C {
             node,
             source,
             self.settings.borrow().as_deref(),
-            Some(&self.visible_types.borrow()),
+            Some(&self.header_typedefs.borrow()),
         ) {
             return violations;
         }

@@ -13261,47 +13261,69 @@ fn int31_names_the_builds_past_its_cap() {
     );
 }
 
+/// `copy.c`, with `decl` between a strcpy length guard and its copy (line
+/// 13), and `header` included, scanned under `-d` with `other` beside it:
+/// how many of ARR30-C and STR31-C report the copy.
+fn strcpy_guard_reports_with(header: &str, decl: &str, other: Option<&str>) -> usize {
+    let copy = format!(
+        "#include <stdio.h>\n\
+         #include <string.h>\n\
+         static char big[512];\n\
+         #include \"local_types.h\"\n\
+         void f(const char *in) {{\n\
+         \x20   char src[256];\n\
+         \x20   char dst[16];\n\
+         \x20   strncpy(src, in, sizeof src - 1);\n\
+         \x20   src[sizeof src - 1] = '\\0';\n\
+         \x20   if (strlen(src) >= sizeof dst)\n\
+         \x20       return;\n\
+         \x20   {decl}\n\
+         \x20   strcpy(dst, src);\n\
+         \x20   puts(dst);\n\
+         }}\n"
+    );
+    let mut files = vec![("local_types.h", header), ("copy.c", copy.as_str())];
+    if let Some(other) = other {
+        files.push(("other.c", other));
+    }
+    let found = scan_project(&files, "ARR30-C,STR31-C");
+    found.iter().filter(|l| l.contains("copy.c:13:")).count()
+}
+
 #[test]
 fn a_typedef_from_an_included_header_keeps_a_strcpy_length_guard() {
     // A type name between a length guard and its copy may be a macro hiding
-    // a write of the source, unless it resolves to a typedef: here only the
-    // header declares it, which the fixtures cannot show without a project.
-    let copy = "#include <stdio.h>\n\
-                #include <string.h>\n\
-                #include \"local_types.h\"\n\
-                void f(const char *in) {\n\
-                \x20   char src[256];\n\
-                \x20   char dst[16];\n\
-                \x20   strncpy(src, in, sizeof src - 1);\n\
-                \x20   src[sizeof src - 1] = '\\0';\n\
-                \x20   if (strlen(src) >= sizeof dst)\n\
-                \x20       return;\n\
-                \x20   my_len n = 0;\n\
-                \x20   strcpy(dst, src);\n\
-                \x20   printf(\"%s %lu\\n\", dst, n);\n\
-                }\n";
-    let rules = "ARR30-C,STR31-C";
-    let credited = scan_project(
-        &[
-            ("local_types.h", "typedef unsigned long my_len;\n"),
-            ("copy.c", copy),
-        ],
-        rules,
-    );
-    assert!(credited.is_empty(), "{credited:?}");
-    let undeclared = scan_project(
-        &[
-            ("local_types.h", "#define LOCAL_TYPES 1\n"),
-            ("copy.c", copy),
-        ],
-        rules,
-    );
+    // a write of the source, unless it is a typedef the file can see: here
+    // only the header it includes declares it, which the fixtures cannot
+    // show without a project.
+    for (header, decl) in [
+        ("typedef unsigned long my_len;", "my_len n = 0; (void)n;"),
+        ("typedef char *str_p;", "str_p q = 0; (void)q;"),
+        (
+            "typedef struct pt { int x; } point;",
+            "point q = {0}; (void)q;",
+        ),
+        ("typedef int (*cb_fn)(int);", "cb_fn q = 0; (void)q;"),
+    ] {
+        assert_eq!(strcpy_guard_reports_with(header, decl, None), 0, "{header}");
+    }
+    // The control: no header declares the name.
     assert_eq!(
-        undeclared
-            .iter()
-            .filter(|l| l.contains("copy.c:12:"))
-            .count(),
-        2,
-        "{undeclared:?}"
+        strcpy_guard_reports_with("#define LOCAL_TYPES 1", "my_len n = 0; (void)n;", None),
+        2
+    );
+}
+
+#[test]
+fn a_typedef_only_a_file_the_copy_does_not_include_declares_is_no_type_there() {
+    // The included header makes `my_len` a macro writing the source; the
+    // typedef by that name sits in a file nothing here includes.
+    assert_eq!(
+        strcpy_guard_reports_with(
+            "#define my_len src[0] = 1; (void)",
+            "my_len n = 0;",
+            Some("typedef unsigned long my_len;\n"),
+        ),
+        2
     );
 }

@@ -34,12 +34,13 @@
 //!   an argument or through an alias of a global), any name that resolves to
 //!   no declaration, enumeration constant or standard constant (a macro may
 //!   expand to a write: `RESET_SRC;`), a name in type position that is no
-//!   typedef in scope, no typedef a header declares and no standard type
-//!   name (`T x;` with `#define T src = big; (void)`), any such name the
-//!   file also defines as a macro, or inline asm; and the function never takes the
-//!   source's address. A rejecting arm that control never falls out of (it
-//!   ends in a `return`, `goto`, `break`, `continue` or trusted noreturn
-//!   call that the file does not define as a macro, and no `break` or `continue` in it lands outside the construct
+//!   typedef in scope, no typedef a header the file can include declares
+//!   and no standard type name (`T x;` with `#define T src = big; (void)`),
+//!   any such name the file also defines as a macro, or inline asm; and the
+//!   function never takes the source's address. A rejecting arm that
+//!   control never falls out of (it ends in a `return`, `goto`, `break`,
+//!   `continue` or trusted noreturn call that the file does not define as a
+//!   macro, and no `break` or `continue` in it lands outside the construct
 //!   holding the copy) runs nothing before the copy, so it is left out:
 //!   `if (strlen(src) >= sizeof dst) { log(); errno = ERANGE; return -1; }`.
 //!
@@ -54,24 +55,72 @@
 //! file defines by such a name (`#define exit(c) stub_exit(c)`, `#define
 //! STATUS_OK (src = big, 0)`) is what it expands to, so it is refused; one
 //! only a header defines, and a macro redefining `strlen`, are not
-//! modelled. A typedef counts when any file the project prescan read
-//! declares it ([`VisibleTypes`]), not only one this file includes: a known
-//! over-credit for a macro of the same name. `NULL` is read as the null
-//! constant the parser makes of it, even where the file redefines it.
+//! modelled. A typedef counts when this file or a header in its include
+//! closure declares it ([`HeaderTypedefs`]); a header that also defines a
+//! macro by that name is not modelled. `NULL` is read as the null constant
+//! the parser makes of it, even where the file redefines it.
 //! Conservative: a write to an undeclared name between guard and copy
 //! (`errno = 0;` outside a rejecting arm) withdraws the credit, as does a
-//! type name no prescanned file declares.
+//! type name no header the file can include declares, or one a `-D` macro
+//! supplies.
 
 use super::ast_utils::{self, get_node_text};
 use super::expr_type;
 use super::guard_dominance;
 use super::library_effects;
 use super::nonzero_facts::Between;
-use crate::analyze::context::VisibleTypes;
+use crate::analyze::context::{typedef_visible, IncludeClosure, ProjectContext};
 use crate::analyze::noreturn;
 use crate::settings::AnalysisSettings;
 use lang_parsing_substrate::query;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 use tree_sitter::Node;
+
+/// The typedefs the headers a file can include declare, for a rule to keep
+/// per scan: give it the project with [`Self::set_project`] and each file
+/// with [`Self::set_file`]. A typedef counts by [`typedef_visible`]: in this
+/// file or in a header its include closure holds (ADR-0006: a typedef in a
+/// header another file includes declares nothing here).
+#[derive(Default)]
+pub struct HeaderTypedefs {
+    by_file: Arc<HashMap<String, HashSet<String>>>,
+    edges: Arc<HashMap<String, Vec<String>>>,
+    file: Option<(std::path::PathBuf, String)>,
+    closure: OnceCell<Option<IncludeClosure>>,
+}
+
+impl HeaderTypedefs {
+    /// Read the project's typedefs by file and its include graph.
+    pub fn set_project(&mut self, context: &ProjectContext) {
+        self.by_file = Arc::clone(&context.typedef_names_by_file);
+        self.edges = Arc::clone(&context.include_edges);
+        self.closure = OnceCell::new();
+    }
+
+    /// Start on the file at `path`, whose include closure is walked the
+    /// first time a name is asked about.
+    pub fn set_file(&mut self, path: &Path) {
+        let real = crate::analyze::compile_commands::real_path(path);
+        self.file = Some((path.to_path_buf(), real));
+        self.closure = OnceCell::new();
+    }
+
+    /// Whether this file or a header it can include declares a typedef
+    /// `name`; false when the file is unknown.
+    fn declares(&self, name: &str) -> bool {
+        let Some((path, real)) = &self.file else {
+            return false;
+        };
+        let closure = self
+            .closure
+            .get_or_init(|| IncludeClosure::of(&self.edges, path))
+            .as_ref();
+        typedef_visible(&self.by_file, real, closure, name)
+    }
+}
 
 /// True when `call`, a `strcpy(dst, src)` call expression, is governed by a
 /// guard proving `strlen(src) + 1 <= sizeof(dst)` for the same two objects,
@@ -79,13 +128,13 @@ use tree_sitter::Node;
 ///
 /// `settings` decides whether a call to a standard noreturn function
 /// (`abort()`, `exit(1)`) ends a rejecting arm; without them it does not.
-/// `visible` holds the typedefs the file's headers declare, so a type name
-/// only a header declares is no macro use; without it such a name is.
+/// `typedefs` holds the typedefs the file's headers declare, so a type name
+/// only such a header declares is no macro use; without it such a name is.
 pub fn strcpy_fits_by_length_guard(
     call: &Node,
     source: &str,
     settings: Option<&AnalysisSettings>,
-    visible: Option<&VisibleTypes>,
+    typedefs: Option<&HeaderTypedefs>,
 ) -> bool {
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
@@ -145,7 +194,7 @@ pub fn strcpy_fits_by_length_guard(
                 .flatten();
             in_every_configuration_of(&cond, call)
                 && !entered_between(&func, &cond, call)
-                && !touched_between(&func, &proof, call, skipped, &objects, visible, source)
+                && !touched_between(&func, &proof, call, skipped, &objects, typedefs, source)
         })
 }
 
@@ -606,7 +655,7 @@ fn touched_between(
     call: &Node,
     skipped: Option<(usize, usize)>,
     objects: &Objects,
-    visible: Option<&VisibleTypes>,
+    typedefs: Option<&HeaderTypedefs>,
     source: &str,
 ) -> bool {
     let between = Between::new(proof, call, source);
@@ -633,7 +682,7 @@ fn touched_between(
     // (`#define RESET_SRC (src = big)` used as a statement). Only the
     // `strlen` callee is known. An enumeration constant or standard
     // constant is known too, unless the file defines a macro by its name.
-    let macros = std::cell::OnceCell::new();
+    let macros = OnceCell::new();
     let defines_macro = |n: &Node, name: &str| {
         macros
             .get_or_init(|| file_macro_names(n, source))
@@ -655,10 +704,11 @@ fn touched_between(
     };
     // The same for a name in type position, which a macro may hide a write
     // in (`#define T src = big; (void)` then `T x;`): it must resolve to a
-    // typedef in scope or one a prescanned header declares, or be a
+    // typedef in scope or one a header this file can include declares, or
+    // be a
     // standard type name, and not be a macro the file defines. A struct,
     // union or enum tag is no macro use.
-    let header_typedef = |name: &str| visible.is_some_and(|v| v.typedef_types.contains_key(name));
+    let header_typedef = |name: &str| typedefs.is_some_and(|t| t.declares(name));
     let unresolved_type = |n: &Node| {
         let tag = n.parent().is_some_and(|p| {
             matches!(
@@ -717,8 +767,8 @@ fn file_defines_macro(node: &Node, name: &str, source: &str) -> bool {
 }
 
 /// The names the file holding `node` defines a macro by, in any arm.
-fn file_macro_names<'s>(node: &Node, source: &'s str) -> std::collections::HashSet<&'s str> {
-    let mut names = std::collections::HashSet::new();
+fn file_macro_names<'s>(node: &Node, source: &'s str) -> HashSet<&'s str> {
+    let mut names = HashSet::new();
     let mut stack = vec![ast_utils::tree_root(node)];
     while let Some(n) = stack.pop() {
         if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
