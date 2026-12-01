@@ -1697,9 +1697,16 @@ struct EqPred {
 impl EqPred {
     /// Whether no value of `lv` satisfies both `self` and `other`.
     fn disjoint_from(&self, other: &EqPred) -> bool {
-        if self.lv != other.lv || self.decl.is_none() || self.decl != other.decl {
-            return false;
-        }
+        self.lv == other.lv
+            && self.decl.is_some()
+            && self.decl == other.decl
+            && self.constants_disjoint_from(other)
+    }
+
+    /// Whether no value satisfies both tests, read as tests of one value:
+    /// what [`Self::disjoint_from`] asks beyond whether both speak of the
+    /// same object.
+    fn constants_disjoint_from(&self, other: &EqPred) -> bool {
         match (self.negated, other.negated) {
             (false, false) => self.constants.is_disjoint(&other.constants),
             (false, true) => self.constants.is_subset(&other.constants),
@@ -1967,11 +1974,25 @@ struct IndexedWrite {
 }
 
 /// What a function-like macro invocation may write, beyond what a call
-/// with the same arguments would: the written parameter positions, after
-/// nested macros expand, and the identifiers its body names that are not
-/// parameters (`#define RETRY() (rc = g())` writes the caller's `rc`).
-/// `None` for an invocation whose definition is not known.
-type MacroWrites = Option<(Vec<usize>, Vec<String>)>;
+/// with the same arguments would (see [`KnownMacroWrites`]). `None` for an
+/// invocation whose definition is not known.
+type MacroWrites = Option<KnownMacroWrites>;
+
+/// What a function-like macro whose definition is known may write.
+#[derive(Clone)]
+struct KnownMacroWrites {
+    /// The parameter positions it writes, after nested macros expand.
+    written: Vec<usize>,
+    /// The identifiers its body names that are not parameters
+    /// (`#define RETRY() (rc = g())` writes the caller's `rc`).
+    free: Vec<String>,
+    /// The parameter positions whose address it takes
+    /// (`#define REG(x) reg(&(x))`): the pointer may be kept by whatever
+    /// it is handed to.
+    addressed: Vec<usize>,
+    /// The identifiers that are not parameters whose address it takes.
+    addressed_free: Vec<String>,
+}
 
 /// The function-like macros a write search reads, and what each one is
 /// found to write (memoised per name).
@@ -2004,7 +2025,17 @@ impl MacroWriteTable<'_> {
                 .into_iter()
                 .filter(|id| !m.params.iter().any(|p| p == id))
                 .collect();
-            Some((written, free))
+            let (addressed, addressed_free) = crate::analyze::macro_expand::macro_address_taken(
+                self.table,
+                name,
+                &is_all_caps_name,
+            );
+            Some(KnownMacroWrites {
+                written,
+                free,
+                addressed,
+                addressed_free,
+            })
         } else if is_all_caps_name(name) {
             // Spelled as a macro, with no definition in sight: it may do
             // anything to its arguments.
@@ -2019,20 +2050,34 @@ impl MacroWriteTable<'_> {
     }
 
     /// The identifiers the object-like macros this file defines as `name`
-    /// on `line` (from 1) name: `RETRY;` under `#define RETRY rc = retry()`
-    /// writes `rc`. Empty when the file defines no such macro.
-    fn object_writes(&self, name: &str, line: usize) -> Vec<String> {
+    /// on `line` (from 1) name, and those of them whose address a body
+    /// takes: `RETRY;` under `#define RETRY rc = retry()` writes `rc`, and
+    /// `REGRC;` under `#define REGRC reg(&rc)` hands a pointer to it on.
+    /// Empty when the file defines no such macro.
+    fn object_writes(&self, name: &str, line: usize) -> ObjectMacroWrites {
         let timeline = self
             .objects
             .get_or_init(|| ObjectMacroTimeline::of(self.source));
-        timeline
-            .in_force(name, line)
-            .bodies
-            .iter()
-            .flat_map(|body| crate::analyze::macro_expand::body_identifiers(body))
-            .filter(|id| id != name)
-            .collect()
+        let bodies = &timeline.in_force(name, line).bodies;
+        let named = |ids: fn(&str) -> Vec<String>| -> Vec<String> {
+            bodies
+                .iter()
+                .flat_map(|body| ids(body))
+                .filter(|id| id != name)
+                .collect()
+        };
+        ObjectMacroWrites {
+            written: named(crate::analyze::macro_expand::body_identifiers),
+            addressed: named(crate::analyze::macro_expand::address_taken_identifiers),
+        }
     }
+}
+
+/// What an object-like macro statement may write: every identifier its
+/// body names, and those whose address the body takes.
+struct ObjectMacroWrites {
+    written: Vec<String>,
+    addressed: Vec<String>,
 }
 
 /// The object-like macro a bare identifier statement (`RETRY;`) invokes,
@@ -2041,66 +2086,146 @@ fn object_macro_statement<'a>(
     node: &Node<'a>,
     source: &str,
     macros: &MacroWriteTable,
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, ObjectMacroWrites)> {
     if node.kind() != "expression_statement" || node.named_child_count() != 1 {
         return None;
     }
     let ident = node.named_child(0).filter(|c| c.kind() == "identifier")?;
     let name = get_node_text(&ident, source);
     let writes = macros.object_writes(name, node.start_position().row + 1);
-    (!writes.is_empty()).then(|| (name.to_string(), writes))
+    (!writes.written.is_empty()).then(|| (name.to_string(), writes))
 }
 
-/// Whether `n` is a call, or an object-like macro statement, that may run
-/// code which writes through a pointer an earlier call kept. `free` runs
-/// none: the release a test was recorded for is no write to the status.
+/// Whether `n` is a call, an `asm` statement, or an object-like macro
+/// statement, that may run code which writes through a pointer an earlier
+/// call kept. `free` runs none: the release a test was recorded for is no
+/// write to the status.
 fn may_run_caller_code(n: &Node, source: &str, macros: &MacroWriteTable) -> bool {
     match n.kind() {
         "call_expression" => n
             .child_by_field_name("function")
             .is_none_or(|f| get_node_text(&f, source) != "free"),
+        "gnu_asm_expression" => true,
         _ => object_macro_statement(n, source, macros).is_some(),
     }
 }
 
-/// Whether the value `call` returns may reach anything that outlives the
-/// statement, so may be a pointer it was handed (`int *q = keep(&rc);`). Not
-/// so for a call whose value is discarded (a full expression statement, a
-/// `(void)` cast), or only tested (an `if`, `while` or `switch` condition,
-/// an operand of a comparison, `&&`, `||` or `!`).
-fn call_result_may_carry_pointer(call: &Node, source: &str) -> bool {
-    let mut n = *call;
-    while let Some(parent) = n.parent() {
-        match parent.kind() {
-            "parenthesized_expression" => n = parent,
-            "expression_statement"
-            | "if_statement"
-            | "while_statement"
-            | "do_statement"
-            | "switch_statement"
-            | "condition_clause" => return false,
-            "cast_expression" => {
-                return parent
-                    .child_by_field_name("type")
-                    .is_none_or(|t| get_node_text(&t, source).trim() != "void");
+/// When `n` invokes a macro (a function-like one, or an object-like
+/// macro statement), the variables whose address its expansion takes:
+/// `rc` for `REG(rc)` under `#define REG(x) reg(&(x))`, or for `REGRC;`
+/// under `#define REGRC reg(&rc)`. Empty for a macro whose definition is
+/// not known, whose writes already count every argument. `None` for
+/// anything but a macro invocation.
+fn macro_addresses(n: &Node, source: &str, macros: &MacroWriteTable) -> Option<Vec<String>> {
+    match n.kind() {
+        "call_expression" => {
+            let callee = n
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "identifier")?;
+            let writes = macros.writes(get_node_text(&callee, source))?;
+            let Some(known) = writes else {
+                return Some(Vec::new());
+            };
+            let mut out = known.addressed_free.clone();
+            let args = n.child_by_field_name("arguments")?;
+            for (i, arg) in args.named_child_nodes().enumerate() {
+                if !known.addressed.contains(&i) {
+                    continue;
+                }
+                let mut pending = vec![arg];
+                while let Some(m) = pending.pop() {
+                    if m.kind() == "identifier" {
+                        out.push(get_node_text(&m, source).to_string());
+                    }
+                    pending.extend(m.child_nodes());
+                }
             }
-            "unary_expression" => {
-                return parent
-                    .child_by_field_name("operator")
-                    .is_none_or(|op| get_node_text(&op, source) != "!");
+            Some(out)
+        }
+        "expression_statement" => {
+            object_macro_statement(n, source, macros).map(|(_, writes)| writes.addressed)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the value of a child of `parent` may reach anything that
+/// outlives the statement, so may be a pointer a call there was handed
+/// (`int *q = keep(&rc);`), given `parent_kept` for `parent` itself. Not so
+/// under a full expression statement or a `(void)` cast, which discard it,
+/// nor as an `if`, `while` or `switch` condition or an operand of a
+/// comparison, `&&`, `||` or `!`, which only test it. Parentheses pass on
+/// what holds for them. Read from the parent as the walk goes down, since
+/// tree-sitter finds a node's parent by walking down from the root.
+fn value_kept_under(parent: &Node, parent_kept: bool, source: &str) -> bool {
+    match parent.kind() {
+        "parenthesized_expression" => parent_kept,
+        "expression_statement"
+        | "if_statement"
+        | "while_statement"
+        | "do_statement"
+        | "switch_statement"
+        | "condition_clause" => false,
+        "cast_expression" => parent
+            .child_by_field_name("type")
+            .is_none_or(|t| get_node_text(&t, source).trim() != "void"),
+        "unary_expression" => parent
+            .child_by_field_name("operator")
+            .is_none_or(|op| get_node_text(&op, source) != "!"),
+        "binary_expression" => parent.child_by_field_name("operator").is_none_or(|op| {
+            !matches!(
+                get_node_text(&op, source),
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
+            )
+        }),
+        _ => true,
+    }
+}
+
+/// The variables and field chains whose value `value` may pass on as a
+/// pointer: `rc` in `rc`, `x ? rc : 0`, `rc + 1`, `(f(), rc)` or `{ rc, 0 }`,
+/// but not where it is dereferenced, subscripted, compared or handed to a
+/// call (calls are read on their own).
+fn passed_on_values<'a>(value: &Node<'a>, source: &str) -> Vec<Node<'a>> {
+    let mut out = Vec::new();
+    let mut pending = vec![*value];
+    while let Some(n) = pending.pop() {
+        let n = unwrap_parens_and_casts(&n);
+        if is_variable_or_field_chain(&n) {
+            out.push(n);
+            continue;
+        }
+        match n.kind() {
+            "conditional_expression" => pending.extend(
+                ["consequence", "alternative"]
+                    .iter()
+                    .filter_map(|f| n.child_by_field_name(f)),
+            ),
+            "update_expression" => pending.extend(n.child_by_field_name("argument")),
+            "comma_expression" | "assignment_expression" => {
+                pending.extend(n.child_by_field_name("right"))
             }
             "binary_expression" => {
-                return parent.child_by_field_name("operator").is_none_or(|op| {
-                    !matches!(
+                let compares = n.child_by_field_name("operator").is_some_and(|op| {
+                    matches!(
                         get_node_text(&op, source),
                         "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
                     )
                 });
+                if !compares {
+                    pending.extend(
+                        ["left", "right"]
+                            .iter()
+                            .filter_map(|f| n.child_by_field_name(f)),
+                    );
+                }
             }
-            _ => return true,
+            "initializer_list" => pending.extend(n.named_child_nodes()),
+            "initializer_pair" => pending.extend(n.child_by_field_name("value")),
+            _ => {}
         }
     }
-    true
+    out
 }
 
 /// `SETRC`, `RETRY2`: a name spelled the way C spells macros. An
@@ -2186,7 +2311,7 @@ fn node_write_sites(
                 // variable in a written argument counts, and every argument of
                 // a macro whose definition is not known.
                 let written = |i: usize| match &writes {
-                    Some((indices, _)) => indices.contains(&i),
+                    Some(known) => known.written.contains(&i),
                     None => true,
                 };
                 for (i, arg) in args.iter().enumerate() {
@@ -2201,8 +2326,8 @@ fn node_write_sites(
                         pending.extend(n.child_nodes());
                     }
                 }
-                if let Some((_, free)) = &writes {
-                    out.extend(free.iter().map(|name| WriteSite {
+                if let Some(known) = &writes {
+                    out.extend(known.free.iter().map(|name| WriteSite {
                         root: name.clone(),
                         write: IndexedWrite {
                             byte: node.start_byte(),
@@ -2216,8 +2341,9 @@ fn node_write_sites(
             out
         }
         "expression_statement" => object_macro_statement(node, source, macros)
-            .map(|(_, written)| {
-                written
+            .map(|(_, writes)| {
+                writes
+                    .written
                     .into_iter()
                     .map(|name| WriteSite {
                         root: name,
@@ -2320,6 +2446,8 @@ struct WriteIndex {
     /// From each label a later `goto` returns to, to the end of the last
     /// such `goto`: a loop by another name.
     back_edges: Vec<std::ops::Range<usize>>,
+    /// The span of every `for`, `while` and `do` in the function.
+    loops: Vec<std::ops::Range<usize>>,
     /// See [`shadowed_names`].
     shadowed: HashSet<String>,
 }
@@ -2335,14 +2463,37 @@ impl WriteIndex {
         let mut labels: HashMap<String, usize> = HashMap::new();
         let mut gotos: Vec<(String, usize, usize)> = Vec::new();
         let mut handed = HashSet::new();
-        let mut pending = vec![(*node, None)];
-        while let Some((n, outer_loop)) = pending.pop() {
-            for site in node_write_sites(&n, source, macros, &shadowed) {
+        let mut loops = Vec::new();
+        let mut pending = vec![(*node, None, true)];
+        while let Some((n, outer_loop, kept)) = pending.pop() {
+            let sites = node_write_sites(&n, source, macros, &shadowed);
+            if let Some(addressed) = macro_addresses(&n, source, macros) {
+                // A macro may hand what it writes on to a call that keeps
+                // it (`#define REG(x) reg(&(x))`, or one nested deeper),
+                // which the walk does not see: each such write escapes too,
+                // as `&x` handed to a call does.
+                address_taken.extend(addressed);
+                let at = n.start_byte();
+                let from = outer_loop.map_or(at, |l: usize| l.min(at));
+                escapes.extend(sites.iter().map(|site| {
+                    let mut write = site.write.clone();
+                    write.byte = from;
+                    (
+                        WriteSite {
+                            root: site.root.clone(),
+                            write,
+                        },
+                        at,
+                    )
+                }));
+            }
+            for site in sites {
                 by_root.entry(site.root).or_default().push(site.write);
             }
             Self::note_pointer_flow(
                 &n,
                 outer_loop,
+                kept,
                 source,
                 &shadowed,
                 &mut handed,
@@ -2372,11 +2523,13 @@ impl WriteIndex {
             }
             let inner_loop = match n.kind() {
                 "for_statement" | "while_statement" | "do_statement" => {
+                    loops.push(n.start_byte()..n.end_byte());
                     outer_loop.or(Some(n.start_byte()))
                 }
                 _ => outer_loop,
             };
-            pending.extend(n.child_nodes().map(|c| (c, inner_loop)));
+            let children_kept = value_kept_under(&n, kept, source);
+            pending.extend(n.child_nodes().map(|c| (c, inner_loop, children_kept)));
         }
         for sites in by_root.values_mut() {
             sites.sort_by_key(|w| w.byte);
@@ -2398,6 +2551,7 @@ impl WriteIndex {
             escaped: HashMap::new(),
             calls,
             back_edges: back_edges.into_iter().map(|(s, e)| s..e).collect(),
+            loops,
             shadowed,
         };
         for (mut site, call_start) in escapes {
@@ -2418,11 +2572,13 @@ impl WriteIndex {
     /// before them (`handed` records the `&x` it read there), so no node
     /// asks for its parent: tree-sitter finds a parent by walking down from
     /// the root. An escape starts at `outer_loop`, the start of the
-    /// outermost loop around `n`, when there is one.
+    /// outermost loop around `n`, when there is one. `kept` is whether the
+    /// value of `n` may outlive its statement (see [`value_kept_under`]).
     #[allow(clippy::too_many_arguments)]
     fn note_pointer_flow(
         n: &Node,
         outer_loop: Option<usize>,
+        kept: bool,
         source: &str,
         shadowed: &HashSet<String>,
         handed: &mut HashSet<usize>,
@@ -2445,9 +2601,9 @@ impl WriteIndex {
             "call_expression" => None,
             _ => return,
         };
-        if let Some(value) = value.map(|v| unwrap_parens_and_casts(&v)) {
-            if is_variable_or_field_chain(&value) {
-                if let Some(site) = write_site_at(&value, at, true, source, shadowed) {
+        if let Some(value) = value {
+            for passed in passed_on_values(&value, source) {
+                if let Some(site) = write_site_at(&passed, at, true, source, shadowed) {
                     copied.entry(site.root).or_default().push(site.write);
                 }
             }
@@ -2456,7 +2612,7 @@ impl WriteIndex {
         let Some(args) = n.child_by_field_name("arguments") else {
             return;
         };
-        let carries = call_result_may_carry_pointer(n, source);
+        let carries = kept;
         let from = outer_loop.map_or(at, |l| l.min(at));
         for arg in args.named_child_nodes() {
             let arg = unwrap_parens_and_casts(&arg);
@@ -2544,24 +2700,19 @@ impl WriteIndex {
 
 /// The spans of every loop enclosing `node` within its function, and of
 /// every backward `goto` around it: a value one iteration writes reaches
-/// the next iteration's tests.
+/// the next iteration's tests. Read from the index, not by climbing
+/// parents, which tree-sitter finds by walking down from the root.
 fn enclosing_loop_spans(node: Option<Node>, index: &WriteIndex) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    if let Some(at) = node.map(|n| n.start_byte()) {
-        out.extend(index.back_edges.iter().filter(|e| e.contains(&at)).cloned());
-    }
-    let mut current = node.and_then(|n| n.parent());
-    while let Some(n) = current {
-        match n.kind() {
-            "for_statement" | "while_statement" | "do_statement" => {
-                out.push(n.start_byte()..n.end_byte());
-            }
-            "function_definition" => break,
-            _ => {}
-        }
-        current = n.parent();
-    }
-    out
+    let Some(at) = node.map(|n| n.start_byte()) else {
+        return Vec::new();
+    };
+    index
+        .back_edges
+        .iter()
+        .filter(|e| e.contains(&at))
+        .chain(index.loops.iter().filter(|l| l.start < at && at < l.end))
+        .cloned()
+        .collect()
 }
 
 /// Whether `node`, inside any parens, is a variable or a chain of field
@@ -2767,7 +2918,9 @@ impl MemoryAnalyzer {
                 pre_state: Box<BranchState>,
                 then_state: Box<BranchState>,
                 then_returns: bool,
-                then_pred: Option<EqPred>,
+                /// The `if`'s condition, read for a predicate only when an
+                /// arm freed something.
+                condition: Option<Node<'a>>,
             },
             /// `switch` statement whose condition has just been visited —
             /// forks the pre-switch state and starts the first case arm
@@ -3133,7 +3286,7 @@ impl MemoryAnalyzer {
                         pre_state,
                         then_state: Box::new(then_state),
                         then_returns,
-                        then_pred,
+                        condition: if_node.child_by_field_name("condition"),
                     });
                     if let Some(alternative) = alternative {
                         stack.push(Frame::Visit(alternative));
@@ -3145,7 +3298,7 @@ impl MemoryAnalyzer {
                     pre_state,
                     then_state,
                     then_returns,
-                    then_pred,
+                    condition,
                 } => {
                     let else_state = BranchState::fork(self);
                     let else_returns = alternative
@@ -3163,7 +3316,7 @@ impl MemoryAnalyzer {
                         &pre_state,
                         &then_state,
                         &else_state,
-                        then_pred,
+                        condition,
                         consequence,
                         alternative,
                         source,
@@ -3229,7 +3382,10 @@ impl MemoryAnalyzer {
             }
         }
 
-        let then_pred = condition.and_then(|c| self.equality_predicate(&c, source));
+        // A predicate's declaration is resolved only when a record on the
+        // same lvalue could be dropped by it: resolving climbs parents, and
+        // most tests rule nothing out.
+        let then_pred = condition.and_then(|c| self.recorded_equality_predicate(&c, source));
         if let Some(pred) = &then_pred {
             self.drop_frees_disjoint_from(pred);
         }
@@ -3246,7 +3402,7 @@ impl MemoryAnalyzer {
             .unwrap_or_default();
         if conjuncts.len() > 1 {
             for conjunct in conjuncts {
-                if let Some(pred) = self.equality_predicate(&conjunct, source) {
+                if let Some(pred) = self.recorded_equality_predicate(&conjunct, source) {
                     self.drop_frees_disjoint_from(&pred);
                 }
             }
@@ -3369,7 +3525,7 @@ impl MemoryAnalyzer {
         pre_state: &BranchState,
         then_state: &BranchState,
         else_state: &BranchState,
-        pred: Option<EqPred>,
+        condition: Option<Node>,
         consequence: Option<Node>,
         alternative: Option<Node>,
         source: &str,
@@ -3401,6 +3557,7 @@ impl MemoryAnalyzer {
         if then_vars.is_empty() && else_vars.is_empty() {
             return;
         }
+        let pred = condition.and_then(|c| self.equality_predicate(&c, source, true));
         let arms = [
             (then_vars, consequence, pred.clone()),
             (else_vars, alternative, pred.as_ref().map(EqPred::negation)),
@@ -3644,11 +3801,14 @@ impl MemoryAnalyzer {
     /// value is known (`macro_constants`) is recorded by value, so two names
     /// for the same number are the same constant; one whose value is not
     /// (an enumerator without an initializer) is recorded by name.
-    fn equality_predicate(&self, condition: &Node, source: &str) -> Option<EqPred> {
+    ///
+    /// `resolve` is whether to find `decl`; without it `decl` is `None`,
+    /// which no record is ever made under and no record is disjoint from.
+    fn equality_predicate(&self, condition: &Node, source: &str, resolve: bool) -> Option<EqPred> {
         fn is_constant(node: &Node, source: &str) -> bool {
             is_all_caps_or_literal_constant(node, source)
         }
-        fn one(node: &Node, source: &str) -> Option<(LValue, String, bool, bool, Option<usize>)> {
+        let one = |node: &Node| -> Option<(LValue, String, bool, bool, Option<usize>)> {
             let node = unwrap_parens(node);
             if node.kind() != "binary_expression" {
                 return None;
@@ -3673,9 +3833,13 @@ impl MemoryAnalyzer {
                 get_node_text(&c, source).to_string(),
                 negated,
                 reached_through_pointer(&tested, source),
-                automatic_root_decl(&tested, source),
+                if resolve {
+                    automatic_root_decl(&tested, source)
+                } else {
+                    None
+                },
             ))
-        }
+        };
         let cond = unwrap_parens(condition);
         // A disjunction of equalities on one lvalue, or a single test.
         let mut leaves = vec![cond];
@@ -3689,7 +3853,7 @@ impl MemoryAnalyzer {
                 leaves.push(n.child_by_field_name("right")?);
                 leaves.push(n.child_by_field_name("left")?);
             } else {
-                terms.push(one(&n, source)?);
+                terms.push(one(&n)?);
             }
         }
         let (lv, _, negated, _, decl) = terms.first()?.clone();
@@ -3716,6 +3880,26 @@ impl MemoryAnalyzer {
             via_pointer,
             decl,
         })
+    }
+
+    /// [`Self::equality_predicate`] of `condition`, with its declaration
+    /// resolved only when a free is recorded under a test of the same
+    /// lvalue that it, or its negation on the else arm, could rule out:
+    /// all [`Self::drop_frees_disjoint_from`] can drop. `rc != K` never
+    /// rules out a free under `rc != 0`, so a chain of such tests resolves
+    /// nothing.
+    fn recorded_equality_predicate(&self, condition: &Node, source: &str) -> Option<EqPred> {
+        let pred = self.equality_predicate(condition, source, false)?;
+        let recorded = self.freed_under.values().flatten().any(|under| {
+            under.lv == pred.lv
+                && (under.constants_disjoint_from(&pred)
+                    || under.constants_disjoint_from(&pred.negation()))
+        });
+        if recorded {
+            self.equality_predicate(condition, source, true)
+        } else {
+            Some(pred)
+        }
     }
 
     fn merge_switch_arms(

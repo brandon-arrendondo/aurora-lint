@@ -8,15 +8,25 @@
  * use: a callee was handed `&rc` (or the struct holding it) and may have
  * kept it, as a registration, a context or a thread does, so any later
  * call may change `rc`; a callee returned the pointer it was handed, or
- * the function copied a pointer to the status, and a store through the
- * copy changes it; or an object-like macro assigns it. Each use may read
- * the freed block.
+ * the function copied a pointer to the status (as a whole, through a
+ * conditional or by arithmetic), and a store through the copy changes it;
+ * a macro took its address and handed it on, or handed it to a macro
+ * from a header the scan does not read, which a later call or store may
+ * use; an object-like macro assigns it; or an `asm` statement runs
+ * code that may. Each use may read the freed block.
  */
 
 #include <stdlib.h>
 
 #define RC_OK 0
 #define RETRY rc = retry()
+#define REG(x) reg(&(x))
+#define REG_BLOCK(x) do { reg(&(x)); } while (0)
+#define REG_INNER(y) reg(&(y))
+#define REG_OUTER(x) REG_INNER(x)
+#define REGRC reg(&rc)
+#define RC_POINTER int *q = &rc
+#define REG_UNSEEN(x) UNSEEN_REG(x)
 
 struct obj {
     int a;
@@ -139,6 +149,116 @@ void status_set_by_an_object_like_macro(struct obj *p, int rc, int x) {
     }
     RETRY;
     if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_registered_by_a_function_like_macro(struct obj *p, int rc, int x) {
+    REG(rc);
+    if (rc != RC_OK) {
+        free(p);
+    }
+    trigger();
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_registered_by_a_statement_macro(struct obj *p, int rc, int x) {
+    REG_BLOCK(rc);
+    if (rc != RC_OK) {
+        free(p);
+    }
+    trigger();
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_registered_through_a_nested_macro(struct obj *p, int rc, int x) {
+    REG_OUTER(rc);
+    if (rc != RC_OK) {
+        free(p);
+    }
+    trigger();
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_registered_by_an_object_like_macro(struct obj *p, int rc, int x) {
+    REGRC;
+    if (rc != RC_OK) {
+        free(p);
+    }
+    trigger();
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_pointer_made_by_a_macro(struct obj *p, int rc, int x) {
+    RC_POINTER;
+    if (rc != RC_OK) {
+        free(p);
+    }
+    *q = 1;
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_pointer_copied_through_a_conditional(struct obj *p, int *rc, int x) {
+    int *q = x ? rc : 0;
+    if (*rc != RC_OK) {
+        free(p);
+    }
+    *q = retry();
+    if (*rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_pointer_copied_by_arithmetic(struct obj *p, int *rc, int x) {
+    int *q = rc + 0;
+    if (*rc != RC_OK) {
+        free(p);
+    }
+    *q = retry();
+    if (*rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_registered_before_an_asm_statement(struct obj *p, int rc, int x) {
+    reg(&rc);
+    if (rc != RC_OK) {
+        free(p);
+    }
+    __asm__ volatile("");
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_handed_to_a_macro_the_scan_cannot_see(struct obj *p, int rc, int x) {
+    REG_UNSEEN(rc);
+    if (rc != RC_OK) {
+        free(p);
+    }
+    trigger();
+    if (rc == RC_OK && x) {
+        use(p->a); /* Expect: here */
+    }
+}
+
+void status_pointer_copied_around_a_step(struct obj *p, int *rc, int x) {
+    int *q = rc++ - 1;
+    if (*rc != RC_OK) {
+        free(p);
+    }
+    *q = retry();
+    if (*rc == RC_OK && x) {
         use(p->a); /* Expect: here */
     }
 }

@@ -3388,6 +3388,119 @@ fn writes_param_indices_in(table: &dyn MacroLookup, name: &str) -> Vec<usize> {
     out
 }
 
+/// The identifiers a replacement list takes the address of: `&x`, `&(x)`,
+/// and the root of `&s.x` or `&(p->x)`. A binary `a & x` reads the same and
+/// counts too, so the answer may name more than the body points at, never
+/// less.
+pub fn address_taken_identifiers(body: &str) -> Vec<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let tokens = tokenize_body(&chars);
+    let mut out = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.text != "&" {
+            continue;
+        }
+        let operand = tokens[i + 1..].iter().find(|t| t.text != "(");
+        if let Some(op) = operand.filter(|t| t.text.chars().next().is_some_and(is_ident_start)) {
+            out.push(op.text.clone());
+        }
+    }
+    out
+}
+
+/// The identifiers in the arguments of each call in `text` to a name that
+/// `lookup` does not define and `unknown` says may be a macro: a macro from
+/// a header the scan does not read may do anything with them, take their
+/// address included.
+fn unknown_call_arguments(
+    text: &str,
+    lookup: &dyn MacroLookup,
+    unknown: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let tokens = tokenize_body(&chars);
+    let mut out = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let is_call = tokens.get(i + 1).is_some_and(|n| n.text == "(");
+        if !is_call
+            || !t.text.chars().next().is_some_and(is_ident_start)
+            || lookup.lookup(&t.text).is_some()
+            || !unknown(&t.text)
+        {
+            continue;
+        }
+        let close = matching_close(&tokens, i + 1);
+        out.extend(
+            tokens[i + 2..close.max(i + 2)]
+                .iter()
+                .filter(|a| a.text.chars().next().is_some_and(is_ident_start))
+                .map(|a| a.text.clone()),
+        );
+    }
+    out
+}
+
+/// What a function-like macro takes the address of once nested macros
+/// expand, over every live definition: the parameter positions
+/// (`#define REG(x) reg(&(x))` takes its argument's), and the identifiers
+/// that are no parameter (`#define REG_RC() reg(&rc)` takes the caller's
+/// `rc`). What the expansion hands to a call of a name `unknown` says may
+/// be a macro the table does not define (`#define REG(x) LIB_REG(x)`)
+/// counts as well, and so does every position of a definition whose
+/// expansion cannot be read: the address may be taken there. A parameter
+/// pasted into a longer name (`&x##_rc`) marks its position.
+pub fn macro_address_taken(
+    table: &HashMap<String, FunctionMacro>,
+    name: &str,
+    unknown: &dyn Fn(&str) -> bool,
+) -> (Vec<usize>, Vec<String>) {
+    use std::collections::BTreeSet;
+    let Some(m) = table.get(name) else {
+        return (Vec::new(), Vec::new());
+    };
+    let arity = m.params.len();
+    let own = [Some(m.clone())];
+    let definitions: &[Option<FunctionMacro>] = if m.alternatives.is_empty() {
+        &own
+    } else {
+        &m.alternatives
+    };
+    let sentinels: Vec<String> = (0..arity).map(|i| format!("__SQC_MAD_{i}__")).collect();
+    let mut indices = BTreeSet::new();
+    let mut free = Vec::new();
+    for definition in definitions.iter().flatten() {
+        if definition.params.len() != arity {
+            continue;
+        }
+        let view = WithDefinition {
+            table,
+            name,
+            definition,
+        };
+        let Some(expanded) = expand_in(&view, name, &sentinels) else {
+            indices.extend(0..arity);
+            free.extend(
+                address_taken_identifiers(&definition.body)
+                    .into_iter()
+                    .filter(|id| !definition.params.contains(id)),
+            );
+            continue;
+        };
+        let mut reached = address_taken_identifiers(&expanded);
+        reached.extend(unknown_call_arguments(&expanded, &view, unknown));
+        for id in reached {
+            match sentinels.iter().position(|s| id.contains(s.as_str())) {
+                Some(i) => {
+                    indices.insert(i);
+                }
+                None if !definition.params.contains(&id) && !free.contains(&id) => free.push(id),
+                None => {}
+            }
+        }
+    }
+    (indices.into_iter().collect(), free)
+}
+
 /// Parameter indices that a function-like macro writes THROUGH, as a
 /// pointer: `param->field = …`, `param[i] = …`, `*param = …` -- the subset of
 /// [`macro_writes_param_indices`] that is not a write of the argument
