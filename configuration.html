@@ -586,7 +586,17 @@ is bounded by it: <code class="docutils literal notranslate"><span class="pre">c
 the floor decides, an unknown <code class="docutils literal notranslate"><span class="pre">wchar_t</span></code> may be wider than a byte: ARR39-C
 reports a count scaled by <code class="docutils literal notranslate"><span class="pre">sizeof(wchar_t)</span></code> added to a <code class="docutils literal notranslate"><span class="pre">wchar_t</span></code> array,
 which scales twice at every such width, and a declared <code class="docutils literal notranslate"><span class="pre">wchar_t_bits</span></code> that
-makes it one byte removes the finding.</p>
+makes it one byte removes the finding. ARR30-C reads a copy of
+<code class="docutils literal notranslate"><span class="pre">(wcslen(src)</span> <span class="pre">+</span> <span class="pre">1)</span> <span class="pre">*</span> <span class="pre">sizeof(wchar_t)</span></code> bytes into a plain byte allocation
+such as <code class="docutils literal notranslate"><span class="pre">malloc(m)</span></code> the same way: at the declared width, and otherwise
+at the widest <code class="docutils literal notranslate"><span class="pre">wchar_t</span></code> the facts allow, the size of a <code class="docutils literal notranslate"><span class="pre">long</span> <span class="pre">long</span></code>
+(eight bytes under <code class="docutils literal notranslate"><span class="pre">lp64</span></code>), so ten wide characters overflow 40 bytes and
+fit 80. Under <code class="docutils literal notranslate"><span class="pre">iso</span></code> nothing bounds it, so any such copy is reported. With
+the width undeclared the message names the copy as <code class="docutils literal notranslate"><span class="pre">10</span> <span class="pre">*</span> <span class="pre">sizeof(wchar_t)</span></code>
+bytes rather than a byte count it cannot know. When the source is itself a
+plain byte allocation and the count is just its length (plus one) times
+<code class="docutils literal notranslate"><span class="pre">sizeof(wchar_t)</span></code>, the copy is bounded by the source’s own size, at any
+width.</p>
 <p><code class="docutils literal notranslate"><span class="pre">allocators</span></code> and <code class="docutils literal notranslate"><span class="pre">deallocators</span></code> declare functions the scan has no body
 for, such as a platform hook the build supplies: a deallocator frees the
 argument its position names, and an allocator follows the contract of the
