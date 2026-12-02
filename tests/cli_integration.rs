@@ -5568,6 +5568,49 @@ fn callers_walk_reads_the_static_caller_it_reached() {
     );
 }
 
+/// A header's `#define hrun system` is the callee in every build where
+/// none of the file's own `#undef`s of `hrun` applies: before the file's
+/// `#undef`, and outside the `#ifdef UNIT_TEST` arm that undefines it to
+/// declare a mock, or outside the arm that defines a mock `hrun`. A call
+/// inside an arm that undefines it calls no alias. After an `#undef` every
+/// build makes, `hrun` is the file's own function, which the file defines
+/// there: that definition is not what the calls before the `#undef` call.
+#[test]
+fn a_header_alias_of_system_stands_where_the_file_does_not_undefine_it() {
+    assert_eq!(
+        env33_sink_lines("header_alias_of_system_undefined_by_the_file"),
+        vec![5, 14, 23, 34]
+    );
+}
+
+/// An alias that a header, or another scanned file, defines as `execl` in
+/// one arm and `system` in the other is `system` at the call, whichever arm
+/// comes first: the `system` build is reported in every preset.
+#[test]
+fn an_alias_that_is_an_exec_in_one_arm_and_system_in_another_is_system() {
+    assert_eq!(
+        env33_sink_lines("header_alias_that_is_an_exec_in_one_arm_and_system_in_another"),
+        vec![5]
+    );
+    assert_eq!(
+        env33_sink_lines("alias_in_another_file_that_is_an_exec_in_one_arm_and_system_in_another"),
+        vec![4]
+    );
+}
+
+/// Another file's private `#define run system` never reaches this one, and
+/// a function the file defines as `run` is its own: the call before the
+/// file's own `#define run safe_run` calls it, not `system`, and so does a
+/// call to `run2`, which the file defines but never `#define`s. A
+/// parameter function pointer named `run3` is that pointer.
+#[test]
+fn a_function_the_file_defines_is_not_another_files_alias() {
+    assert_eq!(
+        env33_sink_lines("own_function_named_like_another_files_alias"),
+        Vec::<u64>::new()
+    );
+}
+
 /// `rule` lines reported in `project/sink.c`, the project prescanned whole
 /// under `manifest`, optionally declared a closed program.
 fn closed_program_lines(

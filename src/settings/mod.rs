@@ -488,6 +488,7 @@ const HASHED_ONLY_WHEN_OVERRIDDEN: &[&str] = &[
     "library_macros_evaluate_once",
     "env33_locally_constructed_command_allowed",
     "env33_exec_spawn_exempt",
+    "env33_shell_exec_exempt",
     "fio21_tmpfile_exempt_under_posix",
     "pos34_main_frame_exempt",
     "pos34_exit_path_exempt",
@@ -683,6 +684,27 @@ pub static OPTIONS: &[OptionSpec] = &[
         basis: "CERT ENV33-C: \"Do not invoke a command processor via system() or equivalent \
                 functions\"; its compliant solutions call execve() and CreateProcess(), which \
                 run a program the same way _exec* and _spawn* do.",
+    },
+    OptionSpec {
+        name: "env33_shell_exec_exempt",
+        axis: Axis::Policy,
+        scope: Scope::RuleSpecific("ENV33-C"),
+        source: Source::Policy {
+            default: true,
+            strict: true,
+            pedantic: false,
+        },
+        oracle_tag: "shell-exec-not-named",
+        summary: "ENV33-C: a POSIX exec* or posix_spawn* call that starts a shell (sh, bash, \
+                  dash, zsh, ksh, csh and the like, or cmd.exe) with -c (/c or /k) and a command is \
+                  not reported: CERT's text names system() and the functions that invoke a \
+                  command processor. Off, it is reported like system(), since the shell runs \
+                  the command string as system() does.",
+        basis: "CERT ENV33-C: \"Do not invoke a command processor via system() or equivalent \
+                functions\"; its compliant POSIX solution is an execve() of the program itself \
+                with no shell. An exec of a shell with -c is that command processor reached \
+                another way: a reading further into the rule, so pedantic only \
+                (ENV33-C/2026-10-07/3).",
     },
     OptionSpec {
         name: "fio21_tmpfile_exempt_under_posix",

@@ -501,7 +501,7 @@ behind a departure.
      - narrowed
      - as_written
      - stricter
-     - 
+     - ``env33_locally_constructed_command_allowed``, ``env33_exec_spawn_exempt``, ``env33_shell_exec_exempt``
      - ENV33-C/2026-10-07/4, ENV33-C/2026-10-07/3
    * - ENV34-C
      - as_written

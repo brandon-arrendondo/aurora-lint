@@ -1969,7 +1969,12 @@ fn time_series(
 /// times its reading of each macro, functions of `sizeof`-sized array
 /// chains under MEM05-C time its reading of each array size, and one long
 /// condition beside an alias under MEM30-C times its reading of each
-/// identifier for a macro that may step the alias.
+/// identifier for a macro that may step the alias, and calls of an alias of
+/// `system` after many `#ifdef` arms that each undefine it and define a
+/// mock under ENV33-C time that rule's reading of whether the file defines
+/// the callee itself, and of whether the callee is an object, and calls
+/// between many `#ifdef` arms that each define an alias of `system` time
+/// its reading of which of the alias's definitions are in force at a call.
 /// Each series' time must grow no faster than [`SIZE_SERIES_MAX_SLOPE`]
 /// over its sizes, so a step that rescans the whole file per item fails
 /// here rather than as a watchdog hang on a large real file. Every series'
@@ -1979,7 +1984,7 @@ fn time_series(
 #[ignore = "size series: run in release with --ignored (CI robustness job)"]
 fn generated_size_series_scale_near_linearly() {
     let _runner = timed();
-    let series: [Series; 11] = [
+    let series: [Series; 13] = [
         (
             "one_line_functions",
             Some("MSC04-C"),
@@ -2041,6 +2046,18 @@ fn generated_size_series_scale_near_linearly() {
             long_condition_with_an_alias,
             400,
         ),
+        (
+            "alias_mocks_in_arms_then_calls",
+            Some("ENV33-C"),
+            alias_mocks_in_arms_then_calls,
+            1_000,
+        ),
+        (
+            "alias_defined_in_arms_between_calls",
+            Some("ENV33-C"),
+            alias_defined_in_arms_between_calls,
+            500,
+        ),
     ];
     assert_series_near_linear(&series);
 }
@@ -2059,6 +2076,42 @@ fn long_condition_with_an_alias(n: usize) -> Vec<u8> {
             .join(" || ")
     )
     .into_bytes()
+}
+
+/// `#define hrun system`, then `n` `#ifdef` arms that each undefine `hrun`
+/// and define a mock of it, then `n` functions that each call `hrun`: the
+/// shape of a test file with many mock configurations. Reading every
+/// definition, or every top-level item, at each call is quadratic in `n`.
+fn alias_mocks_in_arms_then_calls(n: usize) -> Vec<u8> {
+    let mut out = String::from("#include <stdlib.h>\n#define hrun system\n");
+    for k in 0..n {
+        out.push_str(&format!(
+            "#ifdef MOCK_{k}\n#undef hrun\nstatic int hrun(const char *c) {{ return c != {k}; }}\n#endif\n"
+        ));
+    }
+    for k in 0..n {
+        out.push_str(&format!(
+            "void call_{k}(void) {{ hrun(getenv(\"CMD\")); }}\n"
+        ));
+    }
+    out.into_bytes()
+}
+
+/// `n` `#ifdef` arms that each `#define run system`, with a call of `run`
+/// after each arm. Arms of different groups never replace one another, so
+/// at each call every earlier arm's definition may be in force, and each
+/// call comes after a different number of directives: reading them all at
+/// every call is quadratic in `n`. Sized from 500: past a few thousand
+/// top-level `#define`s interleaved with functions, a cost every rule
+/// shares grows faster than the input on its own.
+fn alias_defined_in_arms_between_calls(n: usize) -> Vec<u8> {
+    let mut out = String::from("#include <stdlib.h>\n");
+    for k in 0..n {
+        out.push_str(&format!(
+            "#ifdef A{k}\n#define run system\n#endif\nvoid call_{k}(void) {{ run(getenv(\"CMD\")); }}\n"
+        ));
+    }
+    out.into_bytes()
 }
 
 /// Time every series in `series` and fail any whose time against size has a

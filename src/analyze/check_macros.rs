@@ -394,6 +394,12 @@ pub struct ObjectMacroTimeline {
     guard: Option<String>,
     /// The literal `#include` lines in regions the file proves dead.
     dead_includes: Vec<IncludeLine>,
+    /// The group each conditional arm belongs to, named by its first arm.
+    arm_groups: HashMap<usize, usize>,
+    /// The conditional arms (outermost first) the lines after each
+    /// conditional directive sit in, by that directive's first line, in
+    /// file order.
+    arm_paths: Vec<(usize, Vec<usize>)>,
 }
 
 /// One `#include` the file does not prove dead, as
@@ -458,6 +464,12 @@ struct NameTimeline {
     lines: Vec<usize>,
     /// The top of the stack after each directive.
     heads: Vec<Option<usize>>,
+    /// How many alternatives were pushed before each directive: what it
+    /// pushes, and what later ones push, has an index at least this.
+    floors: Vec<usize>,
+    /// The directives (by their place in `lines`) at each conditional arm
+    /// path they sit directly in, outermost first, in file order.
+    by_arms: HashMap<Vec<usize>, Vec<usize>>,
 }
 
 impl NameTimeline {
@@ -471,9 +483,20 @@ impl NameTimeline {
             }],
             lines: Vec::with_capacity(steps.len()),
             heads: Vec::with_capacity(steps.len()),
+            floors: Vec::with_capacity(steps.len()),
+            by_arms: HashMap::new(),
         };
         let mut head = Some(0);
         for (line, step) in steps {
+            let at = match &step {
+                MacroStep::Set { arms, .. } | MacroStep::GroupReplaces { arms, .. } => arms.clone(),
+            };
+            timeline
+                .by_arms
+                .entry(at)
+                .or_default()
+                .push(timeline.lines.len());
+            timeline.floors.push(timeline.alternatives.len());
             head = match step {
                 // A directive replaces what the builds reaching it saw since
                 // its innermost arm opened, which is the top of the stack:
@@ -765,7 +788,7 @@ pub fn type_macros_left_in_force(
 }
 
 /// What [`ObjectMacroTimeline::in_force`] finds for one name.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct InForce {
     /// Every object-like replacement list the name may have, each once,
     /// sorted.
@@ -833,6 +856,8 @@ impl ObjectMacroTimeline {
         let mut includes = Vec::new();
         let mut guard_name = None;
         let mut dead_includes = Vec::new();
+        let mut arm_groups = HashMap::new();
+        let mut arm_paths: Vec<(usize, Vec<usize>)> = Vec::new();
         let arms_of = |open: &[OpenGroup]| -> Vec<usize> {
             open.iter().filter(|g| !g.guard).map(|g| g.arm).collect()
         };
@@ -846,6 +871,7 @@ impl ObjectMacroTimeline {
                         guard_name = include_guard_name(&directives, k);
                     }
                     next_arm += 1;
+                    arm_groups.insert(next_arm, next_arm);
                     open.push(OpenGroup {
                         guard,
                         arm: next_arm,
@@ -855,22 +881,26 @@ impl ObjectMacroTimeline {
                         dead: opens_dead(*line),
                         every_arm: None,
                     });
+                    arm_paths.push((*line, arms_of(&open)));
                     continue;
                 }
                 kw @ ("elif" | "elifdef" | "elifndef" | "else") => {
                     next_arm += 1;
                     if let Some(group) = open.last_mut() {
+                        arm_groups.insert(next_arm, group.first_arm);
                         group.finish_arm();
                         group.arm = next_arm;
                         group.has_else |= kw == "else";
                         group.dead = opens_dead(*line);
                     }
+                    arm_paths.push((*line, arms_of(&open)));
                     continue;
                 }
                 "endif" => {
                     let Some(mut group) = open.pop() else {
                         continue;
                     };
+                    arm_paths.push((*line, arms_of(&open)));
                     group.finish_arm();
                     if group.guard || !group.has_else {
                         continue;
@@ -967,6 +997,142 @@ impl ObjectMacroTimeline {
             includes,
             guard: guard_name,
             dead_includes,
+            arm_groups,
+            arm_paths,
+        }
+    }
+
+    /// [`ObjectMacroTimeline::in_force`]'s alternatives for `name` on
+    /// `line`, one by one, each as written with the conditional arms it
+    /// sits in (outermost first). The definition from before the file is
+    /// left out. Two of them, or two of different names, hold in one build
+    /// only when [`ObjectMacroTimeline::arms_compatible`] says so.
+    pub fn alternatives_in_force(&self, name: &str, line: usize) -> Vec<(&str, &[usize])> {
+        self.alternatives_above(name, line, 0, usize::MAX)
+            .unwrap_or_default()
+    }
+
+    /// [`ObjectMacroTimeline::alternatives_in_force`] in the builds that
+    /// compile `line`: a directive of `name` in an arm the line sits in (or
+    /// around every arm) applies in each of them, so what it replaced is not
+    /// in force there, though a build skipping the arm still sees it
+    /// further down the file.
+    pub fn alternatives_in_force_where_compiled(
+        &self,
+        name: &str,
+        line: usize,
+    ) -> Vec<(&str, &[usize])> {
+        self.alternatives_above(
+            name,
+            line,
+            self.floor_where_compiled(name, line),
+            usize::MAX,
+        )
+        .unwrap_or_default()
+    }
+
+    /// [`ObjectMacroTimeline::alternatives_in_force_where_compiled`], or
+    /// `None` when reading them would visit more than `cap` of the name's
+    /// alternatives: a caller asking at many lines of a file that stacks one
+    /// name's definitions in thousands of `#if` arms bounds its cost per
+    /// line this way, and answers the capped lines another way.
+    pub fn alternatives_in_force_where_compiled_within(
+        &self,
+        name: &str,
+        line: usize,
+        cap: usize,
+    ) -> Option<Vec<(&str, &[usize])>> {
+        self.alternatives_above(name, line, self.floor_where_compiled(name, line), cap)
+    }
+
+    /// How many of the file's directives of `name` come before `line` (from
+    /// 1): two lines with the same count have no directive of the name
+    /// between them.
+    pub fn directives_before(&self, name: &str, line: usize) -> usize {
+        self.names
+            .get(name)
+            .map_or(0, |t| t.lines.partition_point(|&l| l < line))
+    }
+
+    /// The first index of `name`'s alternatives that can be in force on
+    /// `line` in a build that compiles it: what the last directive of the
+    /// name before the line, in the arms the line sits in or around them,
+    /// left. 0 when no such directive applies.
+    fn floor_where_compiled(&self, name: &str, line: usize) -> usize {
+        let Some(timeline) = self.names.get(name) else {
+            return 0;
+        };
+        let path = self.arms_at(line);
+        let before = timeline.lines.partition_point(|&l| l < line);
+        let mut floor = 0;
+        for depth in 0..=path.len() {
+            if let Some(steps) = timeline.by_arms.get(&path[..depth]) {
+                let k = steps.partition_point(|&s| s < before);
+                if k > 0 {
+                    floor = floor.max(timeline.floors[steps[k - 1]]);
+                }
+            }
+        }
+        floor
+    }
+
+    fn alternatives_above(
+        &self,
+        name: &str,
+        line: usize,
+        floor: usize,
+        cap: usize,
+    ) -> Option<Vec<(&str, &[usize])>> {
+        let Some(timeline) = self.names.get(name) else {
+            return Some(Vec::new());
+        };
+        let before = timeline.lines.partition_point(|&l| l < line);
+        let mut top = if before == 0 {
+            None
+        } else {
+            timeline.heads[before - 1]
+        };
+        let mut out = Vec::new();
+        let mut visited = 0;
+        while let Some(i) = top.filter(|&i| i >= floor) {
+            visited += 1;
+            if visited > cap {
+                return None;
+            }
+            count_timeline_step();
+            let alternative = &timeline.alternatives[i];
+            if alternative.body.is_some() {
+                out.push((alternative.raw.as_str(), alternative.arms.as_slice()));
+            }
+            top = alternative.below;
+        }
+        Some(out)
+    }
+
+    /// Whether some build is in both of the conditional arm paths `a` and
+    /// `b` (outermost first): no arm of one is a different arm of a group
+    /// the other also has an arm of. An arm and the code around its group,
+    /// or arms of two groups one after the other, can be in one build.
+    pub fn arms_compatible(&self, a: &[usize], b: &[usize]) -> bool {
+        a.iter().all(|x| {
+            b.iter().all(|y| {
+                x == y
+                    || match (self.arm_groups.get(x), self.arm_groups.get(y)) {
+                        (Some(gx), Some(gy)) => gx != gy,
+                        _ => true,
+                    }
+            })
+        })
+    }
+
+    /// The conditional arms `line` (from 1) sits in, outermost first, an
+    /// include guard left out: what a build that compiles the line has
+    /// chosen, for [`ObjectMacroTimeline::arms_compatible`].
+    pub fn arms_at(&self, line: usize) -> &[usize] {
+        let before = self.arm_paths.partition_point(|(l, _)| *l < line);
+        match before {
+            0 => &[],
+            n => &self.arm_paths[n - 1].1,
         }
     }
 
@@ -1017,14 +1183,46 @@ impl ObjectMacroTimeline {
     /// it, each replacing the alternatives it overrides. A line past the end
     /// gives what the file leaves in force for whoever includes it.
     pub fn in_force(&self, name: &str, line: usize) -> InForce {
+        self.in_force_above(name, line, 0, usize::MAX)
+            .unwrap_or_default()
+    }
+
+    /// [`ObjectMacroTimeline::in_force`] in the builds that compile `line`
+    /// ([`ObjectMacroTimeline::alternatives_in_force_where_compiled`]): an
+    /// `#undef` or `#define` of the name in the arm the line sits in leaves
+    /// nothing from before it in force there, the definition from before
+    /// the file included.
+    pub fn in_force_where_compiled(&self, name: &str, line: usize) -> InForce {
+        self.in_force_above(
+            name,
+            line,
+            self.floor_where_compiled(name, line),
+            usize::MAX,
+        )
+        .unwrap_or_default()
+    }
+
+    /// [`ObjectMacroTimeline::in_force_where_compiled`], or `None` past
+    /// `cap` alternatives, as
+    /// [`ObjectMacroTimeline::alternatives_in_force_where_compiled_within`].
+    pub fn in_force_where_compiled_within(
+        &self,
+        name: &str,
+        line: usize,
+        cap: usize,
+    ) -> Option<InForce> {
+        self.in_force_above(name, line, self.floor_where_compiled(name, line), cap)
+    }
+
+    fn in_force_above(&self, name: &str, line: usize, floor: usize, cap: usize) -> Option<InForce> {
         #[cfg(test)]
         IN_FORCE_WALKS.with(|n| n.set(n.get() + 1));
         let Some(timeline) = self.names.get(name) else {
-            return InForce {
+            return Some(InForce {
                 bodies: Vec::new(),
                 raw: Vec::new(),
                 inherits: true,
-            };
+            });
         };
         let before = timeline.lines.partition_point(|&l| l < line);
         let mut top = if before == 0 {
@@ -1035,7 +1233,12 @@ impl ObjectMacroTimeline {
         let mut inherits = false;
         let mut bodies = Vec::new();
         let mut raw = Vec::new();
-        while let Some(i) = top {
+        let mut visited = 0;
+        while let Some(i) = top.filter(|&i| i >= floor) {
+            visited += 1;
+            if visited > cap {
+                return None;
+            }
             count_timeline_step();
             let alternative = &timeline.alternatives[i];
             match &alternative.body {
@@ -1051,11 +1254,11 @@ impl ObjectMacroTimeline {
         bodies.dedup();
         raw.sort();
         raw.dedup();
-        InForce {
+        Some(InForce {
             bodies,
             raw,
             inherits,
-        }
+        })
     }
 }
 
@@ -2071,5 +2274,47 @@ mod tests {
     fn a_definition_after_the_line_leaves_the_earlier_one() {
         let src = "use(M);\n#undef M\n#define M KEY_READ\n";
         assert_eq!(in_force(src, "M", 1), (bodies(&[]), true));
+    }
+
+    /// A definition's arms say which others one build can hold beside it:
+    /// arms of one group never meet; an arm and the code around its group,
+    /// or arms of two groups one after the other, do.
+    #[test]
+    fn alternatives_carry_the_arms_one_build_can_hold_together() {
+        let src = "#define OUTER \"o\"\n\
+            #ifdef A\n#define P \"a\"\n#define F \"-a\"\n#else\n#define P \"b\"\n#define F \"-b\"\n#endif\n\
+            #ifdef B\n#define Q \"q\"\n#endif\n\
+            use();\n";
+        let timeline = ObjectMacroTimeline::of(src);
+        let line = src.lines().count();
+        let arms = |name: &str| -> Vec<(String, Vec<usize>)> {
+            timeline
+                .alternatives_in_force(name, line)
+                .into_iter()
+                .map(|(raw, arms)| (raw.to_string(), arms.to_vec()))
+                .collect()
+        };
+        let (p, f, q, outer) = (arms("P"), arms("F"), arms("Q"), arms("OUTER"));
+        assert_eq!(p.len(), 2);
+        assert_eq!(outer, vec![("\"o\"".to_string(), Vec::new())]);
+        let with = |list: &[(String, Vec<usize>)], raw: &str| {
+            list.iter().find(|(r, _)| r == raw).unwrap().1.clone()
+        };
+        let (pa, pb) = (with(&p, "\"a\""), with(&p, "\"b\""));
+        let (fa, fb) = (with(&f, "\"-a\""), with(&f, "\"-b\""));
+        assert!(timeline.arms_compatible(&pa, &fa));
+        assert!(timeline.arms_compatible(&pb, &fb));
+        assert!(!timeline.arms_compatible(&pa, &fb));
+        assert!(!timeline.arms_compatible(&pb, &fa));
+        assert!(timeline.arms_compatible(&pa, &q[0].1));
+        assert!(timeline.arms_compatible(&pb, &outer[0].1));
+        // Before the line of a definition it is not in force.
+        assert!(timeline.alternatives_in_force("Q", 1).is_empty());
+        // A line sits in the arms its definitions would.
+        assert_eq!(timeline.arms_at(4), pa.as_slice());
+        assert_eq!(timeline.arms_at(7), pb.as_slice());
+        assert_eq!(timeline.arms_at(10), q[0].1.as_slice());
+        assert!(timeline.arms_at(1).is_empty());
+        assert!(timeline.arms_at(line).is_empty());
     }
 }
