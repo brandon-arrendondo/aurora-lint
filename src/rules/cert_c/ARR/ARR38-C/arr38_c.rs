@@ -51,6 +51,8 @@ pub struct Arr38C {
     /// size at the call.
     function_cfgs: RefCell<Arc<HashMap<usize, FunctionCfg>>>,
     vra_results: RefCell<Arc<HashMap<usize, RangeAnalysisResult>>>,
+    /// The checked file's macro constants, collected on first use.
+    file_macros: RefCell<Option<Arc<const_eval::MacroConstantMap>>>,
 }
 
 /// Information about a buffer size from allocation or declaration
@@ -129,6 +131,7 @@ impl CertRule for Arr38C {
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
+        *self.file_macros.borrow_mut() = None;
         let mut violations = Vec::new();
         let mut buffer_info: HashMap<String, BufferInfo> = HashMap::new();
         let mut size_vars: HashMap<String, String> = HashMap::new();
@@ -2053,15 +2056,7 @@ impl Arr38C {
         // not the destination has room for it, so a copy that fits its
         // destination can still read past its source: `memcpy(o256, b16, 200)`.
         if (function_name == "memcpy" || function_name == "memmove") && args.len() >= 3 {
-            if let Some(violation) = self.check_source_over_read(
-                &args[1],
-                size_arg,
-                node,
-                source,
-                function_name,
-                buffer_info,
-                size_vars,
-            ) {
+            if let Some(violation) = self.check_source_over_read(node, source, function_name) {
                 violations.push(violation);
                 return;
             }
@@ -2105,28 +2100,24 @@ impl Arr38C {
     }
 
     /// A `memcpy`/`memmove` that reads more bytes from its source than the
-    /// source holds, for a source whose size in bytes is known
-    /// ([`Self::source_size_in_bytes`]). The size is the number of bytes the
-    /// text resolves it to, else the upper bound value range analysis gives
-    /// the size argument at the call, when something in the code set that
-    /// bound: one that is no more than its type's or a library contract's
-    /// limit proves nothing about this copy.
-    #[allow(clippy::too_many_arguments)]
+    /// source holds, for a source whose size in bytes its declaration gives
+    /// ([`Self::source_size_in_bytes`]). The size is the number of bytes a
+    /// constant size argument spells, else the upper bound value range
+    /// analysis gives the size argument at the call, when something in the
+    /// code set that bound: one that is no more than its type's or a library
+    /// contract's limit proves nothing about this copy. A variable's
+    /// initializer is not read on its own, since a later store replaces it.
     fn check_source_over_read(
         &self,
-        src_arg: &str,
-        size_arg: &str,
         node: &Node,
         source: &str,
         function_name: &str,
-        buffer_info: &HashMap<String, BufferInfo>,
-        size_vars: &HashMap<String, String>,
     ) -> Option<RuleViolation> {
         let args = node.child_by_field_name("arguments")?;
         let mut cursor = args.walk();
         let arg_nodes: Vec<Node> = args.named_children(&mut cursor).collect();
         let (src_node, size_node) = (arg_nodes.get(1)?, arg_nodes.get(2)?);
-        let src_bytes = self.source_size_in_bytes(src_node, src_arg, source, buffer_info)?;
+        let src_bytes = self.source_size_in_bytes(src_node, node, source)?;
         let size_text = get_node_text(size_node, source);
         let over_read = |size: usize, what: String| {
             let start_point = node.start_position();
@@ -2137,7 +2128,7 @@ impl Arr38C {
                     "Function '{}': {} exceeds source buffer '{}' size {}",
                     function_name,
                     what,
-                    src_arg.trim(),
+                    get_node_text(src_node, source).trim(),
                     src_bytes
                 ),
                 file_path: String::new(),
@@ -2148,22 +2139,22 @@ impl Arr38C {
             })
             .filter(|_| size > src_bytes)
         };
-        let resolved = size_vars
-            .get(size_arg.trim())
-            .map(String::as_str)
-            .unwrap_or(size_arg);
-        if let Some(bytes) = self.try_parse_size(resolved) {
+        if let Some(bytes) = self.try_parse_size(size_text) {
             return over_read(bytes, format!("size {}", bytes));
         }
-        let macros = const_eval::builtin_constants(self.settings.borrow().facts);
+        let macros = self.file_macros(node, source);
+        if let Some(bytes) = const_eval::try_evaluate_expr(size_node, source, &*macros) {
+            let bytes = usize::try_from(bytes).ok()?;
+            return over_read(bytes, format!("size {}", bytes));
+        }
         let ranges = vra_access::var_ranges_replay_at(
             &self.function_cfgs.borrow(),
             &self.vra_results.borrow(),
             size_node,
             source,
-            macros,
+            &macros,
         )?;
-        let range = const_eval::try_evaluate_range(size_node, source, macros, &ranges)?;
+        let range = const_eval::try_evaluate_range(size_node, source, &macros, &ranges)?;
         // The most an `unsigned int` holds on every target (C11 5.2.4.2.1):
         // a larger bound is a wider type's or a contract's limit, not one the
         // code put on the size.
@@ -2171,52 +2162,263 @@ impl Arr38C {
             return None;
         }
         let most = usize::try_from(range.max).ok()?;
+        if range.min == range.max {
+            return over_read(most, format!("size {}", most));
+        }
         over_read(most, format!("size '{}', up to {},", size_text, most))
     }
 
-    /// The size in bytes of the buffer `src_arg` names, when it is known: an
-    /// allocation whose size was read in bytes, or an array whose elements
-    /// are a `char` type, so that its element count is its size in bytes. An
-    /// array of wider or unknown elements is left out, since its recorded
-    /// size counts elements.
-    fn source_size_in_bytes(
-        &self,
-        src_node: &Node,
-        src_arg: &str,
-        source: &str,
-        buffer_info: &HashMap<String, BufferInfo>,
-    ) -> Option<usize> {
-        let info = buffer_info.get(src_arg.trim())?;
-        let size = info.size?;
-        match info.alloc_type.as_str() {
-            "malloc" | "alloca" | "aligned_alloc" => Some(size),
-            "array" => {
-                let empty = HashMap::new();
-                let empty_fields = HashMap::new();
-                let env = TypeEnv::new(
-                    &empty,
-                    &empty_fields,
-                    &empty_fields,
-                    &empty,
-                    self.settings.borrow().facts,
-                );
-                match expr_type::expr_type(src_node, source, &env)? {
-                    CType::Array(Some(element))
-                        if matches!(
-                            *element,
-                            CType::Int {
-                                rank: Rank::Char,
-                                ..
-                            }
-                        ) =>
-                    {
-                        Some(size)
-                    }
-                    _ => None,
+    /// The file's macro constants (with the builtin ones), collected once
+    /// per file.
+    fn file_macros(&self, node: &Node, source: &str) -> Arc<const_eval::MacroConstantMap> {
+        let mut cached = self.file_macros.borrow_mut();
+        Arc::clone(cached.get_or_insert_with(|| {
+            Arc::new(const_eval::collect_macro_constants(
+                &ast_utils::tree_root(node),
+                source,
+                self.settings.borrow().facts,
+            ))
+        }))
+    }
+
+    /// The size in bytes of the buffer the source argument `src_node` names,
+    /// read from the declaration the name resolves to (ADR-0006): an array
+    /// of a `char` type with a constant length, or a pointer whose only
+    /// store before `call` in its function, its initializer or one
+    /// assignment, is an allocation of a constant number of bytes. A pointer
+    /// stored to again, incremented, or whose address is taken has no size
+    /// here, since the allocation may no longer be what it points to.
+    fn source_size_in_bytes(&self, src_node: &Node, call: &Node, source: &str) -> Option<usize> {
+        if src_node.kind() != "identifier" {
+            return None;
+        }
+        let name = get_node_text(src_node, source);
+        let (decl, declarator) = ast_utils::resolve_identifier_declarator(src_node, name, source)?;
+        if decl.kind() != "declaration" {
+            return None;
+        }
+        match declarator.kind() {
+            "array_declarator" => {
+                let inner = declarator.child_by_field_name("declarator")?;
+                if inner.kind() != "identifier" || !self.has_char_elements(src_node, source) {
+                    return None;
                 }
+                let macros = self.file_macros(call, source);
+                let length_of = |declarator: &Node| {
+                    let length = declarator.child_by_field_name("size")?;
+                    let bytes = const_eval::try_evaluate_expr(&length, source, &*macros)?;
+                    usize::try_from(bytes).ok().filter(|&b| b > 0)
+                };
+                let declared = length_of(&declarator)?;
+                // A declaration in one arm of a conditional inclusion has
+                // its alternatives in the others, and the copy is compiled
+                // with each of them: the shortest is the one it may read
+                // past (ADR-0010).
+                let shortest = Self::alternative_array_declarators(&decl, name, source)
+                    .iter()
+                    .filter_map(length_of)
+                    .fold(declared, usize::min);
+                Some(shortest)
+            }
+            "pointer_declarator" => {
+                let function = find_containing_function(call)?;
+                let initializer = declarator
+                    .parent()
+                    .filter(|p| p.kind() == "init_declarator")
+                    .and_then(|p| p.child_by_field_name("value"));
+                let mut stores = Vec::new();
+                if !self.collect_stores(&function, &decl, name, source, &mut stores) {
+                    return None;
+                }
+                let allocation = match (initializer, stores.as_slice()) {
+                    (Some(value), []) => value,
+                    (None, [value]) => *value,
+                    (Some(value), [stored]) if Self::is_null_constant(&value, source) => *stored,
+                    _ => return None,
+                };
+                if allocation.start_byte() >= call.start_byte() {
+                    return None;
+                }
+                self.allocation_bytes(&allocation, source)
             }
             _ => None,
         }
+    }
+
+    /// The array declarators of `name` in the other arms of the
+    /// conditional inclusion (`#if`/`#ifdef` ... `#elif`/`#else`) that holds
+    /// `decl` directly, in declarations with the same type specifier.
+    fn alternative_array_declarators<'a>(
+        decl: &Node<'a>,
+        name: &str,
+        source: &str,
+    ) -> Vec<Node<'a>> {
+        const ARMS: &[&str] = &[
+            "preproc_if",
+            "preproc_ifdef",
+            "preproc_elif",
+            "preproc_else",
+            "preproc_elifdef",
+        ];
+        let Some(mut top) = decl.parent().filter(|p| ARMS.contains(&p.kind())) else {
+            return Vec::new();
+        };
+        while let Some(parent) = top.parent().filter(|p| ARMS.contains(&p.kind())) {
+            top = parent;
+        }
+        let specifier = |d: &Node| {
+            d.child_by_field_name("type")
+                .map(|t| get_node_text(&t, source).to_string())
+        };
+        let wanted = specifier(decl);
+        let mut found = Vec::new();
+        let mut arms = vec![top];
+        while let Some(arm) = arms.pop() {
+            for child in arm.named_child_nodes() {
+                if ARMS.contains(&child.kind()) {
+                    arms.push(child);
+                    continue;
+                }
+                if child.kind() != "declaration"
+                    || child.id() == decl.id()
+                    || specifier(&child) != wanted
+                {
+                    continue;
+                }
+                if let Some(declarator) =
+                    ast_utils::declaration_declarator_for(&child, name, source)
+                {
+                    if declarator.kind() == "array_declarator"
+                        && declarator
+                            .child_by_field_name("declarator")
+                            .is_some_and(|d| d.kind() == "identifier")
+                    {
+                        found.push(declarator);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `src_node` is an array of a `char` type, so its declared
+    /// length is its size in bytes.
+    fn has_char_elements(&self, src_node: &Node, source: &str) -> bool {
+        let empty = HashMap::new();
+        let empty_fields = HashMap::new();
+        let env = TypeEnv::new(
+            &empty,
+            &empty_fields,
+            &empty_fields,
+            &empty,
+            self.settings.borrow().facts,
+        );
+        matches!(
+            expr_type::expr_type(src_node, source, &env),
+            Some(CType::Array(Some(element)))
+                if matches!(*element, CType::Int { rank: Rank::Char, .. })
+        )
+    }
+
+    /// The values stored to `name`, as declared by `decl`, within `scope`,
+    /// pushed onto `stores`; `false` when it is written in a way that does
+    /// not leave a value to read (`++`, a compound assignment) or its
+    /// address is taken.
+    fn collect_stores<'a>(
+        &self,
+        scope: &Node<'a>,
+        decl: &Node<'a>,
+        name: &str,
+        source: &str,
+        stores: &mut Vec<Node<'a>>,
+    ) -> bool {
+        let mut cursor = scope.walk();
+        let mut stack = vec![*scope];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "identifier"
+                && get_node_text(&current, source) == name
+                && ast_utils::resolve_identifier_declarator(&current, name, source)
+                    .is_some_and(|(d, _)| d.id() == decl.id())
+            {
+                let Some(parent) = current.parent() else {
+                    continue;
+                };
+                match parent.kind() {
+                    "assignment_expression"
+                        if parent.child_by_field_name("left").map(|l| l.id())
+                            == Some(current.id()) =>
+                    {
+                        let plain = parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| get_node_text(&op, source) == "=");
+                        match parent.child_by_field_name("right") {
+                            Some(right) if plain => stores.push(right),
+                            _ => return false,
+                        }
+                    }
+                    "update_expression" => return false,
+                    "pointer_expression"
+                        if parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| get_node_text(&op, source) == "&") =>
+                    {
+                        return false
+                    }
+                    _ => {}
+                }
+            }
+            stack.extend(current.named_children(&mut cursor));
+        }
+        true
+    }
+
+    /// Whether `value` is a null pointer constant: `0` or `NULL`, possibly
+    /// cast or parenthesized.
+    fn is_null_constant(value: &Node, source: &str) -> bool {
+        let value = Self::strip_casts(value);
+        matches!(get_node_text(&value, source).trim(), "0" | "NULL")
+    }
+
+    /// `value` without enclosing parentheses and casts.
+    fn strip_casts<'a>(value: &Node<'a>) -> Node<'a> {
+        let mut value = *value;
+        loop {
+            value = match value.kind() {
+                "parenthesized_expression" => match value.named_child(0) {
+                    Some(inner) => inner,
+                    None => return value,
+                },
+                "cast_expression" => match value.child_by_field_name("value") {
+                    Some(inner) => inner,
+                    None => return value,
+                },
+                _ => return value,
+            };
+        }
+    }
+
+    /// The bytes `value` allocates, when it is a call to `malloc`, `alloca`
+    /// or `aligned_alloc` with a constant size.
+    fn allocation_bytes(&self, value: &Node, source: &str) -> Option<usize> {
+        let call = Self::strip_casts(value);
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let callee = get_node_text(&call.child_by_field_name("function")?, source);
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let arg_nodes: Vec<Node> = args.named_children(&mut cursor).collect();
+        let size = match (callee, arg_nodes.as_slice()) {
+            ("malloc" | "alloca" | "_alloca" | "ALLOCA", [size]) => size,
+            ("aligned_alloc", [_, size]) => size,
+            _ => return None,
+        };
+        if let Some(bytes) = buffer_size::calculate_alloc_bytes(get_node_text(size, source)) {
+            return Some(bytes).filter(|&b| b > 0);
+        }
+        let macros = self.file_macros(&call, source);
+        let bytes = const_eval::try_evaluate_expr(size, source, &*macros)?;
+        usize::try_from(bytes).ok().filter(|&b| b > 0)
     }
 
     /// `memcpy`/`memmove`-specific source-buffer checks. Returns `true` if a

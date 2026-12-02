@@ -2,7 +2,7 @@
  * Rule: ARR38-C
  * Source: regression
  * Status: FAIL - memcpy/memmove reads more bytes from the source than it holds, though the destination has room
- * Expect: count=5
+ * Expect: count=8
  *
  * `memcpy(d, s, n)` reads `n` bytes from `s` whether or not `d` has room
  * for them, so a copy that fits its destination still reads past a
@@ -51,4 +51,37 @@ void heap_source(void)
         memcpy(dst, src, n); /* Expect: here */
         free(src);
     }
+}
+
+/* The allocation is stored after a null initializer. */
+void allocated_after_declaration(void)
+{
+    char dst[256];
+    char *src = NULL;
+    src = malloc(16);
+    if (src) {
+        memcpy(dst, src, 200); /* Expect: here */
+        free(src);
+    }
+}
+
+#define SOURCE_LENGTH 16
+
+void macro_lengths(void)
+{
+    char dst[256];
+    char src[SOURCE_LENGTH] = "abc";
+    memcpy(dst, src, SOURCE_LENGTH * 2); /* Expect: here */
+}
+
+/* Some configuration compiles the copy with the shorter arm. */
+void shorter_in_the_first_arm(void)
+{
+    char dst[256];
+#if defined(SHORT_SOURCE)
+    char src[16] = "abc";
+#else
+    char src[256] = "abc";
+#endif
+    memcpy(dst, src, 200); /* Expect: here */
 }
