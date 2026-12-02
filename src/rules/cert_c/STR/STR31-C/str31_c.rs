@@ -2612,6 +2612,15 @@ const VALUE_DEPTH: u32 = 8;
 const TERMINATOR_SUGGESTION: &str =
     "Bound the index by the array's size less one before storing the terminator";
 
+/// `range` with an end at or past [`NO_BOUND`] widened to the `i64` limit,
+/// so arithmetic keeps it unbounded.
+fn unbounded_ends((low, high): (i64, i64)) -> (i64, i64) {
+    (
+        if low <= -NO_BOUND { i64::MIN } else { low },
+        if high >= NO_BOUND { i64::MAX } else { high },
+    )
+}
+
 /// What the trace makes of one terminator store.
 enum StoreVerdict {
     /// The index is shown to reach outside the array.
@@ -2778,9 +2787,37 @@ impl Str31C {
                 let op = e.child_by_field_name("operator")?.kind();
                 let l = self.value_range(&e.child_by_field_name("left")?, at, cx, depth + 1)?;
                 let r = self.value_range(&e.child_by_field_name("right")?, at, cx, depth + 1)?;
+                // An end at a type's limit stays unbounded through the
+                // arithmetic rather than becoming a bound one short of it.
+                let (l, r) = (unbounded_ends(l), unbounded_ends(r));
+                let low = |a: i64, b: i64, f: fn(i64, i64) -> Option<i64>| {
+                    if a == i64::MIN || b == i64::MIN {
+                        Some(i64::MIN)
+                    } else {
+                        f(a, b)
+                    }
+                };
+                let high = |a: i64, b: i64, f: fn(i64, i64) -> Option<i64>| {
+                    if a == i64::MAX || b == i64::MAX {
+                        Some(i64::MAX)
+                    } else {
+                        f(a, b)
+                    }
+                };
+                let negate = |v: i64| match v {
+                    i64::MIN => i64::MAX,
+                    i64::MAX => i64::MIN,
+                    v => -v,
+                };
                 match op {
-                    "+" => Some((l.0.checked_add(r.0)?, l.1.checked_add(r.1)?)),
-                    "-" => Some((l.0.checked_sub(r.1)?, l.1.checked_sub(r.0)?)),
+                    "+" => Some((
+                        low(l.0, r.0, i64::checked_add)?,
+                        high(l.1, r.1, i64::checked_add)?,
+                    )),
+                    "-" => Some((
+                        low(l.0, negate(r.1), i64::checked_add)?,
+                        high(l.1, negate(r.0), i64::checked_add)?,
+                    )),
                     _ => None,
                 }
             }
@@ -3025,6 +3062,18 @@ impl Str31C {
         let mut above: Option<i64> = None;
         let mut below: Option<i64> = None;
         let mut excluded: Vec<i64> = Vec::new();
+        // The value of `(x = e)` is what `x` holds after it, so a test of the
+        // assignment is a test of `x`: `if ((n = read(...)) <= 0) return;`.
+        let tested = |n: &Node| {
+            let n = Self::unwrap_parens(*n);
+            is_var(&n)
+                || (n.kind() == "assignment_expression"
+                    && n.child_by_field_name("operator")
+                        .is_some_and(|o| o.kind() == "=")
+                    && n.child_by_field_name("left")
+                        .is_some_and(|l| is_var(&Self::unwrap_parens(l))))
+        };
+        let is_var: &dyn Fn(&Node) -> bool = &tested;
         for (condition, branch) in guard_dominance::dominating_conditions_with_branches(at) {
             let Some(known_true) = branch else {
                 continue;
@@ -3353,7 +3402,32 @@ impl Str31C {
             "for_statement" | "while_statement" => {
                 self.loop_exit_range(stmt, name, is_var, cx, depth)
             }
-            "if_statement" => self.clamp_range(stmt, name, is_var, cx, depth),
+            "if_statement" => {
+                // `if ((n = read(...)) <= 0) return;`: the value the condition
+                // assigns is the one left when no branch writes it again;
+                // the guard narrows it where the store is reached.
+                let branches_write = ["consequence", "alternative"]
+                    .iter()
+                    .filter_map(|field| stmt.child_by_field_name(field))
+                    .any(|branch| {
+                        cx.scope.may_write(
+                            &branch,
+                            cx.source,
+                            name,
+                            is_var,
+                            Scan::Writes {
+                                entered_from_outside: false,
+                            },
+                        )
+                    });
+                let condition = stmt.child_by_field_name("condition")?;
+                if !branches_write {
+                    if let Some(r) = self.assignment_in_range(&condition, is_var, stmt, cx, depth) {
+                        return Some(r);
+                    }
+                }
+                self.clamp_range(stmt, name, is_var, cx, depth)
+            }
             _ => None,
         }
     }

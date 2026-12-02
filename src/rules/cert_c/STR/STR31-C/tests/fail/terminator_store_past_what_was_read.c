@@ -3,7 +3,7 @@
  * Source: synthetic
  * Status: FAIL - the terminator lands one past the array once the read or
  *         the copy filled every element
- * Expect: count=5
+ * Expect: count=6
  *
  * `fread` and `read` return at most the count asked for; asking for the
  * whole array leaves no room for the terminator. A copy loop bounded by the
@@ -28,6 +28,16 @@ void read_whole_array_from_a_descriptor(int fd)
     char buf[64];
     ssize_t got = read(fd, buf, sizeof buf);
     if (got < 0)
+        return;
+    buf[got] = '\0'; /* Expect: here */
+    use(buf);
+}
+
+void read_whole_array_tested_as_it_is_assigned(int fd)
+{
+    char buf[64];
+    ssize_t got;
+    if ((got = read(fd, buf, sizeof buf)) <= 0)
         return;
     buf[got] = '\0'; /* Expect: here */
     use(buf);
