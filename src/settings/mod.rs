@@ -393,11 +393,12 @@ impl fmt::Display for EditionConflict {
 /// first three read a POSIX-only entry of a library contract today (`_exit`
 /// ends a path; a POSIX call's side effects); FIO14-C exempts its
 /// constructs when POSIX holds; FIO46-C reports a second `close` of a
-/// descriptor only then; the others are ruled to exempt a construct under
-/// POSIX and do not read the fact yet.
+/// descriptor only then; MSC32-C reads the POSIX generators only then; the
+/// others are ruled to exempt a construct under POSIX and do not read the
+/// fact yet.
 pub static POSIX_DEPENDENT_RULES: &[&str] = &[
     "API00-C", "CON37-C", "FIO08-C", "FIO14-C", "FIO19-C", "FIO24-C", "FIO46-C", "MSC05-C",
-    "MSC37-C", "PRE31-C", "SIG30-C",
+    "MSC32-C", "MSC37-C", "PRE31-C", "SIG30-C",
 ];
 
 /// Which axis an option belongs to.
@@ -1925,6 +1926,20 @@ impl AnalysisSettings {
             PosixState::Assumed
         } else {
             PosixState::Unknown
+        }
+    }
+
+    /// Whether a POSIX edition before `edition` is declared for the whole
+    /// project: by the configuration's `posix_version`, or else by every
+    /// compiled unit's command. The default preset's assumption names no
+    /// edition, so it never answers yes.
+    pub fn posix_declared_before(&self, edition: PosixVersion) -> bool {
+        match self.posix_for(None) {
+            PosixState::Declared(v, _) => v != PosixVersion::None && v < edition,
+            _ => self.compile_facts.covers_every_unit(|t| {
+                t.posix_version
+                    .is_some_and(|v| v != PosixVersion::None && v < edition)
+            }),
         }
     }
 
