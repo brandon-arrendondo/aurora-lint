@@ -26,19 +26,24 @@
 //! `sizeof` anywhere in it: `malloc(16)`, `malloc(n * 4)`, `calloc(4, n)`.
 //! For `calloc` both arguments are factors of the size, so `calloc(10,
 //! sizeof(int))` names its element size and is not reported, and a count
-//! of one element (`calloc(1, size)`) names no size. A constant a macro
-//! spells is not read.
+//! of one element (`calloc(1, size)`, `calloc(1U, size)`) names no size.
+//! A literal 0 (`malloc(0)`) names no type's size either. A constant a
+//! macro spells is not read.
 //!
 //! EXP09-C-EX1 exempts an allocation for a character type, whose size is 1
 //! by definition: the type the result is presumed to be for (TS 17961 5.21
 //! [insufmem]) is read from a cast of the call (`(char *)malloc(16)`), the
 //! object an initializer declares (`unsigned char *p = malloc(16);`), or the
-//! object an assignment stores it in, each by its resolved declaration, and
-//! a pointer to any character type is exempt. Where no presumed type can be
-//! read (the call is an argument or a return value, or a pointer typedef
-//! types the destination) the call is reported as before.
+//! object an assignment stores it in, each by its resolved declaration,
+//! through parentheses, a cast to `void *` (which names no element type)
+//! and either arm of a conditional (`p = c ? malloc(16) : NULL`). A pointer
+//! to any character type, or to an array of one (`char (*p)[16]`), is
+//! exempt. Where no presumed type can be read (the call is an argument or a
+//! return value, or a pointer typedef types the destination) the call is
+//! reported as before.
 
 use super::super::{CertRule, RuleViolation};
+use crate::analyze::const_eval::integer_literal_value;
 use crate::analyze::context::VisibleTypes;
 use crate::manifest::Severity;
 use crate::settings::{AnalysisSettings, IntFacts};
@@ -116,13 +121,13 @@ impl CertRule for Exp09C {
             let one_element = |arg: &Node| {
                 name == "calloc"
                     && arg.id() == sizes[0].id()
-                    && get_node_text(&strip_parens(arg), source) == "1"
+                    && integer_literal_value(&strip_parens(arg), source) == Some(1)
             };
             let Some(literal) = sizes
                 .iter()
                 .rev()
                 .filter(|arg| !one_element(arg))
-                .find_map(literal_factor)
+                .find_map(|arg| literal_factor(arg, source))
             else {
                 continue;
             };
@@ -167,11 +172,12 @@ fn contains_sizeof(node: &Node) -> bool {
 }
 
 /// An integer literal that is a factor of `node`: `node` itself, or an
-/// operand of a `*` chain it heads, through parentheses.
-fn literal_factor<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+/// operand of a `*` chain it heads, through parentheses. A literal 0 is no
+/// type's size.
+fn literal_factor<'a>(node: &Node<'a>, source: &str) -> Option<Node<'a>> {
     let node = strip_parens(node);
     match node.kind() {
-        "number_literal" => Some(node),
+        "number_literal" => (integer_literal_value(&node, source) != Some(0)).then_some(node),
         "binary_expression"
             if node
                 .child_by_field_name("operator")
@@ -180,7 +186,7 @@ fn literal_factor<'a>(node: &Node<'a>) -> Option<Node<'a>> {
             ["left", "right"]
                 .into_iter()
                 .filter_map(|f| node.child_by_field_name(f))
-                .find_map(|operand| literal_factor(&operand))
+                .find_map(|operand| literal_factor(&operand, source))
         }
         _ => None,
     }
@@ -198,50 +204,74 @@ fn strip_parens<'a>(node: &Node<'a>) -> Node<'a> {
 }
 
 /// Whether the type the allocation `call` is presumed to be for is a
-/// character type (EXP09-C-EX1): read from a cast of the call, the object
-/// an initializer declares, or the lvalue an assignment stores the call in.
+/// character type, or an array of one (EXP09-C-EX1).
 fn character_destination(call: &Node, source: &str, env: &TypeEnv) -> bool {
-    let mut at = *call;
-    let mut parent = call.parent();
-    while let Some(p) = parent.filter(|p| p.kind() == "parenthesized_expression") {
-        at = p;
-        parent = p.parent();
+    match presumed_type(call, source, env) {
+        Some(CType::Pointer(Some(pointee))) => character_object(&pointee),
+        _ => false,
     }
-    let Some(parent) = parent else {
-        return false;
-    };
-    let destination = match parent.kind() {
-        "cast_expression" => expr_type::expr_type(&parent, source, env),
-        "init_declarator" => {
-            if parent
-                .child_by_field_name("value")
-                .is_none_or(|v| v.id() != at.id())
-            {
-                return false;
+}
+
+/// A character type, or an array whose elements are one.
+fn character_object(ty: &CType) -> bool {
+    match ty {
+        CType::Int {
+            rank: Rank::Char, ..
+        } => true,
+        CType::Array(Some(element)) => character_object(element),
+        _ => false,
+    }
+}
+
+/// The pointer type the allocation `call`'s result is presumed to be for:
+/// a cast of the call, the object an initializer declares, or the lvalue an
+/// assignment stores it in, read through parentheses, either arm of a
+/// conditional, and a cast to `void *`, which names no element type.
+fn presumed_type(call: &Node, source: &str, env: &TypeEnv) -> Option<CType> {
+    let mut at = *call;
+    loop {
+        let parent = at.parent()?;
+        match parent.kind() {
+            "parenthesized_expression" => {}
+            "conditional_expression" => {
+                if parent
+                    .child_by_field_name("condition")
+                    .is_some_and(|c| c.id() == at.id())
+                {
+                    return None;
+                }
             }
-            let Some(decl) = parent.parent().filter(|d| d.kind() == "declaration") else {
-                return false;
-            };
-            expr_type::declarator_type(&decl, &parent, source, env)
-        }
-        "assignment_expression" => {
-            let is_right = parent
-                .child_by_field_name("right")
-                .is_some_and(|r| r.id() == at.id());
-            let plain = parent
-                .child_by_field_name("operator")
-                .is_some_and(|op| op.kind() == "=");
-            if !(is_right && plain) {
-                return false;
+            "cast_expression" => {
+                let ty = expr_type::expr_type(&parent, source, env)?;
+                if !matches!(&ty, CType::Pointer(Some(pointee)) if **pointee == CType::Void) {
+                    return Some(ty);
+                }
             }
-            parent
-                .child_by_field_name("left")
-                .and_then(|left| expr_type::expr_type(&left, source, env))
+            "init_declarator" => {
+                if parent
+                    .child_by_field_name("value")
+                    .is_none_or(|v| v.id() != at.id())
+                {
+                    return None;
+                }
+                let decl = parent.parent().filter(|d| d.kind() == "declaration")?;
+                return expr_type::declarator_type(&decl, &parent, source, env);
+            }
+            "assignment_expression" => {
+                let is_right = parent
+                    .child_by_field_name("right")
+                    .is_some_and(|r| r.id() == at.id());
+                let plain = parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "=");
+                if !(is_right && plain) {
+                    return None;
+                }
+                let left = parent.child_by_field_name("left")?;
+                return expr_type::expr_type(&left, source, env);
+            }
+            _ => return None,
         }
-        _ => None,
-    };
-    matches!(
-        destination,
-        Some(CType::Pointer(Some(pointee))) if matches!(*pointee, CType::Int { rank: Rank::Char, .. })
-    )
+        at = parent;
+    }
 }
