@@ -11,6 +11,7 @@ use crate::analyze::name_writes::{NameScope, ProjectNameTables, Scan};
 use crate::analyze::value_range::RangeAnalysisResult;
 use crate::analyze::vra_access;
 use crate::manifest::Severity;
+use crate::rules::cert_c::arr30_c::Arr30C;
 use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils;
 use crate::utility::cert_c::guard_dominance;
@@ -107,6 +108,20 @@ pub struct Str31C {
     /// The project's names, so a name another file defines is not read as
     /// one that might expand to a write.
     project_names: RefCell<Option<ProjectNameTables>>,
+    /// ARR30-C's subscript check, judging terminator stores only: a store
+    /// it cannot show in bounds, and the trace here does not either, is
+    /// reported.
+    subscripts: SubscriptCheck,
+}
+
+/// ARR30-C's checker in its terminator-store mode, built by `Default` so
+/// the rule still is.
+struct SubscriptCheck(Arr30C);
+
+impl Default for SubscriptCheck {
+    fn default() -> Self {
+        Self(Arr30C::for_terminator_stores())
+    }
 }
 
 impl Str31C {
@@ -2234,10 +2249,16 @@ impl CertRule for Str31C {
     fn set_analysis_settings(&self, settings: &std::sync::Arc<crate::settings::AnalysisSettings>) {
         self.data_model.set(settings.facts);
         *self.settings.borrow_mut() = Some(settings.clone());
+        self.subscripts.0.set_analysis_settings(settings);
+    }
+
+    fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
+        self.subscripts.0.set_visible_types(types);
     }
 
     fn set_file_path(&self, path: &std::path::Path) {
         self.header_typedefs.borrow_mut().set_file(path);
+        self.subscripts.0.set_file_path(path);
     }
 
     fn rule_id(&self) -> &'static str {
@@ -2262,15 +2283,18 @@ impl CertRule for Str31C {
 
     fn set_function_cfgs(&self, cfgs: &Arc<HashMap<usize, FunctionCfg>>) {
         *self.function_cfgs.borrow_mut() = Arc::clone(cfgs);
+        self.subscripts.0.set_function_cfgs(cfgs);
     }
 
     fn set_vra_results(&self, results: &Arc<HashMap<usize, RangeAnalysisResult>>) {
         *self.vra_results.borrow_mut() = Arc::clone(results);
+        self.subscripts.0.set_vra_results(results);
     }
 
     fn set_project_context(&self, context: &ProjectContext) {
         self.header_typedefs.borrow_mut().set_project(context);
         *self.project_names.borrow_mut() = Some(ProjectNameTables::of(context));
+        self.subscripts.0.set_project_context(context);
         let mut map = self.callsite_param_buffer_size.borrow_mut();
         map.clear();
         for (name, summary) in context.function_summaries.iter() {
@@ -2306,9 +2330,30 @@ impl CertRule for Str31C {
         if !stores.is_empty() {
             let tables = self.project_names.borrow();
             let scope = NameScope::of_file(node, source, tables.as_ref());
+            let mut undecided = Vec::new();
             for (assignment, store) in &stores {
-                if let Some(v) = self.check_terminator_store(assignment, store, source, &scope) {
-                    violations.push(v);
+                match self.check_terminator_store(assignment, store, source, &scope) {
+                    StoreVerdict::Report(v) => violations.push(v),
+                    StoreVerdict::InBounds => {}
+                    StoreVerdict::Unknown => undecided.push(store),
+                }
+            }
+            // What the trace here neither proves nor refutes, ARR30-C's
+            // subscript check decides, run once for the file and only when
+            // some store needs it.
+            if !undecided.is_empty() {
+                let flagged = self.subscripts.0.check(node, source);
+                for store in undecided {
+                    let at = store.subscript.start_position();
+                    let end = store.subscript.end_position();
+                    let hit = flagged.iter().any(|v| {
+                        v.line == at.row + 1
+                            && v.column > at.column
+                            && (end.row > at.row || v.column <= end.column)
+                    });
+                    if hit {
+                        violations.push(self.unproven_terminator_store(store, source));
+                    }
                 }
             }
         }
@@ -2553,6 +2598,23 @@ impl Str31C {
 /// index may go before it gives up.
 const VALUE_DEPTH: u32 = 8;
 
+const TERMINATOR_SUGGESTION: &str =
+    "Bound the index by the array's size less one before storing the terminator";
+
+/// What the trace makes of one terminator store.
+enum StoreVerdict {
+    /// The index is shown to reach outside the array.
+    Report(RuleViolation),
+    /// The index is shown to stay inside it.
+    InBounds,
+    /// Neither: ARR30-C's subscript check decides.
+    Unknown,
+}
+
+/// An end of a range at or past this magnitude is a type's limit rather
+/// than a bound the trace found.
+const NO_BOUND: i64 = i32::MAX as i64;
+
 /// What every step of the terminator-store trace reads.
 struct TraceContext<'s> {
     source: &'s str,
@@ -2611,37 +2673,65 @@ impl Str31C {
         store: &TerminatorStore,
         source: &str,
         scope: &NameScope,
-    ) -> Option<RuleViolation> {
+    ) -> StoreVerdict {
         let name = ast_utils::get_node_text(&store.base, source);
-        let size = resolve_declared_array_size_in_file(
+        let Some(size) = resolve_declared_array_size_in_file(
             &store.base,
             name,
             source,
             &self.macros.borrow(),
             &self.file_arrays.borrow(),
-        )?;
-        if size == 0 {
-            return None;
-        }
-        let size = i64::try_from(size).ok()?;
+        )
+        .and_then(|n| i64::try_from(n).ok())
+        .filter(|&n| n > 0) else {
+            return StoreVerdict::Unknown;
+        };
         let cx = TraceContext { source, scope };
         let range = self.value_range(&store.index, assignment, &cx, 0);
         let index_text = ast_utils::get_node_text(&store.index, source);
-        let message = match range {
-            Some((low, high)) if low >= 0 && high < size => return None,
-            Some((low, _)) if low >= size => format!(
-                "String terminator store '{name}[{index_text}]' writes past the end of '{name}' ({size} elements): the index is at least {low}"
-            ),
-            _ => format!(
-                "String terminator store '{name}[{index_text}]' may write past the end of '{name}' ({size} elements): the index is not shown to be below {size}"
-            ),
+        // An end at a type's limit is no bound: the trace found nothing that
+        // limits the index there, so ARR30-C's check decides.
+        let Some((low, high)) = range else {
+            return StoreVerdict::Unknown;
         };
-        Some(self.str31_violation(
+        let message = if low >= 0 && high < size {
+            return StoreVerdict::InBounds;
+        } else if low >= size {
+            format!(
+                "String terminator store '{name}[{index_text}]' writes past the end of '{name}' ({size} elements): the index is at least {low}"
+            )
+        } else if high >= size && high < NO_BOUND {
+            format!(
+                "String terminator store '{name}[{index_text}]' may write past the end of '{name}' ({size} elements): the index may be {high}"
+            )
+        } else if high < size && low < 0 && low > -NO_BOUND {
+            format!(
+                "String terminator store '{name}[{index_text}]' may write before the start of '{name}': the index may be {low}"
+            )
+        } else {
+            return StoreVerdict::Unknown;
+        };
+        StoreVerdict::Report(self.str31_violation(
             &store.subscript,
             self.severity(),
             message,
-            "Bound the index by the array's size less one before storing the terminator",
+            TERMINATOR_SUGGESTION,
         ))
+    }
+
+    /// A terminator store whose index neither the trace here nor ARR30-C's
+    /// subscript check shows inside the array.
+    fn unproven_terminator_store(&self, store: &TerminatorStore, source: &str) -> RuleViolation {
+        let name = ast_utils::get_node_text(&store.base, source);
+        let index_text = ast_utils::get_node_text(&store.index, source);
+        self.str31_violation(
+            &store.subscript,
+            self.severity(),
+            format!(
+                "String terminator store '{name}[{index_text}]' may write outside '{name}': the index is not shown to be within its bounds"
+            ),
+            TERMINATOR_SUGGESTION,
+        )
     }
 
     /// Inclusive bounds on the integer `expr` where `at` (a statement or
@@ -2841,31 +2931,43 @@ impl Str31C {
             .and_then(|ranges| ranges.get(name).map(|r| (r.min, r.max)))
         };
         let known = meet(traced, vra);
-        let (above, below) = self.guard_bounds(is_var, at, cx, depth);
-        if above.is_none() && below.is_none() {
-            return known;
+        let (above, below, excluded) = self.guard_bounds(is_var, at, cx, depth);
+        let bounded = if above.is_none() && below.is_none() {
+            known
+        } else {
+            let low = above
+                .or(known.map(|k| k.0))
+                .or_else(|| is_var_unsigned(at, name, cx.source).then_some(0))?;
+            let high = below.map(|b| b - 1).or(known.map(|k| k.1))?;
+            meet(known, Some((low, high)))
+        };
+        // A value a guard rules out narrows the range only at an end.
+        let (mut low, mut high) = bounded?;
+        while low <= high && excluded.contains(&low) {
+            low += 1;
         }
-        let low = above
-            .or(known.map(|k| k.0))
-            .or_else(|| is_var_unsigned(at, name, cx.source).then_some(0))?;
-        let high = below.map(|b| b - 1).or(known.map(|k| k.1))?;
-        meet(known, Some((low, high)))
+        while low <= high && excluded.contains(&high) {
+            high -= 1;
+        }
+        (low <= high).then_some((low, high))
     }
 
     /// The tightest inclusive lower bound and exclusive upper bound the
     /// conditions `at` is reached under prove for the object `is_var`
-    /// recognizes, where nothing writes it between the condition and `at`,
-    /// nor anywhere in a loop around `at` that the condition is outside of.
+    /// recognizes, and the constants they prove it is not (`x == -1` false,
+    /// `x != 0` true), where nothing writes it between the condition and
+    /// `at`, nor anywhere in a loop around `at` that the condition is
+    /// outside of.
     fn guard_bounds(
         &self,
         is_var: &dyn Fn(&Node) -> bool,
         at: &Node,
         cx: &TraceContext,
         depth: u32,
-    ) -> (Option<i64>, Option<i64>) {
+    ) -> (Option<i64>, Option<i64>, Vec<i64>) {
         let source = cx.source;
         let Some(function) = ast_utils::find_containing_function(at) else {
-            return (None, None);
+            return (None, None, Vec::new());
         };
         let writes: Vec<Node> = query::find_descendants_of_kinds(
             function,
@@ -2904,8 +3006,14 @@ impl Str31C {
         // Only the plain comparison is read for a lower bound, never one
         // through an unsigned conversion.
         let no_unsigned_view = |_: &Node| false;
+        let constant = |n: &Node| {
+            self.value_range(n, at, cx, depth + 1)
+                .filter(|r| r.0 == r.1)
+                .map(|r| r.0)
+        };
         let mut above: Option<i64> = None;
         let mut below: Option<i64> = None;
+        let mut excluded: Vec<i64> = Vec::new();
         for (condition, branch) in guard_dominance::dominating_conditions_with_branches(at) {
             let Some(known_true) = branch else {
                 continue;
@@ -2921,7 +3029,9 @@ impl Str31C {
                 &low,
                 &no_unsigned_view,
             );
-            if upper.is_none() && lower.is_none() {
+            let mut ruled_out = Vec::new();
+            Self::equality_exclusions(&condition, is_var, known_true, &constant, &mut ruled_out);
+            if upper.is_none() && lower.is_none() && ruled_out.is_empty() {
                 continue;
             }
             let from = condition.end_byte();
@@ -2943,8 +3053,61 @@ impl Str31C {
             if let Some(l) = lower {
                 above = Some(above.map_or(l, |a| a.max(l)));
             }
+            excluded.extend(ruled_out);
         }
-        (above, below)
+        (above, below, excluded)
+    }
+
+    /// The constants `condition`, known to be `known_true`, proves the
+    /// object `is_var` recognizes is not: `x == c` false and `x != c` true,
+    /// through `!`, the disjuncts of a false `||` and the conjuncts of a
+    /// true `&&`.
+    fn equality_exclusions(
+        condition: &Node,
+        is_var: &dyn Fn(&Node) -> bool,
+        known_true: bool,
+        constant: &dyn Fn(&Node) -> Option<i64>,
+        out: &mut Vec<i64>,
+    ) {
+        let c = Self::unwrap_parens(*condition);
+        match c.kind() {
+            "unary_expression"
+                if c.child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "!") =>
+            {
+                if let Some(arg) = c.child_by_field_name("argument") {
+                    Self::equality_exclusions(&arg, is_var, !known_true, constant, out);
+                }
+            }
+            "binary_expression" => {
+                let (Some(op), Some(left), Some(right)) = (
+                    c.child_by_field_name("operator"),
+                    c.child_by_field_name("left"),
+                    c.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                match (op.kind(), known_true) {
+                    ("||", false) | ("&&", true) => {
+                        Self::equality_exclusions(&left, is_var, known_true, constant, out);
+                        Self::equality_exclusions(&right, is_var, known_true, constant, out);
+                    }
+                    ("==", false) | ("!=", true) => {
+                        let (l, r) = (Self::unwrap_parens(left), Self::unwrap_parens(right));
+                        let value = if is_var(&l) {
+                            constant(&r)
+                        } else if is_var(&r) {
+                            constant(&l)
+                        } else {
+                            None
+                        };
+                        out.extend(value);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The range the last write of `name` before `at` leaves it with, when
@@ -2982,7 +3145,12 @@ impl Str31C {
                 match s.kind() {
                     "comment" => {}
                     "labeled_statement" | "case_statement" => return None,
-                    _ if writes(&s) => return self.write_range(&s, name, is_var, cx, depth),
+                    _ if writes(&s) => {
+                        if Self::written_only_through_address(&s, is_var) {
+                            return self.in_out_length_range(&s, name, is_var, cx, depth);
+                        }
+                        return self.write_range(&s, name, is_var, cx, depth);
+                    }
                     _ => {}
                 }
                 sibling = s.prev_named_sibling();
@@ -2997,6 +3165,15 @@ impl Str31C {
                     };
                     let condition = if_statement.child_by_field_name("condition")?;
                     if writes(&condition) {
+                        if Self::written_only_through_address(&condition, is_var) {
+                            return self.in_out_length_range(
+                                &if_statement,
+                                name,
+                                is_var,
+                                cx,
+                                depth,
+                            );
+                        }
                         return self.assignment_in_range(
                             &condition,
                             is_var,
@@ -3011,6 +3188,75 @@ impl Str31C {
                 _ => return None,
             }
         }
+    }
+
+    /// Whether the only writes `node` holds of the object `is_var`
+    /// recognizes are its address handed to a call, `f(buf, &len)`, with no
+    /// assignment, increment or declaration of it.
+    fn written_only_through_address(node: &Node, is_var: &dyn Fn(&Node) -> bool) -> bool {
+        if Self::declares(node, is_var) {
+            return false;
+        }
+        let mut handed = false;
+        for n in query::find_descendants_of_kinds(
+            *node,
+            &[
+                "assignment_expression",
+                "update_expression",
+                "pointer_expression",
+            ],
+        ) {
+            match n.kind() {
+                "assignment_expression" => {
+                    if n.child_by_field_name("left")
+                        .is_some_and(|l| is_var(&Self::unwrap_parens(l)))
+                    {
+                        return false;
+                    }
+                }
+                "update_expression" => {
+                    if n.child_by_field_name("argument")
+                        .is_some_and(|a| is_var(&Self::unwrap_parens(a)))
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    let address_of = n
+                        .child_by_field_name("operator")
+                        .is_some_and(|o| o.kind() == "&");
+                    let of_var = n
+                        .child_by_field_name("argument")
+                        .is_some_and(|a| is_var(&Self::unwrap_parens(a)));
+                    if address_of && of_var {
+                        if n.parent().is_none_or(|p| p.kind() != "argument_list") {
+                            return false;
+                        }
+                        handed = true;
+                    }
+                }
+            }
+        }
+        handed
+    }
+
+    /// The range a length is left with after its address is handed to a
+    /// call, `len = sizeof(buf); f(buf, &len);`: the in/out length
+    /// convention, where the callee reads the room and writes back how much
+    /// it used, at most what it was given.
+    fn in_out_length_range(
+        &self,
+        stmt: &Node,
+        name: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
+        if depth > VALUE_DEPTH {
+            return None;
+        }
+        let (low, high) = self.prior_write_range(name, is_var, stmt, cx, depth + 1)?;
+        Some((low.min(0), high))
     }
 
     /// Whether `stmt` is a declaration of the object `is_var` recognizes,

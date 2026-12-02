@@ -472,6 +472,10 @@ pub struct Arr30C {
     /// The typedefs this file's headers declare, for whether a type name
     /// between a strcpy length guard and its copy is one.
     header_typedefs: RefCell<string_copy_guard::HeaderTypedefs>,
+    /// Whether this checker judges string terminator stores and nothing
+    /// else: the instance STR31-C asks, which owns those stores. The
+    /// registered ARR30-C leaves them alone.
+    terminator_stores_only: Cell<bool>,
 }
 
 /// Represents an index value that can be constant or variable
@@ -724,6 +728,15 @@ impl CertRule for Arr30C {
 }
 
 impl Arr30C {
+    /// A checker that judges string terminator stores and nothing else, for
+    /// STR31-C, which owns them: what this check proves of the index there
+    /// is what STR31-C would otherwise have to prove again.
+    pub(crate) fn for_terminator_stores() -> Self {
+        let checker = Self::new();
+        checker.terminator_stores_only.set(true);
+        checker
+    }
+
     pub fn new() -> Self {
         Self {
             project_static_macros: RefCell::new(Arc::new(HashSet::new())),
@@ -763,6 +776,7 @@ impl Arr30C {
             settings: RefCell::default(),
             visible_types: RefCell::default(),
             header_typedefs: RefCell::default(),
+            terminator_stores_only: Cell::new(false),
         }
     }
 
@@ -5483,8 +5497,10 @@ impl Arr30C {
 
         // A string terminator store, `buf[n] = '\0'` into a character array,
         // is a string-sized write, which STR31-C judges; ARR30-C keeps the
-        // reads.
-        if terminator_store::is_terminator_store_target(node, source) {
+        // reads. STR31-C asks its own instance about the stores.
+        if terminator_store::is_terminator_store_target(node, source)
+            != self.terminator_stores_only.get()
+        {
             return violations;
         }
 

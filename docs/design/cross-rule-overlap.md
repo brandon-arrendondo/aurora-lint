@@ -218,12 +218,16 @@ Sketch only — the rollout owns the actual schema:
 
 - **Ownership split** (a maintainer ruling on which rule CERT gives a
   construct, not a measured overlap): the rule that does not own the
-  construct does not report it, and the owning rule judges it with its own
-  proof rather than inheriting the other's verdict. String terminator stores
-  into a character array (`buf[n] = '\0'`) are STR31-C's (a string-sized
-  write); ARR30-C keeps element reads and every other store, including a
-  terminator stored through a pointer. Both recognize the store through
-  `utility/cert_c/terminator_store.rs`.
+  construct does not report it, and the owning rule reports under its own
+  id and message. String terminator stores into a declared character array
+  (`buf[n] = '\0'`) are STR31-C's (a string-sized write); ARR30-C keeps
+  element reads and every other store, including a terminator stored
+  through a pointer. Both recognize the store through
+  `utility/cert_c/terminator_store.rs`. The owner may still ask the other
+  rule's proof: STR31-C runs ARR30-C's subscript check, in a mode that
+  judges terminator stores only, on a store its own value trace neither
+  proves nor refutes, so the hand-over does not report what ARR30-C's proof
+  already showed in bounds.
 
 ## Rule-author workflow (pre-implementation check)
 
