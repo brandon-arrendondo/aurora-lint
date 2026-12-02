@@ -3,13 +3,19 @@
 
 use super::super::{CertRule, RuleViolation};
 use crate::analyze::buffer_size;
+use crate::analyze::cfg::FunctionCfg;
 use crate::analyze::check_macros;
+use crate::analyze::const_eval;
 use crate::analyze::context::ProjectContext;
 use crate::analyze::noreturn::ByNoreturnTrust;
+use crate::analyze::value_range::RangeAnalysisResult;
+use crate::analyze::vra_access;
 use crate::manifest::Severity;
 use crate::settings::AnalysisSettings;
 use crate::utility::cert_c::ast_utils::{self, find_containing_function, get_node_text};
 use crate::utility::cert_c::call_roles;
+use crate::utility::cert_c::data_model::Rank;
+use crate::utility::cert_c::expr_type::{self, CType, TypeEnv};
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::overflow_helpers;
@@ -41,6 +47,10 @@ pub struct Arr38C {
     /// The run's policy and environment settings: whether an
     /// NDEBUG-strippable assert bounds a copy (`assert_is_guard`).
     settings: RefCell<Arc<AnalysisSettings>>,
+    /// Per-function CFGs and value ranges, for the upper bound of a copy's
+    /// size at the call.
+    function_cfgs: RefCell<Arc<HashMap<usize, FunctionCfg>>>,
+    vra_results: RefCell<Arc<HashMap<usize, RangeAnalysisResult>>>,
 }
 
 /// Information about a buffer size from allocation or declaration
@@ -90,6 +100,18 @@ impl CertRule for Arr38C {
 
     fn set_analysis_settings(&self, settings: &Arc<AnalysisSettings>) {
         *self.settings.borrow_mut() = Arc::clone(settings);
+    }
+
+    fn needs_vra(&self) -> bool {
+        true
+    }
+
+    fn set_function_cfgs(&self, cfgs: &Arc<HashMap<usize, FunctionCfg>>) {
+        *self.function_cfgs.borrow_mut() = Arc::clone(cfgs);
+    }
+
+    fn set_vra_results(&self, results: &Arc<HashMap<usize, RangeAnalysisResult>>) {
+        *self.vra_results.borrow_mut() = Arc::clone(results);
     }
 
     fn set_project_context(&self, context: &ProjectContext) {
@@ -2027,6 +2049,24 @@ impl Arr38C {
             return;
         }
 
+        // `memcpy` and `memmove` read the whole size from the source whether or
+        // not the destination has room for it, so a copy that fits its
+        // destination can still read past its source: `memcpy(o256, b16, 200)`.
+        if (function_name == "memcpy" || function_name == "memmove") && args.len() >= 3 {
+            if let Some(violation) = self.check_source_over_read(
+                &args[1],
+                size_arg,
+                node,
+                source,
+                function_name,
+                buffer_info,
+                size_vars,
+            ) {
+                violations.push(violation);
+                return;
+            }
+        }
+
         // If the dest buffer has known size and the copy fits, skip heuristic checks.
         // The concrete size comparison above is authoritative; heuristics like
         // is_hardcoded_large_size are only useful when buffer size is unknown.
@@ -2062,6 +2102,121 @@ impl Arr38C {
             source,
             violations,
         );
+    }
+
+    /// A `memcpy`/`memmove` that reads more bytes from its source than the
+    /// source holds, for a source whose size in bytes is known
+    /// ([`Self::source_size_in_bytes`]). The size is the number of bytes the
+    /// text resolves it to, else the upper bound value range analysis gives
+    /// the size argument at the call, when something in the code set that
+    /// bound: one that is no more than its type's or a library contract's
+    /// limit proves nothing about this copy.
+    #[allow(clippy::too_many_arguments)]
+    fn check_source_over_read(
+        &self,
+        src_arg: &str,
+        size_arg: &str,
+        node: &Node,
+        source: &str,
+        function_name: &str,
+        buffer_info: &HashMap<String, BufferInfo>,
+        size_vars: &HashMap<String, String>,
+    ) -> Option<RuleViolation> {
+        let args = node.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let arg_nodes: Vec<Node> = args.named_children(&mut cursor).collect();
+        let (src_node, size_node) = (arg_nodes.get(1)?, arg_nodes.get(2)?);
+        let src_bytes = self.source_size_in_bytes(src_node, src_arg, source, buffer_info)?;
+        let size_text = get_node_text(size_node, source);
+        let over_read = |size: usize, what: String| {
+            let start_point = node.start_position();
+            Some(RuleViolation {
+                rule_id: self.rule_id().to_string(),
+                severity: Severity::High,
+                message: format!(
+                    "Function '{}': {} exceeds source buffer '{}' size {}",
+                    function_name,
+                    what,
+                    src_arg.trim(),
+                    src_bytes
+                ),
+                file_path: String::new(),
+                line: start_point.row + 1,
+                column: start_point.column + 1,
+                suggestion: Some("Bound the size by the source buffer's size".to_string()),
+                ..Default::default()
+            })
+            .filter(|_| size > src_bytes)
+        };
+        let resolved = size_vars
+            .get(size_arg.trim())
+            .map(String::as_str)
+            .unwrap_or(size_arg);
+        if let Some(bytes) = self.try_parse_size(resolved) {
+            return over_read(bytes, format!("size {}", bytes));
+        }
+        let macros = const_eval::builtin_constants(self.settings.borrow().facts);
+        let ranges = vra_access::var_ranges_replay_at(
+            &self.function_cfgs.borrow(),
+            &self.vra_results.borrow(),
+            size_node,
+            source,
+            macros,
+        )?;
+        let range = const_eval::try_evaluate_range(size_node, source, macros, &ranges)?;
+        // The most an `unsigned int` holds on every target (C11 5.2.4.2.1):
+        // a larger bound is a wider type's or a contract's limit, not one the
+        // code put on the size.
+        if range.max > i64::from(i16::MAX) * 2 + 1 || range.max <= 0 {
+            return None;
+        }
+        let most = usize::try_from(range.max).ok()?;
+        over_read(most, format!("size '{}', up to {},", size_text, most))
+    }
+
+    /// The size in bytes of the buffer `src_arg` names, when it is known: an
+    /// allocation whose size was read in bytes, or an array whose elements
+    /// are a `char` type, so that its element count is its size in bytes. An
+    /// array of wider or unknown elements is left out, since its recorded
+    /// size counts elements.
+    fn source_size_in_bytes(
+        &self,
+        src_node: &Node,
+        src_arg: &str,
+        source: &str,
+        buffer_info: &HashMap<String, BufferInfo>,
+    ) -> Option<usize> {
+        let info = buffer_info.get(src_arg.trim())?;
+        let size = info.size?;
+        match info.alloc_type.as_str() {
+            "malloc" | "alloca" | "aligned_alloc" => Some(size),
+            "array" => {
+                let empty = HashMap::new();
+                let empty_fields = HashMap::new();
+                let env = TypeEnv::new(
+                    &empty,
+                    &empty_fields,
+                    &empty_fields,
+                    &empty,
+                    self.settings.borrow().facts,
+                );
+                match expr_type::expr_type(src_node, source, &env)? {
+                    CType::Array(Some(element))
+                        if matches!(
+                            *element,
+                            CType::Int {
+                                rank: Rank::Char,
+                                ..
+                            }
+                        ) =>
+                    {
+                        Some(size)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// `memcpy`/`memmove`-specific source-buffer checks. Returns `true` if a
