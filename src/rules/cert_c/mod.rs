@@ -1087,7 +1087,7 @@ impl RuleRegistry {
         registry.register(Box::new(msc37_c::Msc37C::new()));
         registry.register(Box::new(msc38_c::Msc38C::new()));
         registry.register(Box::new(msc39_c::Msc39C::new()));
-        registry.register(Box::new(msc32_c::Msc32C));
+        registry.register(Box::new(msc32_c::Msc32C::default()));
         registry.register(Box::new(msc33_c::Msc33C));
         registry.register(Box::new(msc40_c::Msc40C::default()));
         registry.register(Box::new(msc41_c::Msc41C::new()));
