@@ -119,17 +119,44 @@ fn is_null_char_literal(node: &Node, source: &str) -> bool {
 /// typedef for one of them is not read through. A parameter declared as an
 /// array is a pointer (C11 6.7.6.3p7), so it is not one.
 fn array_of_character(decl: &Node, declarator: &Node, char_literal: bool, source: &str) -> bool {
-    if decl.kind() != "declaration" {
+    decl.kind() == "declaration"
+        && one_level(declarator, false)
+        && match type_words(decl, source).as_slice() {
+            ["char"] => true,
+            ["signed", "char"] | ["unsigned", "char"] | ["wchar_t"] => char_literal,
+            _ => false,
+        }
+}
+
+/// Whether the identifier `base` is declared, as a local, a file-scope
+/// object or a parameter, a one-dimensional array of plain `char` or a
+/// pointer to one: storage where the integer `0` written is a string's
+/// terminator rather than a byte cleared or a pointer nulled.
+pub(crate) fn is_plain_char_storage(base: &Node, source: &str) -> bool {
+    if base.kind() != "identifier" {
         return false;
     }
-    // Exactly one array level, and nothing else, between the declarator
-    // and the name.
-    let mut arrays = 0;
+    let name = get_node_text(base, source);
+    let Some((decl, declarator)) = ast_utils::resolve_identifier_declarator(base, name, source)
+    else {
+        return false;
+    };
+    matches!(decl.kind(), "declaration" | "parameter_declaration")
+        && one_level(&declarator, true)
+        && type_words(&decl, source).as_slice() == ["char"]
+}
+
+/// Whether exactly one array level (or, with `pointer`, one array or
+/// pointer level), and nothing else, lies between `declarator` and the
+/// name it declares.
+fn one_level(declarator: &Node, pointer: bool) -> bool {
+    let mut levels = 0;
     let mut d = *declarator;
     loop {
         match d.kind() {
             "identifier" => break,
-            "array_declarator" => arrays += 1,
+            "array_declarator" => levels += 1,
+            "pointer_declarator" if pointer => levels += 1,
             "init_declarator" | "parenthesized_declarator" | "attributed_declarator" => {}
             _ => return false,
         }
@@ -138,13 +165,15 @@ fn array_of_character(decl: &Node, declarator: &Node, char_literal: bool, source
         };
         d = inner;
     }
-    if arrays != 1 {
-        return false;
-    }
+    levels == 1
+}
+
+/// The words of a declaration's type specifiers, `unsigned char` as two.
+fn type_words<'s>(decl: &Node, source: &'s str) -> Vec<&'s str> {
     let Some(ty) = decl.child_by_field_name("type") else {
-        return false;
+        return Vec::new();
     };
-    let words: Vec<&str> = {
+    {
         let mut words = Vec::new();
         let mut cursor = decl.walk();
         for child in decl.children(&mut cursor) {
@@ -153,11 +182,6 @@ fn array_of_character(decl: &Node, declarator: &Node, char_literal: bool, source
             }
         }
         words
-    };
-    match words.as_slice() {
-        ["char"] => true,
-        ["signed", "char"] | ["unsigned", "char"] | ["wchar_t"] => char_literal,
-        _ => false,
     }
 }
 

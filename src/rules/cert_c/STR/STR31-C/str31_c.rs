@@ -1503,7 +1503,18 @@ impl Str31C {
                     .is_some_and(|i| ast_utils::get_node_text(&i, source) == index_var)
                 && match right.kind() {
                     "char_literal" => Self::char_literal_is_null(&right, source),
-                    "number_literal" => ast_utils::get_node_text(&right, source) == "0",
+                    // `0` ends a string only in plain `char` storage: into
+                    // `unsigned char` it as often clears a byte, and into a
+                    // `char *` slot it nulls a pointer.
+                    "number_literal" => {
+                        ast_utils::get_node_text(&right, source) == "0"
+                            && left.child_by_field_name("argument").is_some_and(|b| {
+                                terminator_store::is_plain_char_storage(
+                                    &Self::unwrap_parens(b),
+                                    source,
+                                )
+                            })
+                    }
                     _ => false,
                 };
             return matches.then_some((assign, left));
