@@ -497,7 +497,10 @@ at the widest ``wchar_t`` the facts allow, the size of a ``long long``
 (eight bytes under ``lp64``), so ten wide characters overflow 40 bytes and
 fit 80. Under ``iso`` nothing bounds it, so any such copy is reported. With
 the width undeclared the message names the copy as ``10 * sizeof(wchar_t)``
-bytes rather than a byte count it cannot know.
+bytes rather than a byte count it cannot know. When the source is itself a
+plain byte allocation and the count is just its length (plus one) times
+``sizeof(wchar_t)``, the copy is bounded by the source's own size, at any
+width.
 
 ``allocators`` and ``deallocators`` declare functions the scan has no body
 for, such as a platform hook the build supplies: a deallocator frees the

@@ -1557,8 +1557,10 @@ impl Arr30C {
         let declared_width = model
             .wchar_bits()
             .map(|bits| (bits / model.min_width(Rank::Char)).max(1) as usize);
-        if let Some(source_bytes) = Self::wcslen_source_byte_allocation(&compact, buffers) {
-            let bytes = if compact.contains("+1") {
+        if let Some((source_bytes, plus_one)) =
+            Self::wcslen_source_byte_allocation(&compact, buffers)
+        {
+            let bytes = if plus_one {
                 source_bytes
             } else {
                 source_bytes.saturating_sub(declared_width.unwrap_or(1))
@@ -1589,19 +1591,42 @@ impl Arr30C {
         }))
     }
 
-    /// The byte count of the `wcslen` argument in a whitespace-free count
-    /// expression, when that argument is a plain byte allocation
-    /// (`malloc(m)`, no `sizeof`), whose size is a byte count rather than a
-    /// count of `wchar_t` elements.
+    /// The byte count of the `wcslen` argument, and whether the count adds
+    /// one for the terminator, when the whitespace-free count is exactly
+    /// `wcslen(X) * sizeof(wchar_t)` or `(wcslen(X) + 1) * sizeof(wchar_t)`
+    /// (either operand order, `1 + wcslen(X)` too) and `X` is a plain byte
+    /// allocation (`malloc(m)`, no `sizeof`), whose size is a byte count
+    /// rather than a count of `wchar_t` elements. Any other count (a larger
+    /// offset, a second string, another factor) is not bounded by `X` alone.
     fn wcslen_source_byte_allocation(
         compact: &str,
         buffers: &HashMap<String, BufferInfo>,
-    ) -> Option<usize> {
-        let (_, after) = compact.split_once("wcslen(")?;
-        let source = buffers.get(after.split(')').next()?)?;
+    ) -> Option<(usize, bool)> {
+        let length = compact
+            .strip_suffix("*sizeof(wchar_t)")
+            .or_else(|| compact.strip_prefix("sizeof(wchar_t)*"))?;
+        let (call, plus_one) = match length
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            Some(inner) => {
+                let call = inner
+                    .strip_suffix("+1")
+                    .or_else(|| inner.strip_prefix("1+"))?;
+                (call, true)
+            }
+            None => (length, false),
+        };
+        let name = call.strip_prefix("wcslen(")?.strip_suffix(')')?;
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let source = buffers.get(name)?;
         let bytes = source.alloc_bytes?;
         match source.size {
-            BufferSize::Static(s) | BufferSize::DynamicCalculated(s) if s == bytes => Some(bytes),
+            BufferSize::Static(s) | BufferSize::DynamicCalculated(s) if s == bytes => {
+                Some((bytes, plus_one))
+            }
             _ => None,
         }
     }
