@@ -1727,9 +1727,12 @@ impl Arr38C {
     /// casts), `sizeof` of a character type (or of `int8_t`/`uint8_t`, which
     /// exist only where a byte has 8 bits), or `sizeof` of an object of one of
     /// those types, or of an element (`*buf`, `buf[i]`) of an array or
-    /// pointer to one, each resolved by its declaration. A name is read
-    /// through the initializer of its declaration. Anything else,
-    /// `sizeof(wchar_t)` included, may be wider than a byte.
+    /// pointer to one, each resolved by its declaration; a typedef name an
+    /// object in scope hides is that object. A name holding the size counts
+    /// only when it is `const`, read through its initializer. A declaration
+    /// inside a preprocessor conditional's arm is one of several, so it never
+    /// counts (ADR-0010 D1). Anything else, `sizeof(wchar_t)` included, may be
+    /// wider than a byte.
     fn element_size_is_one_byte(size: &Node, source: &str, depth: usize) -> bool {
         if depth > 4 {
             return false;
@@ -1747,11 +1750,19 @@ impl Arr38C {
             "identifier" => {
                 let name = get_node_text(size, source);
                 ast_utils::resolve_identifier_declarator(size, name, source)
-                    .and_then(|(_, declarator)| {
-                        // The resolver hands back the declarator inside an
-                        // `init_declarator`; only a plain name's initializer
-                        // is its value (`size_t *p = ...` is not a size).
-                        if declarator.kind() != "identifier" {
+                    .and_then(|(declaration, declarator)| {
+                        // Only a `const` object's initializer is its value at
+                        // the call: anything else may be assigned in between,
+                        // on some path or in some preprocessor arm. A
+                        // declaration inside a conditional arm is one of
+                        // several, so it is not the only value either
+                        // (ADR-0010 D1). The resolver hands back the
+                        // declarator inside an `init_declarator`; only a
+                        // plain name's initializer is its value.
+                        if declarator.kind() != "identifier"
+                            || !Self::declares_const(&declaration, source)
+                            || Self::in_preprocessor_arm(&declaration)
+                        {
                             return None;
                         }
                         declarator
@@ -1763,7 +1774,8 @@ impl Arr38C {
             }
             "sizeof_expression" => {
                 if let Some(type_descriptor) = size.child_by_field_name("type") {
-                    return Self::is_byte_type(get_node_text(&type_descriptor, source));
+                    return Self::is_byte_type(get_node_text(&type_descriptor, source))
+                        && !Self::type_name_is_shadowed(&type_descriptor, source);
                 }
                 size.child_by_field_name("value")
                     .is_some_and(|operand| Self::names_a_byte_object(&operand, source))
@@ -1809,6 +1821,9 @@ impl Arr38C {
         } else {
             declarator
         };
+        if Self::in_preprocessor_arm(&declaration) {
+            return false;
+        }
         let shape_fits = if element {
             matches!(declarator.kind(), "array_declarator" | "pointer_declarator")
                 && declarator
@@ -1821,6 +1836,53 @@ impl Arr38C {
             && declaration
                 .child_by_field_name("type")
                 .is_some_and(|t| Self::is_byte_type(get_node_text(&t, source)))
+    }
+
+    /// Whether a declaration carries a `const` qualifier on the declared
+    /// object's type.
+    fn declares_const(declaration: &Node, source: &str) -> bool {
+        declaration
+            .children(&mut declaration.walk())
+            .any(|c| c.kind() == "type_qualifier" && get_node_text(&c, source) == "const")
+    }
+
+    /// Whether `node` sits inside a preprocessor conditional's arm.
+    fn in_preprocessor_arm(node: &Node) -> bool {
+        let mut current = node.parent();
+        while let Some(n) = current {
+            if matches!(
+                n.kind(),
+                "preproc_if"
+                    | "preproc_ifdef"
+                    | "preproc_else"
+                    | "preproc_elif"
+                    | "preproc_elifdef"
+            ) {
+                return true;
+            }
+            current = n.parent();
+        }
+        false
+    }
+
+    /// Whether a typedef name in a `sizeof` type operand (`int8_t`,
+    /// `uint8_t`) is hidden by an object of that name in scope, so that the
+    /// operand names that object rather than the type (ADR-0006). Keywords
+    /// such as `char` cannot be hidden.
+    fn type_name_is_shadowed(type_descriptor: &Node, source: &str) -> bool {
+        let mut cursor = type_descriptor.walk();
+        let names: Vec<Node> = type_descriptor
+            .children(&mut cursor)
+            // tree-sitter-c parses the <stdint.h> names as `primitive_type`.
+            .filter(|c| {
+                matches!(c.kind(), "type_identifier" | "primitive_type")
+                    && matches!(get_node_text(c, source), "int8_t" | "uint8_t")
+            })
+            .collect();
+        names.iter().any(|name_node| {
+            let name = get_node_text(name_node, source);
+            ast_utils::resolve_identifier_declarator(name_node, name, source).is_some()
+        })
     }
 
     /// A character type, or an 8-bit exact-width type, which exists only
