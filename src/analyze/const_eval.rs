@@ -3619,7 +3619,8 @@ fn remainder_of_unknown(
 /// that depends on the implementation's width or is reduced modulo it: some
 /// value of the type, so its full range where the data model fixes the
 /// width (the limit macros [`builtin_constants`] files in `macros`,
-/// `UCHAR_MAX` and the like), and unknown where it does not. The full range
+/// `UCHAR_MAX` and the like), and unknown where it does not. A `_Bool`
+/// stores 1 for any nonzero value and 0 for zero (C11 6.3.1.2). The full range
 /// is what a later operation on the stored value is checked against: `++c +
 /// 1` for an `unsigned char c` is at most `UCHAR_MAX + 1`. A target of `int` or wider keeps the computed range, which is
 /// what a check for an assignment that overflows reads. A 16-bit
@@ -3651,7 +3652,18 @@ fn stored_in_narrow_target(
     // (least range, full range when the data model fixes the width)
     let (least, full) = match expr_type(target, source, &env) {
         Some(CType::Int { rank, sign }) => match (rank, sign) {
-            (Rank::Bool, _) => ((0, 1), Some((0, 1))),
+            // Any nonzero value converts to 1 and zero to 0 (C11 6.3.1.2).
+            (Rank::Bool, _) => {
+                let (zero, nonzero) = (
+                    computed.min <= 0 && computed.max >= 0,
+                    computed.min != 0 || computed.max != 0,
+                );
+                return Some(match (zero, nonzero) {
+                    (true, true) => ValueRange::new(0, 1),
+                    (true, false) => ValueRange::exact(0),
+                    _ => ValueRange::exact(1),
+                });
+            }
             (Rank::Char, Sign::Signed) => ((-127, 127), limits(limit("SCHAR_MIN"), "SCHAR_MAX")),
             (Rank::Char, Sign::Unsigned) => ((0, 255), limits(Some(0), "UCHAR_MAX")),
             (Rank::Char, Sign::PlainChar) => (
@@ -7205,8 +7217,17 @@ int f(unsigned long s) { return LINEBITS(s); }
             None
         );
         assert_eq!(assignment_value_range("short c;", "(c = 40000)", c), None);
+        // A `_Bool` stores 1 for any nonzero value, 0 for zero (C11 6.3.1.2).
         assert_eq!(
             assignment_value_range("_Bool c;", "(c |= 2)", c),
+            Some(ValueRange::exact(1))
+        );
+        assert_eq!(
+            assignment_value_range("_Bool c;", "(c = 0)", c),
+            Some(ValueRange::exact(0))
+        );
+        assert_eq!(
+            assignment_value_range("_Bool c;", "(c -= 1)", c),
             Some(ValueRange::new(0, 1))
         );
         assert_eq!(
