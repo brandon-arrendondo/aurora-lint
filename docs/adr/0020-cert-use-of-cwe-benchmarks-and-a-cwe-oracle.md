@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-01), pending the maintainer's review of its wording. It
+Accepted (the maintainer, 2026-12-01). It
 records two rulings the maintainer made on 2026-11-30, and the view and
 version ruled on 2026-12-01 (Decision 4). Open item, kept as it is for now
 and to be revisited: Juliet's CWE-matched scoring, including the pairs CERT

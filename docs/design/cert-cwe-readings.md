@@ -3,7 +3,7 @@
 **Status:** design reference, 2026-11-30. Decided by the maintainer the same
 day: (1) a CWE-labelled benchmark is used for CERT only where CERT and CWE
 agree on what should be flagged; (2) a CWE ruleset, planned for after v0.8,
-gets its own oracle. Both are recorded in ADR-0020 (proposed 2026-12-01).
+gets its own oracle. Both are recorded in ADR-0020 (accepted 2026-12-01).
 Everything else here is analysis to support those two rulings, not a
 decision.
 

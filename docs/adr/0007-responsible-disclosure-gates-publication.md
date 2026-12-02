@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. A 2026-12-01 clarification below (ruled; wording proposed) bounds
+Accepted. A 2026-12-01 clarification below (accepted) bounds
 the one label field that names dynamic evidence.
 
 ## Context
@@ -212,7 +212,7 @@ public oracle until the fix has landed upstream, and it goes through the
 disclosure process above. That case hasn't arisen; the policy will be
 revisited when it does.
 
-## Clarification (ruled 2026-12-01; wording proposed): the basis of a verdict
+## Clarification (accepted 2026-12-01): the basis of a verdict
 
 ADR-0014 Decision 6 records the basis of each verdict, and "dynamically
 confirmed" is published like any other label field (the maintainer,

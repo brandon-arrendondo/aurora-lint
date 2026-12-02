@@ -2,11 +2,8 @@
 
 ## Status
 
-Accepted (Brandon, 2026-09-25). Decision 10 accepted (the maintainer,
-2026-12-01). Decisions 5-9 proposed 2026-12-01, pending the maintainer's
-review of their wording; the removed-id and dynamic-basis points in them
-were ruled the same day, as were the CERT C++-id entries (Decision 5) and
-what a dynamic basis does not say (Decision 6).
+Accepted (Brandon, 2026-09-25). Decisions 5-10 accepted (the maintainer,
+2026-12-01).
 
 ## Context
 
@@ -66,7 +63,7 @@ once produced. It has caused confusion as the tool improves:
      changes what counts as a violation, or a better reading of the code),
      never because a run changed.
 
-Decisions 5-10 (proposed 2026-12-01) say what an entry records besides its
+Decisions 5-10 (accepted 2026-12-01) say what an entry records besides its
 verdict. They are needed once candidates come from somewhere other than an
 aurora-lint run: another analyzer, a local model used as a filter, or a
 benchmark's answer key.
@@ -83,7 +80,7 @@ nothing more. SATE IV graded its associations between tools (p. 21) and
 stored them apart from its correctness verdicts (p. 23). Decision 7 does
 both.
 
-5. **The ruleset is added to an entry's key** (proposed 2026-12-01).
+5. **The ruleset is added to an entry's key** (accepted 2026-12-01).
    - The key gains a ruleset field next to the rule. The rest of the key
      stays as the dataset defines it, `rule_text_version` included.
    - Entries under a CERT C id are CERT C entries, so their verdicts keep
@@ -118,7 +115,7 @@ both.
        destroyed while locked to CON31-C, an automatic mutex shared with a
        thread to CON34-C.
 6. **Every entry records where its candidate came from and how its verdict
-   was reached** (proposed 2026-12-01).
+   was reached** (accepted 2026-12-01).
    - **Candidate source.** This is a new field. It is distinct from the
      dataset's `source` column, which is the batch id. It names one of:
      - an aurora-lint run (commit and preset);
@@ -165,7 +162,7 @@ both.
      and rulings commits. Where a field cannot be derived, it reads
      "unrecorded". It is never filled in by guess.
 7. **Another tool's agreement is corroboration: recorded, never a vote**
-   (proposed 2026-12-01).
+   (accepted 2026-12-01).
    - **The row.** For each independent tool that reports at the entry, record:
      - the tool, its version and its native check id;
      - the mapping file, and its hash, that turned the check into this rule;
@@ -218,13 +215,13 @@ both.
        The record shows what prompted the second look.
      - Keeping the two apart is what lets Decision 9's comparison, and
        Decision 10's sample, rest on blind verdicts only.
-8. **A tool's recall is reported twice** (proposed 2026-12-01):
+8. **A tool's recall is reported twice** (accepted 2026-12-01):
    - over every violation entry;
    - over the violation entries that the tool's own runs did not select.
    An entry a tool's run selected counts in that tool's favour, so the first
    figure flatters the tools that contributed candidates. This applies to
    aurora-lint as well, whose runs selected most of today's entries.
-9. **No corroboration figure appears in a headline** (proposed 2026-12-01)
+9. **No corroboration figure appears in a headline** (accepted 2026-12-01)
    until an experiment has measured whether challenged labels beat blind
    ones against a blinded human consensus.
    - Until then a corroboration figure is descriptive: the share of entries
