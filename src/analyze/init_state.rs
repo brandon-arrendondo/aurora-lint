@@ -1525,7 +1525,7 @@ fn process_assignment_init(
     if left.kind() == "identifier" {
         apply_identifier_assignment_state(info, array_decay, node, source, config);
     } else {
-        apply_lvalue_assignment_state(info, &left, has_subscript_in_chain, source);
+        apply_lvalue_assignment_state(info, &left, has_subscript_in_chain, source, config);
     }
 }
 
@@ -1617,7 +1617,21 @@ fn apply_lvalue_assignment_state(
     left: &Node,
     has_subscript_in_chain: bool,
     source: &str,
+    config: &InitAnalysisConfig,
 ) {
+    // `d[i] = '\0'` right after a loop that wrote `d[i]` for every `i`
+    // from 0 up to where it stopped: every element up to and including
+    // the store is written, whether the loop ran or not.
+    if info.is_array
+        && matches!(
+            info.state,
+            InitState::Uninitialized | InitState::MaybeUninitialized
+        )
+        && stores_after_a_copy_loop(left, source, config)
+    {
+        info.state = InitState::Initialized;
+        return;
+    }
     match info.state {
         InitState::MallocUninitialized
             // Field writes (ptr->field = val) don't fully initialize
@@ -1668,6 +1682,558 @@ fn apply_lvalue_assignment_state(
         }
         _ => {}
     }
+}
+
+/// `node` with any parentheses around it removed.
+fn strip_parentheses(mut node: Node) -> Node {
+    while node.kind() == "parenthesized_expression" {
+        match node.named_child(0) {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
+}
+
+/// The identifier a typedef declarator names, through pointer, array,
+/// function and parenthesized declarators.
+fn declarator_name(declarator: &Node, source: &str) -> String {
+    let mut node = *declarator;
+    loop {
+        match node.kind() {
+            "type_identifier" | "identifier" | "field_identifier" => {
+                return node.utf8_text(source.as_bytes()).unwrap_or("").to_string()
+            }
+            _ => match node
+                .child_by_field_name("declarator")
+                .or_else(|| node.named_child(0))
+            {
+                Some(inner) => node = inner,
+                None => return String::new(),
+            },
+        }
+    }
+}
+
+/// Whether the store to `left`, `d[i]`, is the statement right after a
+/// loop that wrote `d[i]` once on every pass while counting `i` up by one
+/// from 0: `for (i = 0; i < n && s[i]; i++) d[i] = s[i]; d[i] = '\0';`, or
+/// the same loop as a `while` whose body ends with the step and an
+/// `i = 0` before it. Every element below `i` was then written, by the
+/// loop, and the store writes element `i`, so the elements up to the
+/// store hold values whether the loop ran or not. The loop body must
+/// write `d[i]` unconditionally and hold no `break`, `continue` or `goto`
+/// that could skip it, and nothing else in the loop may write `i`. A store
+/// in a conditional arm of its own, the preprocessor's included, is not
+/// right after the loop, so it credits nothing (ADR-0010 Decision 1).
+fn stores_after_a_copy_loop(left: &Node, source: &str, config: &InitAnalysisConfig) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    if left.kind() != "subscript_expression" {
+        return false;
+    }
+    let (Some(array), Some(index)) = (
+        left.child_by_field_name("argument"),
+        left.child_by_field_name("index"),
+    ) else {
+        return false;
+    };
+    if array.kind() != "identifier" || index.kind() != "identifier" {
+        return false;
+    }
+    let (array, counter) = (text(&array), text(&index));
+    // The store is a statement of its own: `d[i] = '\0';`.
+    let Some(assignment) = left
+        .parent()
+        .filter(|a| a.kind() == "assignment_expression")
+    else {
+        return false;
+    };
+    if assignment
+        .child_by_field_name("operator")
+        .map(|o| text(&o))
+        .as_deref()
+        != Some("=")
+    {
+        return false;
+    }
+    let Some(statement) = assignment
+        .parent()
+        .filter(|s| s.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    // A comment between the loop and the store changes nothing.
+    let mut lp = statement.prev_named_sibling();
+    while let Some(node) = lp.filter(|n| n.kind() == "comment") {
+        lp = node.prev_named_sibling();
+    }
+    let Some(lp) = lp else {
+        return false;
+    };
+    // The counter written through a pointer anywhere in the function
+    // (`p = &i; ... *p += 1;`) may move where the loop does not show it.
+    let mut function = statement.parent();
+    while let Some(f) = function.filter(|f| f.kind() != "function_definition") {
+        function = f.parent();
+    }
+    let Some(function) = function else {
+        return false;
+    };
+    if takes_address_of(&function, &counter, source) {
+        return false;
+    }
+    // A counter with static storage, or one the function does not declare,
+    // may be stepped by any function the loop calls.
+    if !resolves_to_automatic(&index, &counter, source) && has_call(&lp) {
+        return false;
+    }
+    let mut root = function;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let functions = declared_functions(&root, source);
+    // The loop's text must be all it does: a macro may hide a `continue` or
+    // a step (`NEXT(i)`, `SKIP;`), and a name the loop declares again is
+    // not the array or the counter the store names (ADR-0006).
+    if hides_control_in_macros(&lp, source, config, &functions)
+        || declares_in(&lp, &array, source)
+        || declares_in(&lp, &counter, source)
+    {
+        return false;
+    }
+    match lp.kind() {
+        "for_statement" => for_copy_loop(&lp, &array, &counter, source),
+        "while_statement" => while_copy_loop(&lp, &array, &counter, source, config, &functions),
+        _ => false,
+    }
+}
+
+/// Whether `node` takes the address of the variable `name` (`&name`).
+fn takes_address_of(node: &Node, name: &str, source: &str) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "pointer_expression"
+            && n.child_by_field_name("operator")
+                .map(|o| text(&o))
+                .as_deref()
+                == Some("&")
+            && n.child_by_field_name("argument")
+                .map(strip_parentheses)
+                .is_some_and(|a| a.kind() == "identifier" && text(&a) == name)
+        {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether `node` holds a declaration of `name`, in any block of it.
+fn declares_in(node: &Node, name: &str, source: &str) -> bool {
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "declaration" && declares_name(&n, name, source) {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether `node` calls a name that may be a function-like macro, or holds
+/// a statement that is a bare name (an object-like macro used as one,
+/// `SKIP;`): either may expand to a `continue`, a `break` or a write the
+/// text does not show. A called name is a function only when no macro the
+/// file or the project defines has it and the file declares it as one
+/// (`functions`, [`declared_functions`]) or it is a library function the
+/// analysis knows; a name a header outside the project defines may be
+/// either.
+fn hides_control_in_macros(
+    node: &Node,
+    source: &str,
+    config: &InitAnalysisConfig,
+    functions: &HashSet<String>,
+) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let may_be_macro = |name: &str| {
+        config.function_macros.contains_key(name)
+            || !(functions.contains(name)
+                || match_initializing_function(name).is_some()
+                || is_non_initializing_function(name))
+    };
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "call_expression"
+                if n.child_by_field_name("function")
+                    .filter(|f| f.kind() == "identifier")
+                    .is_some_and(|f| may_be_macro(&text(&f))) =>
+            {
+                return true;
+            }
+            "expression_statement"
+                if n.named_child(0).is_some_and(|e| e.kind() == "identifier") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether `node` holds a call.
+fn has_call(node: &Node) -> bool {
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "call_expression" {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// The names the file declares or defines as functions, at any scope.
+fn declared_functions(root: &Node, source: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut stack = vec![*root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "function_declarator" {
+            if let Some(declarator) = n.child_by_field_name("declarator") {
+                let name = declarator_name(&declarator, source);
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    names
+}
+
+/// Whether the occurrence `ident` of `name` resolves to an automatic
+/// variable: a parameter of its function, or a variable a block of the
+/// function declares without `static` or `extern`. Resolved by declaration,
+/// so a same-named variable in a closed block or a block-scope prototype's
+/// parameter is not the one `ident` names (ADR-0006).
+fn resolves_to_automatic(ident: &Node, name: &str, source: &str) -> bool {
+    use crate::utility::cert_c::ast_utils::resolve_identifier_declarator;
+    let Some((declaration, _)) = resolve_identifier_declarator(ident, name, source) else {
+        return false;
+    };
+    if declaration.kind() == "parameter_declaration" {
+        return true;
+    }
+    let mut cursor = declaration.walk();
+    let has_static_storage = declaration.children(&mut cursor).any(|c| {
+        c.kind() == "storage_class_specifier"
+            && matches!(
+                c.utf8_text(source.as_bytes()).unwrap_or("").trim(),
+                "static" | "extern"
+            )
+    });
+    let mut scope = declaration.parent();
+    while let Some(s) = scope.filter(|s| s.kind() != "function_definition") {
+        scope = s.parent();
+    }
+    scope.is_some() && !has_static_storage
+}
+
+/// `for (i = 0; ...; i++) d[i] = ...;` per [`stores_after_a_copy_loop`].
+fn for_copy_loop(lp: &Node, array: &str, counter: &str, source: &str) -> bool {
+    let Some(initializer) = lp.child_by_field_name("initializer") else {
+        return false;
+    };
+    // `for (int i = 0; ...)` declares a counter that ends with the loop: the
+    // store's `i` is another variable.
+    if initializer.kind() == "declaration" || !sets_to_zero(&initializer, counter, source) {
+        return false;
+    }
+    let Some(update) = lp.child_by_field_name("update") else {
+        return false;
+    };
+    if !steps_by_one(&update, counter, source) {
+        return false;
+    }
+    let Some(body) = lp.child_by_field_name("body") else {
+        return false;
+    };
+    if lp
+        .child_by_field_name("condition")
+        .is_some_and(|c| writes_name(&c, counter, source))
+    {
+        return false;
+    }
+    let statements = body_statements(&body);
+    statements
+        .iter()
+        .any(|st| is_element_store(st, array, counter, source))
+        && !statements.iter().any(|st| writes_name(st, counter, source))
+        && !leaves_early(&body)
+}
+
+/// `i = 0; while (...) { d[i] = ...; i++; }` per [`stores_after_a_copy_loop`].
+fn while_copy_loop(
+    lp: &Node,
+    array: &str,
+    counter: &str,
+    source: &str,
+    config: &InitAnalysisConfig,
+    functions: &HashSet<String>,
+) -> bool {
+    let Some(body) = lp.child_by_field_name("body") else {
+        return false;
+    };
+    if lp
+        .child_by_field_name("condition")
+        .is_some_and(|c| writes_name(&c, counter, source))
+    {
+        return false;
+    }
+    let statements = body_statements(&body);
+    let Some((step, rest)) = statements.split_last() else {
+        return false;
+    };
+    let step_expression = (step.kind() == "expression_statement")
+        .then(|| step.named_child(0))
+        .flatten();
+    if !step_expression.is_some_and(|e| steps_by_one(&e, counter, source)) {
+        return false;
+    }
+    if !rest
+        .iter()
+        .any(|st| is_element_store(st, array, counter, source))
+        || rest.iter().any(|st| writes_name(st, counter, source))
+        || leaves_early(&body)
+    {
+        return false;
+    }
+    // The counter's last write before the loop sets it to 0.
+    let mut before = lp.prev_named_sibling();
+    while let Some(st) = before {
+        // A macro between the reset and the loop may write the counter, and
+        // a `goto` to a label between them skips the reset.
+        if st.kind() == "labeled_statement"
+            || hides_control_in_macros(&st, source, config, functions)
+        {
+            return false;
+        }
+        if st.kind() == "declaration" || writes_name(&st, counter, source) {
+            if st.kind() == "declaration" && !declares_name(&st, counter, source) {
+                before = st.prev_named_sibling();
+                continue;
+            }
+            return sets_to_zero(&st, counter, source);
+        }
+        before = st.prev_named_sibling();
+    }
+    false
+}
+
+/// The statements a loop body runs on every pass, in order: a block's own
+/// statements, or the one statement that is the body.
+fn body_statements<'t>(body: &Node<'t>) -> Vec<Node<'t>> {
+    if body.kind() == "compound_statement" {
+        let mut cursor = body.walk();
+        body.named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment")
+            .collect()
+    } else {
+        vec![*body]
+    }
+}
+
+/// Whether `node`, a statement, is `array[counter] = ...;`.
+fn is_element_store(node: &Node, array: &str, counter: &str, source: &str) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let Some(assignment) = (node.kind() == "expression_statement")
+        .then(|| node.named_child(0))
+        .flatten()
+        .filter(|a| a.kind() == "assignment_expression")
+    else {
+        return false;
+    };
+    if assignment
+        .child_by_field_name("operator")
+        .map(|o| text(&o))
+        .as_deref()
+        != Some("=")
+    {
+        return false;
+    }
+    let Some(target) = assignment.child_by_field_name("left") else {
+        return false;
+    };
+    target.kind() == "subscript_expression"
+        && target
+            .child_by_field_name("argument")
+            .is_some_and(|a| a.kind() == "identifier" && text(&a) == array)
+        && target
+            .child_by_field_name("index")
+            .is_some_and(|i| i.kind() == "identifier" && text(&i) == counter)
+}
+
+/// Whether `node` is `counter = 0`, `T counter = 0` (as an expression, an
+/// expression statement or a declaration), the only write it makes.
+fn sets_to_zero(node: &Node, counter: &str, source: &str) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let is_zero = |n: &Node| {
+        let t = text(n);
+        matches!(t.as_str(), "0" | "0u" | "0U" | "0l" | "0L" | "0ul" | "0UL")
+    };
+    match node.kind() {
+        "expression_statement" => node
+            .named_child(0)
+            .is_some_and(|e| sets_to_zero(&e, counter, source)),
+        "assignment_expression" => {
+            node.child_by_field_name("operator")
+                .map(|o| text(&o))
+                .as_deref()
+                == Some("=")
+                && node
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier" && text(&l) == counter)
+                && node
+                    .child_by_field_name("right")
+                    .is_some_and(|r| is_zero(&r))
+        }
+        "declaration" => {
+            let mut cursor = node.walk();
+            let declarators: Vec<Node> = node
+                .children_by_field_name("declarator", &mut cursor)
+                .collect();
+            declarators.iter().any(|d| {
+                d.kind() == "init_declarator"
+                    && d.child_by_field_name("declarator")
+                        .is_some_and(|n| n.kind() == "identifier" && text(&n) == counter)
+                    && d.child_by_field_name("value").is_some_and(|v| is_zero(&v))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a declaration declares `name`, as a plain, pointer, array or
+/// initialized declarator.
+fn declares_name(declaration: &Node, name: &str, source: &str) -> bool {
+    let mut cursor = declaration.walk();
+    let declarators: Vec<Node> = declaration
+        .children_by_field_name("declarator", &mut cursor)
+        .collect();
+    declarators
+        .iter()
+        .any(|d| declarator_name(d, source) == name)
+}
+
+/// `counter++`, `++counter`, `counter += 1` or `counter = counter + 1`.
+fn steps_by_one(node: &Node, counter: &str, source: &str) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let compact: String = text(node).chars().filter(|c| !c.is_whitespace()).collect();
+    [
+        format!("{counter}++"),
+        format!("++{counter}"),
+        format!("{counter}+=1"),
+        format!("{counter}={counter}+1"),
+    ]
+    .contains(&compact)
+}
+
+/// Whether anything in `node` writes the name: an assignment to it, an
+/// increment or decrement of it, or its address taken.
+fn writes_name(node: &Node, name: &str, source: &str) -> bool {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let names = |n: Option<Node>| n.is_some_and(|n| n.kind() == "identifier" && text(&n) == name);
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        let hit = match n.kind() {
+            "assignment_expression" => names(n.child_by_field_name("left")),
+            "update_expression" => names(n.child_by_field_name("argument")),
+            "pointer_expression" => {
+                n.child_by_field_name("operator")
+                    .map(|o| text(&o))
+                    .as_deref()
+                    == Some("&")
+                    && names(n.child_by_field_name("argument"))
+            }
+            "declaration" => declares_name(&n, name, source),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether a loop body holds a `break`, `continue` or `goto` (in a loop or
+/// `switch` nested in it too: kept simple), or a preprocessor conditional,
+/// any of which may skip the element store on some pass; or a label, which
+/// a `goto` or a `switch` outside the loop may enter the body at, skipping
+/// the counter's reset.
+fn leaves_early(body: &Node) -> bool {
+    let mut stack = vec![*body];
+    while let Some(n) = stack.pop() {
+        if matches!(
+            n.kind(),
+            "break_statement"
+                | "continue_statement"
+                | "goto_statement"
+                | "labeled_statement"
+                | "case_statement"
+                | "preproc_if"
+                | "preproc_ifdef"
+        ) {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
 }
 
 /// Recursively search a node tree for init-relevant expressions (assignments,
