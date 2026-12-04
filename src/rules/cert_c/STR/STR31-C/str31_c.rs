@@ -1577,13 +1577,13 @@ impl Str31C {
     /// whose size is declared is left to the terminator-store check, which
     /// compares the exit index with the size itself; this shape is for a
     /// destination sized only by the `n` its caller passes. Gives each such
-    /// store's assignment and subscript.
+    /// store's subscript and the bound `n` the loop runs to.
     fn detect_off_by_one_error<'t>(
         &self,
         node: &Node<'t>,
         source: &str,
     ) -> Vec<(Node<'t>, Node<'t>)> {
-        let mut found = Vec::new();
+        let mut found: Vec<(Node<'t>, Node<'t>)> = Vec::new();
         if node.kind() != "function_definition" {
             return found;
         }
@@ -1639,17 +1639,23 @@ impl Str31C {
             else {
                 continue;
             };
-            // Another bound on `i` that keeps it at most `n - 1` on exit
-            // (`i < n - 1`, `i <= n - 2`), `n` the count the loop runs to or
-            // the destination parameter's declared one (`char d[n]`), leaves
-            // the store inside; one that does not (`i < 1000`) leaves
-            // `i == n` possible.
-            let mut limits = vec![limit];
-            limits.extend(Self::parameter_dimension(&subscript, source));
+            // Another bound on `i` that keeps it one short of a count
+            // (`i < m - 1`, `i <= m - 2`) leaves the store inside: `m` the
+            // count the loop runs to, the destination parameter's declared
+            // one (`char d[m]`), or a count the function is handed beside
+            // the destination (`f(..., char *out, int m)`), the room the
+            // terminator was kept for. One that is no such count
+            // (`i < 1000`) still lets `i` reach `n`.
+            let dimension = Self::parameter_dimension(&subscript, source);
+            let is_count = |l: &Node| {
+                guard_dominance::binds_as(&limit, source)(l)
+                    || dimension.is_some_and(|d| guard_dominance::binds_as(&d, source)(l))
+                    || Self::names_a_parameter(l, source)
+            };
             if bounds.iter().any(|(var, bound)| {
                 var == loop_var
                     && bound.id() != limit.id()
-                    && limits.iter().any(|l| self.keeps_below(bound, l, source))
+                    && self.keeps_below(bound, &is_count, source)
             }) {
                 continue;
             }
@@ -1667,7 +1673,7 @@ impl Str31C {
                     .is_some()
                 });
             if !sized_array {
-                found.push((assign, subscript));
+                found.push((subscript, limit));
             }
         }
 
@@ -1693,12 +1699,22 @@ impl Str31C {
             .filter(|size| size.kind() == "identifier")
     }
 
+    /// Whether an identifier resolves (ADR-0006) to a parameter of the
+    /// function it occurs in.
+    fn names_a_parameter(name: &Node, source: &str) -> bool {
+        ast_utils::resolve_identifier_declarator(
+            name,
+            ast_utils::get_node_text(name, source),
+            source,
+        )
+        .is_some_and(|(decl, _)| decl.kind() == "parameter_declaration")
+    }
+
     /// Whether the bound `bound` of a loop conjunct (`i < bound` or
-    /// `i <= bound`) keeps the loop variable at most `limit - 1` once the
-    /// loop exits: `bound` is `limit - c` for a constant `c` of at least 1
-    /// under `<`, or at least 2 under `<=`, `limit` read as the same object
-    /// (ADR-0006).
-    fn keeps_below(&self, bound: &Node, limit: &Node, source: &str) -> bool {
+    /// `i <= bound`) keeps the loop variable at most `m - 1` once the loop
+    /// exits, for a count `m` that `is_count` accepts: `bound` is `m - c`
+    /// for a constant `c` of at least 1 under `<`, or at least 2 under `<=`.
+    fn keeps_below(&self, bound: &Node, is_count: &dyn Fn(&Node) -> bool, source: &str) -> bool {
         let Some(inclusive) = bound
             .parent()
             .and_then(|p| p.child_by_field_name("operator"))
@@ -1716,9 +1732,7 @@ impl Str31C {
         let same_limit = b
             .child_by_field_name("left")
             .map(Self::unwrap_parens)
-            .is_some_and(|l| {
-                l.kind() == "identifier" && guard_dominance::binds_as(limit, source)(&l)
-            });
+            .is_some_and(|l| l.kind() == "identifier" && is_count(&l));
         let step = b
             .child_by_field_name("right")
             .and_then(|r| const_eval::try_evaluate_expr(&r, source, &*self.macros.borrow()));
@@ -2466,13 +2480,17 @@ impl Str31C {
         self.check_dangerous_call(node, source, root, violations);
 
         // Check for off-by-one errors in manual string copy (dest[i] after loop with i < n)
-        for (_, subscript) in self.detect_off_by_one_error(node, source) {
+        for (subscript, limit) in self.detect_off_by_one_error(node, source) {
             let start_point = subscript.start_position();
+            let index = subscript
+                .child_by_field_name("index")
+                .map_or("i", |i| ast_utils::get_node_text(&i, source));
+            let limit = ast_utils::get_node_text(&limit, source);
             violations.push(RuleViolation {
                 rule_id: self.rule_id().to_string(),
                 severity: Severity::Medium,
                 message: format!(
-                    "Off-by-one error: '{}' after a loop bounded by 'i < n' writes past the end when i == n",
+                    "Off-by-one error: '{}' after a loop bounded by '{index} < {limit}' writes past the end when {index} == {limit}",
                     ast_utils::get_node_text(&subscript, source)
                 ),
                 file_path: String::new(),

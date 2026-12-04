@@ -6,7 +6,8 @@
  * `w < len` alone would let `w` reach `len`, but `w < sizeof(out) - 1` is
  * also a condition of every iteration, so the loop exits with `w` at most
  * `sizeof(out) - 1`, where the terminator fits. Likewise `i < n - 1`
- * beside `i < m` for a parameter of `n` elements.
+ * beside `i < m` for a parameter of `n` elements, and `i < cap - 1` for a
+ * destination the function is handed with its capacity `cap`.
  */
 #include <stddef.h>
 #include <string.h>
@@ -33,4 +34,14 @@ void copy_into_a_parameter(size_t n, size_t m, const char *s, char d[n])
         i++;
     }
     d[i] = '\0';
+}
+
+int copy_token(const char *in, int len, char *out, int cap)
+{
+    int i;
+    for (i = 0; i < len && i < cap - 1 && in[i] != ' '; i++) {
+        out[i] = in[i];
+    }
+    out[i] = 0;
+    return i;
 }
