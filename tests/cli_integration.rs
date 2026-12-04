@@ -149,6 +149,35 @@ fn findings_in_main(files: &[(&str, &str)], rule: &str) -> Vec<serde_json::Value
         .collect()
 }
 
+/// A string terminator store into a character array is STR31-C's. When
+/// STR31-C does not run, ARR30-C keeps it, so that some rule still reports
+/// it; when both run, only STR31-C does.
+#[test]
+fn a_terminator_store_stays_with_arr30_when_str31_does_not_run() {
+    let main = "void use(char *);\n\
+                void f(unsigned n) {\n\
+                \x20   char buf[8];\n\
+                \x20   buf[n] = '\\0';\n\
+                \x20   use(buf);\n\
+                }\n";
+    let found = |rules: &str| -> Vec<(String, u64)> {
+        let mut found: Vec<(String, u64)> = findings_in_main(&[("main.c", main)], rules)
+            .iter()
+            .map(|v| {
+                (
+                    v["rule_id"].as_str().unwrap().to_string(),
+                    v["line"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found("ARR30-C"), [("ARR30-C".to_string(), 4)]);
+    assert_eq!(found("STR31-C"), [("STR31-C".to_string(), 4)]);
+    assert_eq!(found("ARR30-C,STR31-C"), [("STR31-C".to_string(), 4)]);
+}
+
 #[test]
 fn a_member_of_a_header_s_structure_is_bounded_only_where_every_definition_agrees() {
     let main = "#include \"rec.h\"\n\

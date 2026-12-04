@@ -914,6 +914,17 @@ fn include_report_split<'a>(
     std::sync::Arc::new(report)
 }
 
+/// Tell `rule` which rules this scan runs on the file at hand: those the
+/// manifest enables, less any abandoned for the scan
+/// (`CertRule::set_enabled_rules`).
+fn tell_running_rules<R: crate::rules::CertRule + ?Sized>(
+    rule: &R,
+    manifest: &RuleManifest,
+    escalation: &containment::Escalation,
+) {
+    rule.set_enabled_rules(&|id| manifest.is_enabled(id) && !escalation.abandoned(id));
+}
+
 /// Drop every finding of a rule the scan abandoned (`containment`), active
 /// and suppressed alike, and return those rules. All of them, not only the
 /// ones after the decision, so parallel scheduling cannot change the output.
@@ -1673,6 +1684,7 @@ fn analyze_one_file(
                     continue;
                 }
                 analysis.apply_to(rule);
+                tell_running_rules(rule, manifest, escalation);
                 // A crash or a runaway in one rule costs that rule's findings
                 // for this file, not the scan (`containment`, ADR-0017).
                 let rollback = deallocator_candidates::pending_len();

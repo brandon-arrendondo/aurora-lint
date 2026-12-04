@@ -476,6 +476,10 @@ pub struct Arr30C {
     /// else: the instance STR31-C asks, which owns those stores. The
     /// registered ARR30-C leaves them alone.
     terminator_stores_only: Cell<bool>,
+    /// Whether STR31-C runs in this scan. It owns the terminator stores;
+    /// when it is off they stay this rule's, so that some rule still
+    /// reports them.
+    terminator_owner_runs: Cell<bool>,
 }
 
 /// Represents an index value that can be constant or variable
@@ -622,6 +626,10 @@ impl CertRule for Arr30C {
         *self.include_closure.borrow_mut() = None;
         self.header_typedef_definitions.borrow_mut().clear();
         self.header_typedefs.borrow_mut().set_file(path);
+    }
+
+    fn set_enabled_rules(&self, enabled: &dyn Fn(&str) -> bool) {
+        self.terminator_owner_runs.set(enabled("STR31-C"));
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
@@ -777,6 +785,7 @@ impl Arr30C {
             visible_types: RefCell::default(),
             header_typedefs: RefCell::default(),
             terminator_stores_only: Cell::new(false),
+            terminator_owner_runs: Cell::new(true),
         }
     }
 
@@ -5497,10 +5506,11 @@ impl Arr30C {
 
         // A string terminator store, `buf[n] = '\0'` into a character array,
         // is a string-sized write, which STR31-C judges; ARR30-C keeps the
-        // reads. STR31-C asks its own instance about the stores.
-        if terminator_store::is_terminator_store_target(node, source)
-            != self.terminator_stores_only.get()
-        {
+        // reads, and keeps the stores too when STR31-C does not run. STR31-C
+        // asks its own instance about the stores.
+        let terminator = terminator_store::is_terminator_store_target(node, source);
+        let handed_over = !self.terminator_stores_only.get() && self.terminator_owner_runs.get();
+        if (terminator && handed_over) || (!terminator && self.terminator_stores_only.get()) {
             return violations;
         }
 

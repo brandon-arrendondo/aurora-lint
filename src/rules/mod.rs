@@ -119,6 +119,14 @@ pub trait CertRule {
     /// (its include closure) keeps it.
     fn set_file_path(&self, _path: &std::path::Path) {}
 
+    /// Inject which rules this scan runs, for a rule that leaves part of
+    /// what it checks to another rule and must keep that part when the
+    /// other rule is off: some rule still reports it
+    /// (`docs/design/cross-rule-overlap.md`). Called for every enabled rule
+    /// on every file of a scan. Default is a no-op; a rule that is never
+    /// told takes every rule to be running.
+    fn set_enabled_rules(&self, _enabled: &dyn Fn(&str) -> bool) {}
+
     /// Returns true if this rule applies to the given file path.
     /// Default: applies to all files. Override for rules that are
     /// specific to a file type (e.g. header-only rules like PRE06-C).

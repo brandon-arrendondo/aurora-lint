@@ -502,6 +502,11 @@ impl RuleManifest {
         disabled
     }
 
+    /// Whether `rule_id` has a block in some namespace with `enabled = true`.
+    pub fn is_enabled(&self, rule_id: &str) -> bool {
+        self.get_rule(rule_id).is_some_and(|config| config.enabled)
+    }
+
     /// The config for `rule_id`, checked against every namespace.
     pub fn get_rule(&self, rule_id: &str) -> Option<&RuleConfig> {
         self.rules

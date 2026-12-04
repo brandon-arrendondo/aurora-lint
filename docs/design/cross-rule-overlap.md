@@ -227,7 +227,10 @@ Sketch only — the rollout owns the actual schema:
   rule's proof: STR31-C runs ARR30-C's subscript check, in a mode that
   judges terminator stores only, on a store its own value trace neither
   proves nor refutes, so the hand-over does not report what ARR30-C's proof
-  already showed in bounds.
+  already showed in bounds. The non-owner still reports the construct when
+  the owner does not run in the scan (`--rules`, or a manifest that turns
+  it off): a split decides which rule reports, never that none does. A rule
+  learns which rules run through `CertRule::set_enabled_rules`.
 
 ## Rule-author workflow (pre-implementation check)
 

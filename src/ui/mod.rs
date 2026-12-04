@@ -2269,6 +2269,7 @@ impl TerminalUI {
                 );
                 for rule in self.registry.all_rules() {
                     analysis.apply_to(rule.as_ref());
+                    rule.set_enabled_rules(&|id| self.manifest.is_enabled(id));
                 }
                 self.scan_parsed_file(terminal, file_path, &tree.root_node(), &source, &original)?;
             }
