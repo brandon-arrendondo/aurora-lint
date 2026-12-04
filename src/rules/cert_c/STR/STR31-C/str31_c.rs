@@ -14,6 +14,7 @@ use crate::manifest::Severity;
 use crate::rules::cert_c::arr30_c::Arr30C;
 use crate::settings::IntFacts;
 use crate::utility::cert_c::ast_utils;
+use crate::utility::cert_c::expr_type::{self, CType, Sign, TypeEnv};
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::string_copy_guard;
 use crate::utility::cert_c::terminator_store::{self, TerminatorStore};
@@ -112,6 +113,9 @@ pub struct Str31C {
     /// it cannot show in bounds, and the trace here does not either, is
     /// reported.
     subscripts: SubscriptCheck,
+    /// The struct and typedef tables this file sees, for the declared type
+    /// of a variable a terminator store's index is traced through.
+    visible: RefCell<crate::analyze::context::VisibleTypes>,
 }
 
 /// ARR30-C's checker in its terminator-store mode, built by `Default` so
@@ -1567,8 +1571,9 @@ impl Str31C {
     /// -- `i` may equal `n` once the loop exits, so `dest[n]` is one past
     /// the last valid index of an `n`-element `dest` (it should be
     /// `dest[i - 1]`, or the bound `i < n - 1`). Every conjunct of the
-    /// condition is read: another one bounding `i` (`i < sizeof(dest) - 1`)
-    /// makes the exit index that bound's, not `n`. A store into an array
+    /// condition is read: another one bounding `i` below `n` (`i < n - 1`)
+    /// keeps the exit index inside, while one that does not (`i < 1000`)
+    /// still lets it reach `n`. A store into an array
     /// whose size is declared is left to the terminator-store check, which
     /// compares the exit index with the size itself; this shape is for a
     /// destination sized only by the `n` its caller passes. Gives each such
@@ -1595,8 +1600,8 @@ impl Str31C {
                 .iter()
                 .filter_map(|c| Self::upper_bounded(c, source))
                 .collect();
-            // Exactly one bound on the variable, the bare `i < n`.
-            let Some(loop_var) = bounds.iter().find_map(|(var, bound)| {
+            // The bare `i < n`.
+            let Some((loop_var, limit)) = bounds.iter().find_map(|(var, bound)| {
                 let bare_lt = bound.kind() == "identifier"
                     && bound
                         .parent()
@@ -1606,13 +1611,10 @@ impl Str31C {
                         .parent()
                         .and_then(|p| p.child_by_field_name("right"))
                         .is_some_and(|r| Self::unwrap_parens(r).id() == bound.id());
-                bare_lt.then_some(var.as_str())
+                bare_lt.then_some((var.as_str(), *bound))
             }) else {
                 continue;
             };
-            if bounds.iter().filter(|(var, _)| var == loop_var).count() != 1 {
-                continue;
-            }
 
             if !Self::loop_increments_var(&loop_node, loop_var, source) {
                 continue;
@@ -1637,6 +1639,20 @@ impl Str31C {
             else {
                 continue;
             };
+            // Another bound on `i` that keeps it at most `n - 1` on exit
+            // (`i < n - 1`, `i <= n - 2`), `n` the count the loop runs to or
+            // the destination parameter's declared one (`char d[n]`), leaves
+            // the store inside; one that does not (`i < 1000`) leaves
+            // `i == n` possible.
+            let mut limits = vec![limit];
+            limits.extend(Self::parameter_dimension(&subscript, source));
+            if bounds.iter().any(|(var, bound)| {
+                var == loop_var
+                    && bound.id() != limit.id()
+                    && limits.iter().any(|l| self.keeps_below(bound, l, source))
+            }) {
+                continue;
+            }
             // A declared array's size is the terminator-store check's to
             // compare with.
             let sized_array =
@@ -1656,6 +1672,57 @@ impl Str31C {
         }
 
         found
+    }
+
+    /// The declared dimension of the array parameter a subscript indexes,
+    /// `n` in `char d[n]`, when it is a name: the count the caller says the
+    /// destination holds.
+    fn parameter_dimension<'t>(subscript: &Node<'t>, source: &'t str) -> Option<Node<'t>> {
+        let base = Self::unwrap_parens(subscript.child_by_field_name("argument")?);
+        if base.kind() != "identifier" {
+            return None;
+        }
+        let name = ast_utils::get_node_text(&base, source);
+        let (decl, declarator) = ast_utils::resolve_identifier_declarator(&base, name, source)?;
+        if decl.kind() != "parameter_declaration" || declarator.kind() != "array_declarator" {
+            return None;
+        }
+        declarator
+            .child_by_field_name("size")
+            .map(Self::unwrap_parens)
+            .filter(|size| size.kind() == "identifier")
+    }
+
+    /// Whether the bound `bound` of a loop conjunct (`i < bound` or
+    /// `i <= bound`) keeps the loop variable at most `limit - 1` once the
+    /// loop exits: `bound` is `limit - c` for a constant `c` of at least 1
+    /// under `<`, or at least 2 under `<=`, `limit` read as the same object
+    /// (ADR-0006).
+    fn keeps_below(&self, bound: &Node, limit: &Node, source: &str) -> bool {
+        let Some(inclusive) = bound
+            .parent()
+            .and_then(|p| p.child_by_field_name("operator"))
+            .map(|o| matches!(o.kind(), "<=" | ">="))
+        else {
+            return false;
+        };
+        let b = Self::unwrap_parens(*bound);
+        if b.kind() != "binary_expression"
+            || b.child_by_field_name("operator")
+                .is_none_or(|o| o.kind() != "-")
+        {
+            return false;
+        }
+        let same_limit = b
+            .child_by_field_name("left")
+            .map(Self::unwrap_parens)
+            .is_some_and(|l| {
+                l.kind() == "identifier" && guard_dominance::binds_as(limit, source)(&l)
+            });
+        let step = b
+            .child_by_field_name("right")
+            .and_then(|r| const_eval::try_evaluate_expr(&r, source, &*self.macros.borrow()));
+        same_limit && step.is_some_and(|c| c >= if inclusive { 2 } else { 1 })
     }
 
     /// Whether `condition` is a null-terminated string-walk test:
@@ -2264,6 +2331,7 @@ impl CertRule for Str31C {
     }
 
     fn set_visible_types(&self, types: &crate::analyze::context::VisibleTypes) {
+        *self.visible.borrow_mut() = types.clone();
         self.subscripts.0.set_visible_types(types);
     }
 
@@ -2341,9 +2409,16 @@ impl CertRule for Str31C {
         if !stores.is_empty() {
             let tables = self.project_names.borrow();
             let scope = NameScope::of_file(node, source, tables.as_ref());
+            let visible = self.visible.borrow();
+            let env = TypeEnv::visible(&visible, self.data_model.get()).in_tree(*node);
+            let cx = TraceContext {
+                source,
+                scope: &scope,
+                env: &env,
+            };
             let mut undecided = Vec::new();
             for (assignment, store) in &stores {
-                match self.check_terminator_store(assignment, store, source, &scope) {
+                match self.check_terminator_store(assignment, store, &cx) {
                     StoreVerdict::Report(v) => violations.push(v),
                     StoreVerdict::InBounds => {}
                     StoreVerdict::Unknown => undecided.push(store),
@@ -2621,6 +2696,9 @@ fn unbounded_ends((low, high): (i64, i64)) -> (i64, i64) {
     )
 }
 
+/// An inclusive range of integer values, wide enough for any C integer type.
+type Bounds = (i128, i128);
+
 /// What the trace makes of one terminator store.
 enum StoreVerdict {
     /// The index is shown to reach outside the array.
@@ -2639,6 +2717,7 @@ const NO_BOUND: i64 = i32::MAX as i64;
 struct TraceContext<'s> {
     source: &'s str,
     scope: &'s NameScope<'s>,
+    env: &'s TypeEnv<'s>,
 }
 
 /// The intersection of two inclusive ranges, each a sound bound on one
@@ -2691,9 +2770,9 @@ impl Str31C {
         &self,
         assignment: &Node,
         store: &TerminatorStore,
-        source: &str,
-        scope: &NameScope,
+        cx: &TraceContext,
     ) -> StoreVerdict {
+        let source = cx.source;
         let name = ast_utils::get_node_text(&store.base, source);
         let Some(size) = resolve_declared_array_size_in_file(
             &store.base,
@@ -2706,8 +2785,7 @@ impl Str31C {
         .filter(|&n| n > 0) else {
             return StoreVerdict::Unknown;
         };
-        let cx = TraceContext { source, scope };
-        let range = self.value_range(&store.index, assignment, &cx, 0);
+        let range = self.value_range(&store.index, assignment, cx, 0);
         let index_text = ast_utils::get_node_text(&store.index, source);
         // An end at a type's limit is no bound: the trace found nothing that
         // limits the index there, so ARR30-C's check decides.
@@ -2716,6 +2794,15 @@ impl Str31C {
         };
         let message = if low >= 0 && high < size {
             return StoreVerdict::InBounds;
+        } else if high < 0 {
+            let index = if low == high {
+                format!("the index is {high}")
+            } else {
+                format!("the index is at most {high}")
+            };
+            format!(
+                "String terminator store '{name}[{index_text}]' writes before the start of '{name}': {index}"
+            )
         } else if low >= size {
             format!(
                 "String terminator store '{name}[{index_text}]' writes past the end of '{name}' ({size} elements): the index is at least {low}"
@@ -2754,6 +2841,98 @@ impl Str31C {
         )
     }
 
+    /// The range a value in `inner` has once converted to `target` (a cast,
+    /// or the store into a variable): unchanged where every implementation's
+    /// `target` holds all of it; otherwise, for an integer type whose range
+    /// the data model fixes, that whole range, since a value that does not
+    /// fit wraps or is implementation-defined (C11 6.3.1.3), and else
+    /// unknown. A type that is not classified keeps only a value every
+    /// integer type holds.
+    fn converted_range(
+        inner: (i64, i64),
+        target: Option<&CType>,
+        env: &TypeEnv,
+    ) -> Option<(i64, i64)> {
+        let Some(target) = target else {
+            return (inner.0 >= 0 && inner.1 <= i64::from(i8::MAX)).then_some(inner);
+        };
+        let (holds, exact) = Self::integer_ranges(target, env.model)?;
+        if i128::from(inner.0) >= holds.0 && i128::from(inner.1) <= holds.1 {
+            return Some(inner);
+        }
+        let saturate =
+            |v: i128| i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
+        exact.map(|(low, high)| (saturate(low), saturate(high)))
+    }
+
+    /// For an integer type: the range every implementation's holds, and its
+    /// exact range when the data model fixes it. Plain `char` is read as
+    /// either signedness.
+    fn integer_ranges(ty: &CType, model: IntFacts) -> Option<(Bounds, Option<Bounds>)> {
+        match ty {
+            CType::Int { sign, rank } => {
+                let of = |signed: bool| {
+                    (
+                        model.guaranteed_range(signed, *rank),
+                        model.range(signed, *rank),
+                    )
+                };
+                Some(match sign {
+                    Sign::Signed => of(true),
+                    Sign::Unsigned => of(false),
+                    Sign::PlainChar => {
+                        let ((sh, se), (uh, ue)) = (of(true), of(false));
+                        (
+                            (sh.0.max(uh.0), sh.1.min(uh.1)),
+                            se.zip(ue).map(|(s, u)| (s.0.min(u.0), s.1.max(u.1))),
+                        )
+                    }
+                })
+            }
+            CType::IntOfWidth {
+                sign,
+                min_bits,
+                max_bits,
+            } => {
+                let bits = |b: u32| b.clamp(1, 120);
+                match sign {
+                    Sign::Unsigned => {
+                        let full = |b: u32| (0, (1i128 << bits(b)) - 1);
+                        Some((full(*min_bits), max_bits.map(full)))
+                    }
+                    Sign::Signed => {
+                        let top = |b: u32| (1i128 << (bits(b) - 1)) - 1;
+                        Some((
+                            (-top(*min_bits), top(*min_bits)),
+                            max_bits.map(|b| (-top(b) - 1, top(b))),
+                        ))
+                    }
+                    Sign::PlainChar => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The range the variable `target` names holds once a value in `range`
+    /// is stored into it: converted to its declared type, so a `-1` stored
+    /// into a `size_t` is its largest value, not below its start.
+    fn stored_range(
+        &self,
+        range: Option<(i64, i64)>,
+        target: &Node,
+        cx: &TraceContext,
+    ) -> Option<(i64, i64)> {
+        let range = range?;
+        match expr_type::declared_type(target, cx.source, cx.env) {
+            Some(ty) if ty.is_integer() => Self::converted_range(range, Some(&ty), cx.env),
+            _ => {
+                let name = ast_utils::get_node_text(target, cx.source);
+                (range.0 >= 0 || !is_var_unsigned(target, name, cx.source)).then_some(range)
+            }
+        }
+    }
+
     /// Inclusive bounds on the integer `expr` where `at` (a statement or
     /// expression enclosing or following it) executes, or `None`.
     fn value_range(
@@ -2775,8 +2954,10 @@ impl Str31C {
             "cast_expression" => {
                 let inner =
                     self.value_range(&e.child_by_field_name("value")?, at, cx, depth + 1)?;
-                // Any integer type holds a small non-negative value.
-                (inner.0 >= 0 && inner.1 <= i64::from(i16::MAX)).then_some(inner)
+                let target = e.child_by_field_name("type").and_then(|t| {
+                    expr_type::classify_spelling(ast_utils::get_node_text(&t, source), cx.env)
+                });
+                Self::converted_range(inner, target.as_ref(), cx.env)
             }
             "sizeof_expression" => {
                 let operand = Self::unwrap_parens(e.child_by_field_name("value")?);
@@ -3200,15 +3381,17 @@ impl Str31C {
         };
         let mut stmt = Self::statement_in_block(*at)?;
         loop {
+            // A label on the statement itself is a way in that skips every
+            // statement before it: a `goto` may arrive with any value.
+            if matches!(stmt.kind(), "labeled_statement" | "case_statement") {
+                return None;
+            }
             let mut sibling = stmt.prev_named_sibling();
             while let Some(s) = sibling {
                 match s.kind() {
                     "comment" => {}
                     "labeled_statement" | "case_statement" => return None,
                     _ if writes(&s) => {
-                        if Self::written_only_through_address(&s, is_var) {
-                            return self.in_out_length_range(&s, name, is_var, cx, depth);
-                        }
                         return self.write_range(&s, name, is_var, cx, depth);
                     }
                     _ => {}
@@ -3225,15 +3408,6 @@ impl Str31C {
                     };
                     let condition = if_statement.child_by_field_name("condition")?;
                     if writes(&condition) {
-                        if Self::written_only_through_address(&condition, is_var) {
-                            return self.in_out_length_range(
-                                &if_statement,
-                                name,
-                                is_var,
-                                cx,
-                                depth,
-                            );
-                        }
                         return self.assignment_in_range(
                             &condition,
                             is_var,
@@ -3248,75 +3422,6 @@ impl Str31C {
                 _ => return None,
             }
         }
-    }
-
-    /// Whether the only writes `node` holds of the object `is_var`
-    /// recognizes are its address handed to a call, `f(buf, &len)`, with no
-    /// assignment, increment or declaration of it.
-    fn written_only_through_address(node: &Node, is_var: &dyn Fn(&Node) -> bool) -> bool {
-        if Self::declares(node, is_var) {
-            return false;
-        }
-        let mut handed = false;
-        for n in query::find_descendants_of_kinds(
-            *node,
-            &[
-                "assignment_expression",
-                "update_expression",
-                "pointer_expression",
-            ],
-        ) {
-            match n.kind() {
-                "assignment_expression" => {
-                    if n.child_by_field_name("left")
-                        .is_some_and(|l| is_var(&Self::unwrap_parens(l)))
-                    {
-                        return false;
-                    }
-                }
-                "update_expression" => {
-                    if n.child_by_field_name("argument")
-                        .is_some_and(|a| is_var(&Self::unwrap_parens(a)))
-                    {
-                        return false;
-                    }
-                }
-                _ => {
-                    let address_of = n
-                        .child_by_field_name("operator")
-                        .is_some_and(|o| o.kind() == "&");
-                    let of_var = n
-                        .child_by_field_name("argument")
-                        .is_some_and(|a| is_var(&Self::unwrap_parens(a)));
-                    if address_of && of_var {
-                        if n.parent().is_none_or(|p| p.kind() != "argument_list") {
-                            return false;
-                        }
-                        handed = true;
-                    }
-                }
-            }
-        }
-        handed
-    }
-
-    /// The range a length is left with after its address is handed to a
-    /// call, `len = sizeof(buf); f(buf, &len);`: the in/out length
-    /// convention, where the callee reads the room and writes back how much
-    /// it used, at most what it was given.
-    fn in_out_length_range(
-        &self,
-        stmt: &Node,
-        name: &str,
-        is_var: &dyn Fn(&Node) -> bool,
-        cx: &TraceContext,
-        depth: u32,
-    ) -> Option<(i64, i64)> {
-        if depth > VALUE_DEPTH {
-            return None;
-        }
-        let (low, high) = self.prior_write_range(name, is_var, stmt, cx, depth + 1)?;
-        Some((low.min(0), high))
     }
 
     /// Whether `stmt` is a declaration of the object `is_var` recognizes,
@@ -3372,13 +3477,15 @@ impl Str31C {
         match stmt.kind() {
             "expression_statement" => {
                 let e = Self::unwrap_parens(stmt.named_child(0)?);
+                let left = Self::unwrap_parens(e.child_by_field_name("left")?);
                 if e.kind() != "assignment_expression"
                     || e.child_by_field_name("operator")?.kind() != "="
-                    || !is_var(&Self::unwrap_parens(e.child_by_field_name("left")?))
+                    || !is_var(&left)
                 {
                     return None;
                 }
-                self.value_range(&e.child_by_field_name("right")?, stmt, cx, depth + 1)
+                let value = self.value_range(&e.child_by_field_name("right")?, stmt, cx, depth + 1);
+                self.stored_range(value, &left, cx)
             }
             "declaration" => {
                 let mut cursor = stmt.walk();
@@ -3397,7 +3504,9 @@ impl Str31C {
                     }
                 }
                 let init = found?;
-                self.value_range(&init.child_by_field_name("value")?, stmt, cx, depth + 1)
+                let value =
+                    self.value_range(&init.child_by_field_name("value")?, stmt, cx, depth + 1);
+                self.stored_range(value, &init.child_by_field_name("declarator")?, cx)
             }
             "for_statement" | "while_statement" => {
                 self.loop_exit_range(stmt, name, is_var, cx, depth)
@@ -3508,7 +3617,12 @@ impl Str31C {
         if assignments.next().is_some() || only.child_by_field_name("operator")?.kind() != "=" {
             return None;
         }
-        self.value_range(&only.child_by_field_name("right")?, at, cx, depth + 1)
+        let value = self.value_range(&only.child_by_field_name("right")?, at, cx, depth + 1);
+        self.stored_range(
+            value,
+            &Self::unwrap_parens(only.child_by_field_name("left")?),
+            cx,
+        )
     }
 
     /// The range of `name` once `loop` (a `for` or `while`) has exited,
