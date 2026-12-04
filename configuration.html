@@ -339,7 +339,10 @@ The default preset is the one exception: it assumes POSIX, with no edition,
 because most code runs on a POSIX system. <code class="docutils literal notranslate"><span class="pre">strict</span></code> and <code class="docutils literal notranslate"><span class="pre">pedantic</span></code> do not, so
 a <code class="docutils literal notranslate"><span class="pre">--strict</span></code> scan of POSIX code that declares nothing reports the findings the
 POSIX exemptions would have withheld, and omits the ones only POSIX gives grounds
-for, such as FIO46-C’s second <code class="docutils literal notranslate"><span class="pre">close()</span></code> of a descriptor. Declare
+for, such as FIO46-C’s second <code class="docutils literal notranslate"><span class="pre">close()</span></code> of a descriptor and MSC32-C’s reading
+of the <code class="docutils literal notranslate"><span class="pre">drand48</span></code> family. An edition-specific reading needs the edition: the
+default preset’s assumption names none, so MSC32-C reads <code class="docutils literal notranslate"><span class="pre">rand_r</span></code> only where
+an edition before POSIX.1-2024, which removed it, is declared. Declare
 <code class="docutils literal notranslate"><span class="pre">posix_version</span></code>, or pass a compile database that defines <code class="docutils literal notranslate"><span class="pre">_POSIX_C_SOURCE</span></code>
 for every unit, to get both.</p>
 <p>Some facts no other declaration implies. Whether a handler installed with

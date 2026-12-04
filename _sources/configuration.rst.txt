@@ -244,7 +244,10 @@ The default preset is the one exception: it assumes POSIX, with no edition,
 because most code runs on a POSIX system. ``strict`` and ``pedantic`` do not, so
 a ``--strict`` scan of POSIX code that declares nothing reports the findings the
 POSIX exemptions would have withheld, and omits the ones only POSIX gives grounds
-for, such as FIO46-C's second ``close()`` of a descriptor. Declare
+for, such as FIO46-C's second ``close()`` of a descriptor and MSC32-C's reading
+of the ``drand48`` family. An edition-specific reading needs the edition: the
+default preset's assumption names none, so MSC32-C reads ``rand_r`` only where
+an edition before POSIX.1-2024, which removed it, is declared. Declare
 ``posix_version``, or pass a compile database that defines ``_POSIX_C_SOURCE``
 for every unit, to get both.
 
