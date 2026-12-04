@@ -7,7 +7,8 @@
  * also a condition of every iteration, so the loop exits with `w` at most
  * `sizeof(out) - 1`, where the terminator fits. Likewise `i < n - 1`
  * beside `i < m` for a parameter of `n` elements, and `i < cap - 1` for a
- * destination the function is handed with its capacity `cap`.
+ * pointer the function is handed with its capacity `cap` right after it,
+ * while the bare bound is some other count (the source's length).
  */
 #include <stddef.h>
 #include <string.h>
@@ -44,4 +45,12 @@ int copy_token(const char *in, int len, char *out, int cap)
     }
     out[i] = 0;
     return i;
+}
+
+void copy_with_the_capacity_first(char *d, size_t cap, const char *s, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n && i < cap - 1 && s[i]; i++)
+        d[i] = s[i];
+    d[i] = '\0';
 }

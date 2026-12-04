@@ -1639,18 +1639,27 @@ impl Str31C {
             else {
                 continue;
             };
-            // Another bound on `i` that keeps it one short of a count
-            // (`i < m - 1`, `i <= m - 2`) leaves the store inside: `m` the
-            // count the loop runs to, the destination parameter's declared
-            // one (`char d[m]`), or a count the function is handed beside
-            // the destination (`f(..., char *out, int m)`), the room the
-            // terminator was kept for. One that is no such count
-            // (`i < 1000`) still lets `i` reach `n`.
+            // Another bound on `i` that keeps it one short of the
+            // destination's count (`i < m - 1`, `i <= m - 2`) leaves the
+            // store inside. `m` is that count when it is the one the loop
+            // runs to, the one the destination parameter declares
+            // (`char d[m]`), or, for a pointer parameter whose size the
+            // function cannot see, the count passed beside it
+            // (`char *out, int m`) while `n` is not: the room the
+            // terminator was kept for. Any other count (`i < 1000`, an
+            // unrelated parameter) still lets `i` reach `n`.
             let dimension = Self::parameter_dimension(&subscript, source);
+            let beside = dimension
+                .is_none()
+                .then(|| Self::count_beside_destination(&subscript, source))
+                .flatten();
+            let is_beside =
+                |l: &Node| Self::parameter_of(l, source).is_some_and(|p| Some(p.id()) == beside);
+            let limit_beside = is_beside(&limit);
             let is_count = |l: &Node| {
                 guard_dominance::binds_as(&limit, source)(l)
                     || dimension.is_some_and(|d| guard_dominance::binds_as(&d, source)(l))
-                    || Self::names_a_parameter(l, source)
+                    || (!limit_beside && is_beside(l))
             };
             if bounds.iter().any(|(var, bound)| {
                 var == loop_var
@@ -1699,15 +1708,58 @@ impl Str31C {
             .filter(|size| size.kind() == "identifier")
     }
 
-    /// Whether an identifier resolves (ADR-0006) to a parameter of the
-    /// function it occurs in.
-    fn names_a_parameter(name: &Node, source: &str) -> bool {
+    /// The parameter declaration an identifier resolves to (ADR-0006),
+    /// when it names a parameter of the function it occurs in.
+    fn parameter_of<'t>(name: &Node<'t>, source: &'t str) -> Option<Node<'t>> {
         ast_utils::resolve_identifier_declarator(
             name,
             ast_utils::get_node_text(name, source),
             source,
         )
-        .is_some_and(|(decl, _)| decl.kind() == "parameter_declaration")
+        .map(|(decl, _)| decl)
+        .filter(|decl| decl.kind() == "parameter_declaration")
+    }
+
+    /// When a subscript indexes a pointer parameter, the id of the count
+    /// parameter passed with it: the one right after it (`char *dst,
+    /// size_t dstlen`), or, when that one is no count, the one right
+    /// before it unless that one follows a pointer of its own
+    /// (`size_t n, char *d` but not `const char *s, size_t slen, char *d`).
+    fn count_beside_destination<'t>(subscript: &Node<'t>, source: &'t str) -> Option<usize> {
+        let base = subscript
+            .child_by_field_name("argument")
+            .map(Self::unwrap_parens)
+            .filter(|b| b.kind() == "identifier")?;
+        let param = Self::parameter_of(&base, source)?;
+        let neighbour = |n: Node<'t>, forward: bool| {
+            let mut next = if forward {
+                n.next_named_sibling()
+            } else {
+                n.prev_named_sibling()
+            };
+            while let Some(c) = next.filter(|c| c.kind() == "comment") {
+                next = if forward {
+                    c.next_named_sibling()
+                } else {
+                    c.prev_named_sibling()
+                };
+            }
+            next.filter(|c| c.kind() == "parameter_declaration")
+        };
+        let addresses = |p: &Node| {
+            p.child_by_field_name("declarator")
+                .is_some_and(|d| matches!(d.kind(), "pointer_declarator" | "array_declarator"))
+        };
+        if !addresses(&param) {
+            return None;
+        }
+        if let Some(after) = neighbour(param, true).filter(|p| !addresses(p)) {
+            return Some(after.id());
+        }
+        neighbour(param, false)
+            .filter(|p| !addresses(p))
+            .filter(|p| neighbour(*p, false).is_none_or(|q| !addresses(&q)))
+            .map(|p| p.id())
     }
 
     /// Whether the bound `bound` of a loop conjunct (`i < bound` or
@@ -2863,9 +2915,11 @@ impl Str31C {
     /// or the store into a variable): unchanged where every implementation's
     /// `target` holds all of it; otherwise, for an integer type whose range
     /// the data model fixes, that whole range, since a value that does not
-    /// fit wraps or is implementation-defined (C11 6.3.1.3), and else
-    /// unknown. A type that is not classified keeps only a value every
-    /// integer type holds.
+    /// fit wraps or is implementation-defined (C11 6.3.1.3). Where the model
+    /// leaves the range open, a value past a signed type's guaranteed
+    /// maximum may be negative, from its guaranteed minimum up; anything
+    /// else is unknown. A type that is not classified keeps only a value
+    /// every integer type holds.
     fn converted_range(
         inner: (i64, i64),
         target: Option<&CType>,
@@ -2880,7 +2934,29 @@ impl Str31C {
         }
         let saturate =
             |v: i128| i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
-        exact.map(|(low, high)| (saturate(low), saturate(high)))
+        match exact {
+            Some((low, high)) => Some((saturate(low), saturate(high))),
+            // A type only some implementations make wide enough: a value
+            // past its guaranteed maximum stays as it is on those and wraps
+            // on the rest, where a signed type (or a plain `char` that is
+            // signed) may make it negative. An end the trace did not bound
+            // is no value to wrap.
+            None => {
+                let signed_low = match target {
+                    CType::Int {
+                        sign: Sign::Signed | Sign::PlainChar,
+                        rank,
+                    } => Some(env.model.guaranteed_range(true, *rank).0),
+                    CType::IntOfWidth {
+                        sign: Sign::Signed, ..
+                    } => Some(holds.0),
+                    _ => None,
+                };
+                signed_low
+                    .filter(|&low| i128::from(inner.0) >= holds.0.min(low) && inner.1 < NO_BOUND)
+                    .map(|low| (saturate(low), inner.1.max(saturate(holds.1))))
+            }
+        }
     }
 
     /// For an integer type: the range every implementation's holds, and its
