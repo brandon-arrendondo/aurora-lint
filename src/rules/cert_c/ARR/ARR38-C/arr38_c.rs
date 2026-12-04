@@ -15,7 +15,7 @@ use crate::settings::AnalysisSettings;
 use crate::utility::cert_c::ast_utils::{self, find_containing_function, get_node_text};
 use crate::utility::cert_c::call_roles;
 use crate::utility::cert_c::data_model::Rank;
-use crate::utility::cert_c::expr_type::{self, CType, TypeEnv};
+use crate::utility::cert_c::expr_type::{self, CType, Sign, TypeEnv};
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::overflow_helpers;
@@ -2105,8 +2105,11 @@ impl Arr38C {
     /// constant size argument spells, else the upper bound value range
     /// analysis gives the size argument at the call, when something in the
     /// code set that bound: one that is no more than its type's or a library
-    /// contract's limit proves nothing about this copy. A variable's
-    /// initializer is not read on its own, since a later store replaces it.
+    /// contract's limit proves nothing about this copy, and neither does the
+    /// most the size's own type holds. A variable's initializer is not read
+    /// on its own, since a later store replaces it. A copy too large for its
+    /// destination as well is reported once, by the destination check that
+    /// runs before this one.
     fn check_source_over_read(
         &self,
         node: &Node,
@@ -2144,8 +2147,14 @@ impl Arr38C {
         }
         let macros = self.file_macros(node, source);
         if let Some(bytes) = const_eval::try_evaluate_expr(size_node, source, &*macros) {
+            let shown = if bytes == i64::MAX {
+                // Saturated: the constant is wider than the evaluator holds.
+                size_text.trim().to_string()
+            } else {
+                bytes.to_string()
+            };
             let bytes = usize::try_from(bytes).ok()?;
-            return over_read(bytes, format!("size {}", bytes));
+            return over_read(bytes, format!("size {}", shown));
         }
         let ranges = vra_access::var_ranges_replay_at(
             &self.function_cfgs.borrow(),
@@ -2157,8 +2166,19 @@ impl Arr38C {
         let range = const_eval::try_evaluate_range(size_node, source, &macros, &ranges)?;
         // The most an `unsigned int` holds on every target (C11 5.2.4.2.1):
         // a larger bound is a wider type's or a contract's limit, not one the
-        // code put on the size.
-        if range.max > i64::from(i16::MAX) * 2 + 1 || range.max <= 0 {
+        // code put on the size. So is the most the size's own type holds.
+        if range.max > i64::from(i16::MAX) * 2 + 1
+            || range.max <= 0
+            || self.type_maximum_reached(size_node, source, range.max)
+        {
+            return None;
+        }
+        // A test of the size against the source's own length, governing the
+        // copy, bounds it where value range analysis may not read the test.
+        if self
+            .guarded_upper_bound(size_node, src_node, src_bytes, node, source, &macros)
+            .is_some_and(|bound| bound <= src_bytes as i64 + 1)
+        {
             return None;
         }
         let most = usize::try_from(range.max).ok()?;
@@ -2168,12 +2188,203 @@ impl Arr38C {
         over_read(most, format!("size '{}', up to {},", size_text, most))
     }
 
+    /// Whether `max` is the most the type of `size` holds, or the type of
+    /// the operand a cast in it converts: a bound value range analysis takes
+    /// from the type alone, not one the code set (`uint8_t n` is at most
+    /// 255 whatever the caller passes).
+    fn type_maximum_reached(&self, size: &Node, source: &str, max: i64) -> bool {
+        let facts = self.settings.borrow().facts;
+        let empty = HashMap::new();
+        let empty_fields = HashMap::new();
+        let env = TypeEnv::new(&empty, &empty_fields, &empty_fields, &empty, facts);
+        let type_max = |node: &Node| -> Option<i128> {
+            match expr_type::expr_type(node, source, &env)? {
+                CType::Int { sign, rank } => {
+                    let signed = match sign {
+                        Sign::Signed => true,
+                        Sign::Unsigned => false,
+                        Sign::PlainChar => facts.char_signed().unwrap_or(true),
+                    };
+                    Some(facts.guaranteed_range(signed, rank).1)
+                }
+                CType::IntOfWidth {
+                    sign,
+                    min_bits,
+                    max_bits,
+                } => {
+                    let bits = max_bits.unwrap_or(min_bits);
+                    let value_bits = if matches!(sign, Sign::Signed) {
+                        bits - 1
+                    } else {
+                        bits
+                    };
+                    Some((1i128 << value_bits) - 1)
+                }
+                _ => None,
+            }
+        };
+        let mut node = *size;
+        loop {
+            if type_max(&node).is_some_and(|most| i128::from(max) >= most) {
+                return true;
+            }
+            node = match node.kind() {
+                "parenthesized_expression" => match node.named_child(0) {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                "cast_expression" => match node.child_by_field_name("value") {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+    }
+
+    /// The exclusive upper bound a condition governing `call` proves for the
+    /// size `size` (a variable, possibly cast): `n <= 16` gives 17, as
+    /// [`guard_dominance::condition_upper_bound`] reads it. The tightest
+    /// one when several do,
+    /// with `sizeof src` and a function-like macro of `src` whose body takes
+    /// its `sizeof` read as the source's length `src_bytes`. A condition
+    /// counts only when no write of the size lies between it and the call,
+    /// or after the call in a loop that repeats the call but not the
+    /// condition.
+    fn guarded_upper_bound(
+        &self,
+        size: &Node,
+        src: &Node,
+        src_bytes: usize,
+        call: &Node,
+        source: &str,
+        macros: &const_eval::MacroConstantMap,
+    ) -> Option<i64> {
+        let size = Self::strip_casts(size);
+        if size.kind() != "identifier" {
+            return None;
+        }
+        let var = guard_dominance::binds_as(&size, source);
+        let names_source = guard_dominance::binds_as(src, source);
+        let sizeof_macros = Self::sizeof_macros(call, source);
+        let eval = |n: &Node| -> Option<i64> {
+            let n = Self::strip_casts(n);
+            let of_source = |operand: Option<Node>| {
+                operand
+                    .map(|o| Self::strip_casts(&o))
+                    .is_some_and(|o| names_source(&o))
+            };
+            match n.kind() {
+                "sizeof_expression" => {
+                    let operand = n.child_by_field_name("value").or_else(|| n.named_child(0));
+                    if of_source(operand) {
+                        return i64::try_from(src_bytes).ok();
+                    }
+                }
+                "call_expression" => {
+                    let callee = n.child_by_field_name("function")?;
+                    let args = n.child_by_field_name("arguments")?;
+                    if args.named_child_count() == 1
+                        && sizeof_macros.contains(get_node_text(&callee, source))
+                        && of_source(args.named_child(0))
+                    {
+                        return i64::try_from(src_bytes).ok();
+                    }
+                }
+                _ => {}
+            }
+            const_eval::try_evaluate_expr(&n, source, macros)
+        };
+        let function = find_containing_function(call)?;
+        let writes = Self::write_offsets(&function, &var, source);
+        guard_dominance::dominating_conditions_with_branches(call)
+            .iter()
+            .filter_map(|(cond, branch)| {
+                let known_true = (*branch)?;
+                let bound =
+                    guard_dominance::condition_upper_bound(cond, &var, known_true, source, &eval)?;
+                // A loop around the copy but not the condition carries a
+                // write made after the copy back to it.
+                let mut loops = Vec::new();
+                let mut up = call.parent();
+                while let Some(n) = up {
+                    if matches!(
+                        n.kind(),
+                        "for_statement" | "while_statement" | "do_statement"
+                    ) && n.start_byte() > cond.start_byte()
+                    {
+                        loops.push((n.start_byte(), n.end_byte()));
+                    }
+                    up = n.parent();
+                }
+                writes
+                    .iter()
+                    .all(|&at| {
+                        (at < cond.start_byte() || at > call.start_byte())
+                            && !loops.iter().any(|&(lo, hi)| lo <= at && at < hi)
+                    })
+                    .then_some(bound)
+            })
+            .min()
+    }
+
+    /// The names of the file's function-like macros whose body takes a
+    /// `sizeof` (`ARRAY_SIZE(a)`): of a character array, its length.
+    fn sizeof_macros(node: &Node, source: &str) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        let mut stack = vec![ast_utils::tree_root(node)];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "preproc_function_def" {
+                let body = current.child_by_field_name("value");
+                if let (Some(name), Some(body)) = (current.child_by_field_name("name"), body) {
+                    if get_node_text(&body, source).contains("sizeof") {
+                        names.insert(get_node_text(&name, source).to_string());
+                    }
+                }
+                continue;
+            }
+            stack.extend(current.named_child_nodes());
+        }
+        names
+    }
+
+    /// The byte offsets in `function` of each write of the variable `var`
+    /// names: an assignment to it, an increment or decrement, or taking its
+    /// address.
+    fn write_offsets(function: &Node, var: &dyn Fn(&Node) -> bool, source: &str) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        let mut stack = vec![*function];
+        while let Some(current) = stack.pop() {
+            if var(&current) {
+                if let Some(parent) = current.parent() {
+                    let writes = match parent.kind() {
+                        "assignment_expression" => {
+                            parent.child_by_field_name("left").map(|l| l.id()) == Some(current.id())
+                        }
+                        "update_expression" => true,
+                        "pointer_expression" => parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| get_node_text(&op, source) == "&"),
+                        _ => false,
+                    };
+                    if writes {
+                        offsets.push(current.start_byte());
+                    }
+                }
+            }
+            stack.extend(current.named_child_nodes());
+        }
+        offsets
+    }
+
     /// The file's macro constants (with the builtin ones), collected once
-    /// per file.
+    /// per file. A name defined differently in different arms is left out:
+    /// the copy's size and the source's length may come from arms of one
+    /// configuration, and no single value stands for every build.
     fn file_macros(&self, node: &Node, source: &str) -> Arc<const_eval::MacroConstantMap> {
         let mut cached = self.file_macros.borrow_mut();
         Arc::clone(cached.get_or_insert_with(|| {
-            Arc::new(const_eval::collect_macro_constants(
+            Arc::new(const_eval::cfg_prunable_constants(
                 &ast_utils::tree_root(node),
                 source,
                 self.settings.borrow().facts,
@@ -2214,7 +2425,7 @@ impl Arr38C {
                 // its alternatives in the others, and the copy is compiled
                 // with each of them: the shortest is the one it may read
                 // past (ADR-0010).
-                let shortest = Self::alternative_array_declarators(&decl, name, source)
+                let shortest = Self::alternative_array_declarators(&decl, call, name, source)
                     .iter()
                     .filter_map(length_of)
                     .fold(declared, usize::min);
@@ -2247,9 +2458,12 @@ impl Arr38C {
 
     /// The array declarators of `name` in the other arms of the
     /// conditional inclusion (`#if`/`#ifdef` ... `#elif`/`#else`) that holds
-    /// `decl` directly, in declarations with the same type specifier.
+    /// `decl` directly, in declarations with the same type specifier, when
+    /// `call` follows that conditional rather than sitting in one of its
+    /// arms.
     fn alternative_array_declarators<'a>(
         decl: &Node<'a>,
+        call: &Node,
         name: &str,
         source: &str,
     ) -> Vec<Node<'a>> {
@@ -2265,6 +2479,11 @@ impl Arr38C {
         };
         while let Some(parent) = top.parent().filter(|p| ARMS.contains(&p.kind())) {
             top = parent;
+        }
+        // A copy inside the group is compiled only with its own arm's
+        // declaration, the one it resolves to.
+        if top.start_byte() <= call.start_byte() && call.end_byte() <= top.end_byte() {
+            return Vec::new();
         }
         let specifier = |d: &Node| {
             d.child_by_field_name("type")
