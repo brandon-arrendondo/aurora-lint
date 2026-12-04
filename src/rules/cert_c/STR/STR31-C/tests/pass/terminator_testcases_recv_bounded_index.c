@@ -7,7 +7,7 @@
  */
 
 /*
- * Rule: STR31-C - Do not form or use out-of-bounds pointers or array subscripts
+ * Rule: STR31-C - Guarantee that storage for strings has sufficient space for character data and the null terminator
  * Status: PASS
  * Reason: recvResult is the return value of recv(sock, inputBuffer,
  * BUFFER_SIZE - 1, 0) -- a call whose length argument was given against

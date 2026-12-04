@@ -7,7 +7,7 @@
  */
 
 /*
- * Rule: STR31-C - Do not form or use out-of-bounds pointers or array subscripts
+ * Rule: STR31-C - Guarantee that storage for strings has sufficient space for character data and the null terminator
  * Status: FAIL
  * Reason: recv()'s own length argument (BUFFER_SIZE + 10) exceeds
  * inputBuffer's actual size (BUFFER_SIZE), so the recv()-return-value

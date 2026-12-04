@@ -7,7 +7,7 @@
  */
 
 /*
- * Rule: STR31-C - Do not form or use out-of-bounds pointers or array subscripts
+ * Rule: STR31-C - Guarantee that storage for strings has sufficient space for character data and the null terminator
  * Status: PASS
  * Reason: String operations respect buffer size limits
  */
