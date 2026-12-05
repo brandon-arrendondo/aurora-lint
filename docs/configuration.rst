@@ -771,8 +771,10 @@ Withheld in v0.7.0, until they are rewritten:
 - **FLP32-C** — *Prevent or detect domain and range errors in math functions*
 - **INT15-C** — *Use intmax_t or uintmax_t for formatted IO on programmer-defined integer types*
 - **MEM35-C** — *Allocate sufficient memory for an object*
-- **STR34-C** — *Cast characters to unsigned char before converting to larger integer sizes*
 - **WIN30-C** — *Properly pair allocation and deallocation functions*
+
+STR34-C, withheld in v0.7.0 as well, runs by default again since its
+rewrite.
 
 Withheld in v0.7.0, until its removal, once FIO47-C checks the argument
 types it checks:

@@ -1173,9 +1173,7 @@ enabled = true
 
 
 [rules.cert_c.STR34-C]
-# withheld until rewrite: misfires, see ADR-0005
-enabled = false
-disabled_reason = "withheld until its rewrite: it misfires, reporting a construct that is not in the code (ADR-0005)"
+enabled = true
 
 
 [rules.cert_c.STR37-C]
