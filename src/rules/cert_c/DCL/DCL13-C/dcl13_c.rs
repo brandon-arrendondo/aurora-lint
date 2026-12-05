@@ -2,14 +2,18 @@
 // Copyright (c) 2025-2026 BISSELL Homecare, Inc.
 
 use super::super::{CertRule, RuleViolation};
-use crate::analyze::context::ProjectContext;
+use crate::analyze::context::{ConstPointeeParams, ProjectContext};
+use crate::analyze::file_types::{self, FileTypes};
 use crate::analyze::macro_expand::{self, FunctionMacro};
-use crate::analyze::points_to::lvalue_of;
 use crate::manifest::Severity;
-use crate::utility::cert_c::{ast_utils, declarator_utils};
+use crate::utility::cert_c::ast_utils::{self, ScopeDeclarations};
+use crate::utility::cert_c::declarator_utils::{self, TypedefShape};
+use crate::utility::cert_c::expr_type::{self, CType, TypeEnv};
+use crate::utility::cert_c::node_children::NodeChildren;
 use lang_parsing_substrate::query;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use tree_sitter::Node;
 
@@ -22,12 +26,36 @@ pub struct Dcl13C {
     /// with the same shape could be. Handle only, per the
     /// project-context convention in `docs/design/internal-capability-catalog.md`.
     function_macros: RefCell<Arc<HashMap<String, FunctionMacro>>>,
+    /// Names of typedefs that name a function type itself
+    /// (`typedef int cb_t(int)`), from the prescan: a `cb_t *cb` parameter
+    /// points to a function, which no `const` can qualify. Read only for a
+    /// name no typedef of this file binds where the parameter is.
+    function_typedef_names: RefCell<Arc<HashSet<String>>>,
+    /// Each function's parameters declared pointer to const, from the
+    /// prescan: a callee this file calls without declaring it.
+    const_pointee_params: RefCell<Arc<HashMap<String, ConstPointeeParams>>>,
+    /// Every definition of every function-like macro, from the prescan:
+    /// what a macro call does with each argument, variadic ones included.
+    function_macro_arms: RefCell<Arc<HashMap<String, Vec<macro_expand::ProjectMacroArm>>>>,
+    /// Names only headers from outside the project define as macros (a
+    /// system header's `#define printf(...) __printf_chk (...)`), from the
+    /// prescan.
+    implementation_macros: RefCell<Arc<HashSet<String>>>,
+    /// Every object-like macro of string literals and names any scanned
+    /// file or resolved header defines, from the prescan: a printf format
+    /// spelled through one (`PFX "%s"`, `"%" PRIx64`).
+    string_literal_macros: RefCell<Arc<HashMap<String, Vec<String>>>>,
 }
 
 impl Dcl13C {
     pub fn new() -> Self {
         Self {
             function_macros: RefCell::new(Arc::new(HashMap::new())),
+            function_typedef_names: RefCell::default(),
+            const_pointee_params: RefCell::default(),
+            function_macro_arms: RefCell::default(),
+            implementation_macros: RefCell::default(),
+            string_literal_macros: RefCell::default(),
         }
     }
 }
@@ -61,6 +89,11 @@ impl CertRule for Dcl13C {
 
     fn set_project_context(&self, context: &ProjectContext) {
         *self.function_macros.borrow_mut() = context.function_macros.clone();
+        *self.function_typedef_names.borrow_mut() = context.function_typedef_names.clone();
+        *self.const_pointee_params.borrow_mut() = context.const_pointee_params.clone();
+        *self.function_macro_arms.borrow_mut() = context.function_macro_arms.clone();
+        *self.implementation_macros.borrow_mut() = context.macros_defined_outside_project.clone();
+        *self.string_literal_macros.borrow_mut() = context.string_literal_macros.clone();
     }
 
     /// Function definitions only. A prototype says nothing about what the
@@ -72,136 +105,308 @@ impl CertRule for Dcl13C {
     /// parameter `const` there makes every prototype follow.
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
         let macros = self.function_macros.borrow();
+        let const_pointee_params = self.const_pointee_params.borrow();
+        let arms = self.function_macro_arms.borrow();
+        let implementation_macros = self.implementation_macros.borrow();
+        let string_literal_macros = self.string_literal_macros.borrow();
+        let file_string_literal_macros = OnceCell::new();
+        let mut root = *node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        let format_macros = FormatMacros {
+            project: &string_literal_macros,
+            file: &file_string_literal_macros,
+            root,
+            source,
+        };
+        let file_arms = OnceCell::new();
+        let file_const_pointee_params = OnceCell::new();
+        let file_type_macros = OnceCell::new();
+        let macro_writes = MacroFreeWrites::default();
+        let function_typedefs = self.function_typedef_names.borrow();
+        let declarations = OnceCell::new();
+        let types = file_types::of(source);
+        let type_env = OnceCell::new();
         let mut violations = Vec::new();
         for func in query::find_descendants_of_kinds(*node, &["function_definition"]) {
-            for param in unmodified_pointer_params(&func, source, &macros) {
-                violations.push(RuleViolation {
-                    rule_id: self.rule_id().to_string(),
-                    severity: Severity::Low,
-                    message: format!(
-                        "Pointer parameter '{}' is not modified and should be declared const",
-                        param.name
-                    ),
-                    file_path: String::new(),
-                    line: param.line,
-                    column: param.column,
-                    suggestion: Some(format!(
-                        "Declare parameter as 'const <type> *{}'",
-                        param.name
-                    )),
-                    ..Default::default()
-                });
+            let candidates = candidate_params(&func, source, &function_typedefs);
+            if candidates.is_empty() {
+                continue;
+            }
+            let Some(body) = func.child_by_field_name("body") else {
+                continue;
+            };
+            let declarations = declarations.get_or_init(|| ScopeDeclarations::indexed(root));
+            let body_facts = BodyFacts::collect(
+                &func,
+                &body,
+                &Reader {
+                    source,
+                    declarations,
+                    types: types.as_ref(),
+                    type_env: &type_env,
+                    macros: &macros,
+                    const_pointee_params: &const_pointee_params,
+                    file_root: root,
+                    file_const_pointee_params: &file_const_pointee_params,
+                    file_type_macros: &file_type_macros,
+                    arms: &arms,
+                    implementation_macros: &implementation_macros,
+                    format_macros: &format_macros,
+                    file_arms: &file_arms,
+                    macro_writes: &macro_writes,
+                    keys: RefCell::default(),
+                    shapes: RefCell::default(),
+                },
+            );
+            for param in candidates {
+                if body_facts.leaves_unchanged(param.key) {
+                    violations.push(RuleViolation {
+                        rule_id: self.rule_id().to_string(),
+                        severity: Severity::Low,
+                        message: format!(
+                            "Pointer parameter '{}' is not modified and should be declared const",
+                            param.name
+                        ),
+                        file_path: String::new(),
+                        line: param.line,
+                        column: param.column,
+                        suggestion: Some(format!(
+                            "Declare parameter as 'const <type> *{}'",
+                            param.name
+                        )),
+                        ..Default::default()
+                    });
+                }
             }
         }
         violations
     }
 }
 
-/// One named parameter of a function definition.
+/// A non-`const` pointer parameter of a function definition, to data.
 struct Param {
     name: String,
-    is_const: bool,
-    is_pointer: bool,
+    /// The parameter's declarator node id: the key every use of it in the
+    /// body resolves to.
+    key: usize,
     line: usize,
     column: usize,
 }
 
-/// Get the name of the function being defined
-fn get_function_name(func_node: &Node, source: &str) -> Option<String> {
-    for i in 0..func_node.child_count() {
-        if let Some(child) = func_node.child(i) {
-            if let Some(name) = find_name_in_declarator(&child, source) {
-                return Some(name);
+/// The `function_declarator` that declares the function a definition
+/// defines: the one whose own declarator is the function's name. A pointer
+/// or parentheses may come between (`char *f(...)`, `int (*f(int))(int)`,
+/// whose outer list is the returned pointer's). `None` when a function
+/// declarator is applied directly to another: no C declaration is a
+/// function returning a function, so that is a parse that recovered from
+/// something else -- a run of file-scope function-pointer declarations a
+/// macro prefix and suffix the parser could not read, swallowed into the
+/// definition that follows them -- and none of its parameter lists is the
+/// definition's.
+fn own_function_declarator<'t>(func: &Node<'t>) -> Option<Node<'t>> {
+    let mut declarator = func.child_by_field_name("declarator")?;
+    loop {
+        match declarator.kind() {
+            "function_declarator" => {
+                let mut inner = declarator.child_by_field_name("declarator")?;
+                while inner.kind() == "parenthesized_declarator"
+                    || inner.kind() == "attributed_declarator"
+                {
+                    inner = declarator_utils::inner_declarator(&inner)?;
+                }
+                match inner.kind() {
+                    "identifier" => return Some(declarator),
+                    "function_declarator" => return None,
+                    _ => declarator = inner,
+                }
             }
+            "pointer_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+                declarator = declarator_utils::inner_declarator(&declarator)?;
+            }
+            _ => return None,
         }
     }
-    None
 }
 
-fn find_name_in_declarator(node: &Node, source: &str) -> Option<String> {
-    if node.kind() == "function_declarator" {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if child.kind() == "identifier" {
-                    return Some(ast_utils::get_node_text(&child, source).to_string());
-                }
-                if child.kind() == "pointer_declarator" {
-                    if let Some(name) = find_name_in_declarator(&child, source) {
-                        return Some(name);
-                    }
-                }
-            }
-        }
-    } else if node.kind() == "pointer_declarator" {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if let Some(name) = find_name_in_declarator(&child, source) {
-                    return Some(name);
-                }
-            }
-        }
+/// The function's name, when its declarator is one [`own_function_declarator`]
+/// reads.
+fn function_name<'s>(function_declarator: &Node, source: &'s str) -> Option<&'s str> {
+    let mut inner = function_declarator.child_by_field_name("declarator")?;
+    while inner.kind() != "identifier" {
+        inner = declarator_utils::inner_declarator(&inner)?;
     }
-    None
+    Some(ast_utils::get_node_text(&inner, source))
 }
 
-/// The non-`const` pointer parameters of a function definition whose body
-/// never changes what they point to, directly or through a local alias.
-fn unmodified_pointer_params(
-    func_node: &Node,
-    source: &str,
-    macros: &HashMap<String, FunctionMacro>,
-) -> Vec<Param> {
-    // Skip main() — its signature (int argc, char *argv[]) is mandated by the C standard;
-    // requiring const on argv is incorrect and generates FPs on every Juliet test file.
-    if get_function_name(func_node, source).as_deref() == Some("main") {
+/// The parameters of a function definition DCL13-C asks about: named,
+/// pointers to data, and not already pointers to `const`.
+fn candidate_params(func: &Node, source: &str, function_typedefs: &HashSet<String>) -> Vec<Param> {
+    let Some(declarator) = own_function_declarator(func) else {
+        return Vec::new();
+    };
+    // main()'s signature (int argc, char *argv[]) is mandated by the C
+    // standard; requiring const on argv is incorrect.
+    if function_name(&declarator, source) == Some("main") {
         return Vec::new();
     }
-    let body = find_compound_statement(func_node);
-    extract_function_parameters(func_node, source)
-        .into_iter()
-        .filter(|p| p.is_pointer && !p.is_const)
-        .filter(|p| match body {
-            Some(body_node) => {
-                !is_pointer_param_modified(&body_node, &p.name, source, macros)
-                    && !collect_pointer_aliases(&body_node, &p.name, source)
-                        .iter()
-                        .any(|alias| is_pointer_param_modified(&body_node, alias, source, macros))
-            }
-            None => true,
-        })
+    let Some(list) = declarator.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = list.walk();
+    let params: Vec<Node> = list
+        .named_children(&mut cursor)
+        .filter(|p| p.kind() == "parameter_declaration")
+        .collect();
+    params
+        .iter()
+        .filter_map(|p| candidate_param(p, source, function_typedefs))
         .collect()
 }
 
-/// The named parameters of `param_list`.
-fn params_of_list(param_list: &Node, source: &str) -> Vec<Param> {
-    (0..param_list.child_count())
-        .filter_map(|i| param_list.child(i))
-        .filter(|param| param.kind() == "parameter_declaration")
-        .filter_map(|param| analyze_parameter(&param, source))
-        .map(|(name, is_const, is_pointer, line, column)| Param {
-            name,
-            is_const,
-            is_pointer,
-            line,
-            column,
-        })
-        .collect()
-}
-
-/// Find parameter_list in a function declarator
-fn find_parameter_list<'a>(declarator: &Node<'a>) -> Option<Node<'a>> {
-    for i in 0..declarator.child_count() {
-        if let Some(child) = declarator.child(i) {
-            if child.kind() == "parameter_list" {
-                return Some(child);
-            }
-            // Recursively search in nested declarators
-            if let Some(found) = find_parameter_list(&child) {
-                return Some(found);
-            }
-        }
+/// One `parameter_declaration` as a [`Param`], when it is a non-`const`
+/// pointer to data. A pointer to a function, spelled out
+/// (`void (*cb)(int)`) or through a typedef of a function type
+/// (`cb_t *cb`), is not one: a function cannot be `const`-qualified. A
+/// parameter whose type is a typedef this file defines as a pointer to
+/// non-`const` data (`typedef char *str;`, `str s`) is one.
+fn candidate_param(
+    param: &Node,
+    source: &str,
+    function_typedefs: &HashSet<String>,
+) -> Option<Param> {
+    let declarator = param.child_by_field_name("declarator")?;
+    let mut cursor = param.walk();
+    let qualified_const = param
+        .children(&mut cursor)
+        .any(|c| c.kind() == "type_qualifier" && ast_utils::get_node_text(&c, source) == "const");
+    if qualified_const {
+        return None;
     }
-    None
+    let type_name = param
+        .child_by_field_name("type")
+        .filter(|t| t.kind() == "type_identifier")
+        .map(|t| ast_utils::get_node_text(&t, source));
+    let ident = match declarator.kind() {
+        "pointer_declarator" | "array_declarator" => {
+            if declarator_utils::is_function_declarator(&declarator) {
+                return None;
+            }
+            if let Some(name) = type_name {
+                if names_function_type(param, name, source, function_typedefs) {
+                    return None;
+                }
+            }
+            declared_identifier(&declarator)?
+        }
+        "identifier" => {
+            let name = type_name?;
+            if !names_pointer_to_data(param, name, source) {
+                return None;
+            }
+            declarator
+        }
+        _ => return None,
+    };
+    let name = ast_utils::get_node_text(&ident, source).to_string();
+    let pos = declarator.start_position();
+    Some(Param {
+        name,
+        key: declarator.id(),
+        line: pos.row + 1,
+        column: pos.column + 1,
+    })
+}
+
+/// Whether `decl` lies outside every function definition.
+fn at_file_scope(decl: &Node) -> bool {
+    !std::iter::successors(decl.parent(), Node::parent).any(|n| n.kind() == "function_definition")
+}
+
+/// The parameter `name` of a function definition that encloses another
+/// definition holding `ident`, innermost first, as its
+/// `(parameter_declaration, declarator)`. A loop macro such as
+/// `list_for_each(s) { … }` parses as a definition nested in the body, and
+/// the resolver looks for parameters in the innermost definition only, so
+/// the outer function's parameters read inside the loop would otherwise
+/// resolve to nothing. In C's scope order they come before any file-scope
+/// declaration of the name, and after every block declaration between, which
+/// the resolver has already found.
+fn enclosing_parameter<'t>(
+    ident: &Node<'t>,
+    name: &str,
+    source: &str,
+) -> Option<(Node<'t>, Node<'t>)> {
+    std::iter::successors(ident.parent(), Node::parent)
+        .filter(|n| n.kind() == "function_definition")
+        .skip(1)
+        .find_map(|func| {
+            let list = own_function_declarator(&func)?.child_by_field_name("parameters")?;
+            let mut cursor = list.walk();
+            let found = list
+                .named_children(&mut cursor)
+                .filter(|p| p.kind() == "parameter_declaration")
+                .find_map(|p| {
+                    let declarator = p.child_by_field_name("declarator")?;
+                    let ident = declared_identifier(&declarator)?;
+                    (ast_utils::get_node_text(&ident, source) == name).then_some((p, declarator))
+                });
+            found
+        })
+}
+
+/// The identifier a declarator chain declares.
+fn declared_identifier<'t>(declarator: &Node<'t>) -> Option<Node<'t>> {
+    let mut cur = *declarator;
+    loop {
+        if cur.kind() == "identifier" {
+            return Some(cur);
+        }
+        cur = declarator_utils::inner_declarator(&cur)?;
+    }
+}
+
+/// Whether `name`, the type of `param`, is a typedef of a function type:
+/// the typedef of this file in scope there when there is one (ADR-0006),
+/// else one the project declares.
+fn names_function_type(
+    param: &Node,
+    name: &str,
+    source: &str,
+    function_typedefs: &HashSet<String>,
+) -> bool {
+    match typedef_shape_in_scope(param, name, source) {
+        Some(shape) => shape.is_function && !shape.is_pointer,
+        None => function_typedefs.contains(name),
+    }
+}
+
+/// Whether `name`, the type of `param`, is a typedef this file defines in
+/// scope there as a pointer to non-`const` data. A typedef only a header
+/// defines is not read: a platform's opaque handle types (`HANDLE`, a
+/// `va_list` that is a `char *`) are pointers no `const` on the parameter
+/// can reach.
+fn names_pointer_to_data(param: &Node, name: &str, source: &str) -> bool {
+    if name == "va_list" {
+        return false;
+    }
+    let Some(definition) = ast_utils::typedef_definition_in_scope(param, name, source) else {
+        return false;
+    };
+    declarator_utils::pointer_typedef_names_in(&definition, source)
+        .iter()
+        .any(|n| n == name)
+}
+
+/// The shape of the declarator by which the typedef of this file in scope
+/// at `node` defines `name`.
+fn typedef_shape_in_scope(node: &Node, name: &str, source: &str) -> Option<TypedefShape> {
+    let definition = ast_utils::typedef_definition_in_scope(node, name, source)?;
+    declarator_utils::typedef_declarators(&definition)
+        .iter()
+        .map(|d| TypedefShape::of(d, source))
+        .find(|shape| shape.name.as_deref() == Some(name))
 }
 
 /// Functions known to NOT modify their pointer arguments.
@@ -209,8 +414,11 @@ fn find_parameter_list<'a>(declarator: &Node<'a>) -> Option<Node<'a>> {
 /// we conservatively assume the function may modify the pointed-to data.
 const READ_ONLY_FUNCTIONS: &[&str] = &[
     // C stdio - output (read format string and args)
-    "printf", "fprintf", "vprintf", "vfprintf", "wprintf", "fwprintf", "puts", "fputs", "putchar",
-    "fputc", "putc", // C stdio - file ops (don't modify pointer args)
+    // The printf family's `...` arguments depend on the format: see
+    // `printf_argument_read`.
+    // `vfprintf`'s stream is written: see `STREAM_FIRST_ARG_FUNCTIONS`.
+    "vprintf", "puts", "fputs", "putchar", "fputc",
+    "putc", // C stdio - file ops (don't modify pointer args)
     "ftell", "feof", "ferror", "fopen", // C string - read-only
     "strlen", "strcmp", "strncmp", "strchr", "strrchr", "strstr", "strpbrk", "strspn", "strcspn",
     "strerror", // C wide string - read-only
@@ -226,17 +434,30 @@ const READ_ONLY_FUNCTIONS: &[&str] = &[
     "abs", "labs", "llabs", "fabs", "sqrt", "pow", "ceil", "floor", "log", "log10", "exp", "sin",
     "cos", "tan", // C assert / control flow
     "assert", "exit", "abort", "_exit", "_Exit", // POSIX - read-only for pointer args
-    "write", "open", "close", "perror", "access", "stat", "lstat",
+    "write", "open", "close", "perror", "access",
+];
+
+/// Library functions that read their first argument and write through
+/// another: `stat(path, &st)` fills `st`.
+const READS_FIRST_ARG_ONLY: &[&str] = &["stat", "lstat"];
+
+/// Library functions that write to the stream their first argument names
+/// and read every other argument: the `FILE` object holds the stream's
+/// position, buffer and error state, which output changes.
+const STREAM_FIRST_ARG_FUNCTIONS: &[&str] = &["vfprintf", "vfwprintf"];
+
+/// Library functions that read their first argument and return a pointer
+/// into it, without `const`: `char *e = strchr(s, ':'); *e = 0;` writes
+/// what `s` points to.
+const RETURNS_INTO_FIRST_ARG: &[&str] = &[
+    "strchr", "strrchr", "strstr", "strpbrk", "memchr", "wcschr", "wcsrchr", "wcsstr",
 ];
 
 /// Functions whose first argument is a write destination. Passing
-/// `param->field`/`param[i]` (not just bare `param`) as that argument still
-/// writes through memory `param` points to, even though the general
-/// argument-derivation check (`arg_is_param`) intentionally treats
-/// `param->field` as "by value, doesn't modify param" for everything else
-/// (an earlier fix: hostap's `os_memcpy(pasn->own_addr, addr, ETH_ALEN)`, where
-/// `own_addr` is a fixed-size array field, decays to a pointer into `pasn`'s
-/// own memory).
+/// `param->field` as that argument writes memory `param` points to when the
+/// member is an array (hostap's `os_memcpy(pasn->own_addr, addr,
+/// ETH_ALEN)`); the member's type is not always known, so here any member
+/// or element of the pointee counts.
 const WRITE_DEST_FIRST_ARG_FUNCTIONS: &[&str] = &[
     "memcpy",
     "os_memcpy",
@@ -249,587 +470,1831 @@ const WRITE_DEST_FIRST_ARG_FUNCTIONS: &[&str] = &[
     "strncpy",
 ];
 
-/// Does `call_node` invoke a known write-destination function
-/// (`WRITE_DEST_FIRST_ARG_FUNCTIONS`) with an expression derived from
-/// `param_name` (`param`, `param->field`, `param[i]`, `param + K`, ...) as
-/// its first argument?
-fn call_writes_into_param_field(call_node: &Node, param_name: &str, source: &str) -> bool {
-    let Some(func) = call_node.child_by_field_name("function") else {
-        return false;
-    };
-    let func_name = ast_utils::get_node_text(&func, source);
-    if !WRITE_DEST_FIRST_ARG_FUNCTIONS.contains(&func_name) {
-        return false;
-    }
-    let Some(args) = call_node.child_by_field_name("arguments") else {
-        return false;
-    };
-    let Some(first_arg) = (0..args.child_count())
-        .filter_map(|i| args.child(i))
-        .find(|c| !matches!(c.kind(), "," | "(" | ")"))
-    else {
-        return false;
-    };
-    arg_is_param(&first_arg, param_name, source)
-        || expr_derives_from_param(&first_arg, param_name, source)
-        || arg_is_param_pointer_offset(&first_arg, param_name, source)
+/// What one function body reads with: the text, the file's declarations
+/// and types, and the project's function-like macros.
+struct Reader<'r, 't> {
+    source: &'r str,
+    declarations: &'r ScopeDeclarations<'t>,
+    types: Option<&'r Rc<FileTypes>>,
+    /// The file's type environment over its indexed tree, built when an
+    /// expression is first typed.
+    type_env: &'r OnceCell<Option<TypeEnv<'r>>>,
+    macros: &'r HashMap<String, FunctionMacro>,
+    /// Each function's parameters declared pointer to const, by the
+    /// prototype any scanned file or resolved header gives.
+    const_pointee_params: &'r HashMap<String, ConstPointeeParams>,
+    /// The file's translation unit root.
+    file_root: Node<'t>,
+    /// The same for the prototypes this file itself gives anywhere, its
+    /// `static` functions included, read once when a call first needs
+    /// them: the project's table leaves out another file's statics.
+    file_const_pointee_params: &'r OnceCell<HashMap<String, Vec<usize>>>,
+    /// The file's own `#define`s of a pointer-to-const type, for a
+    /// prototype in scope that spells its parameter's type through one.
+    file_type_macros: &'r OnceCell<HashSet<String>>,
+    /// Every definition of every function-like macro, variadic ones
+    /// included.
+    arms: &'r HashMap<String, Vec<macro_expand::ProjectMacroArm>>,
+    /// Names only headers from outside the project define as macros.
+    implementation_macros: &'r HashSet<String>,
+    /// The object-like macros a printf format may be spelled through.
+    format_macros: &'r FormatMacros<'r, 't>,
+    /// This file's own function-like macro definitions, variadic ones
+    /// included, read once when a call first needs them: a `.c` file's
+    /// macros are not in the project's table.
+    file_arms: &'r OnceCell<HashMap<String, Vec<macro_expand::MacroArm>>>,
+    /// What each macro's replacement list may write of the caller's names.
+    macro_writes: &'r MacroFreeWrites,
+    /// Each identifier occurrence resolved so far, by node id.
+    keys: RefCell<HashMap<usize, Option<Resolved>>>,
+    /// Whether each expression typed so far is a pointer or an array, by
+    /// node id: typing a member reads the record's definitions anew.
+    shapes: RefCell<HashMap<usize, Option<Shape>>>,
 }
 
-/// Check if a pointer parameter is modified in the function body
-fn is_pointer_param_modified(
-    body: &Node,
-    param_name: &str,
-    source: &str,
-    macros: &HashMap<String, FunctionMacro>,
-) -> bool {
-    query::find_first_descendant(*body, |node| {
-        // Check if this is an assignment where LHS writes through param
-        if node.kind() == "assignment_expression" {
-            if let Some(left) = node.child_by_field_name("left") {
-                if is_write_through_param(&left, param_name, source) {
-                    return true;
+/// Whether an expression's type is a pointer or an array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Pointer,
+    Array,
+    Other,
+}
+
+/// What an identifier occurrence resolves to.
+#[derive(Clone, Copy)]
+struct Resolved {
+    /// The declarator node id: one per declared object.
+    key: usize,
+    /// Declared in the function: a parameter, or a block-scope object
+    /// without `static` or `extern`. Its value ends with the call.
+    automatic: bool,
+    /// A block-scope array or record object (not a parameter, which is a
+    /// pointer whatever its declarator says): storage of this call.
+    aggregate: bool,
+    /// Its type can hold a pointer to the parameter's pointee as written:
+    /// a pointer to non-`const`, an array, a record, or a type name. A
+    /// pointer to `const` or an arithmetic object cannot.
+    holds_pointer: bool,
+}
+
+/// Where an assignment's right-hand side goes.
+enum Target {
+    /// Into an automatic object of this call (a local pointer, or an
+    /// element or member of a local array or record).
+    Local(usize),
+    /// Somewhere that outlives the call, as a pointer to non-`const`.
+    Escapes,
+    /// Nowhere a pointer to the pointee can be kept.
+    Nowhere,
+}
+
+impl<'t> Reader<'_, 't> {
+    fn text(&self, node: &Node) -> &str {
+        ast_utils::get_node_text(node, self.source)
+    }
+
+    fn resolve(&self, ident: &Node<'t>) -> Option<Resolved> {
+        if let Some(known) = self.keys.borrow().get(&ident.id()) {
+            return *known;
+        }
+        let resolved = self.resolve_name_at(ident, self.text(ident));
+        self.keys.borrow_mut().insert(ident.id(), resolved);
+        resolved
+    }
+
+    /// The object `name` names where `at` is, by declaration.
+    fn resolve_name_at(&self, at: &Node<'t>, name: &str) -> Option<Resolved> {
+        let found = self
+            .declarations
+            .resolve_identifier_declarator(at, name, self.source);
+        match found {
+            Some((decl, _)) if !at_file_scope(&decl) => found,
+            _ => enclosing_parameter(at, name, self.source).or(found),
+        }
+        .map(|(decl, declarator)| self.describe(&decl, &declarator))
+    }
+
+    fn describe(&self, decl: &Node<'t>, declarator: &Node<'t>) -> Resolved {
+        let parameter = decl.kind() == "parameter_declaration";
+        let block_scope = decl.kind() == "declaration"
+            && std::iter::successors(decl.parent(), Node::parent)
+                .any(|n| n.kind() == "compound_statement")
+            && !{
+                let mut cursor = decl.walk();
+                let static_or_extern = decl.children(&mut cursor).any(|c| {
+                    c.kind() == "storage_class_specifier"
+                        && matches!(self.text(&c), "static" | "extern")
+                });
+                static_or_extern
+            };
+        // A record only when it is declared as one: `struct s **pp` is a
+        // pointer, and `*pp` is memory it points to.
+        let aggregate = block_scope
+            && (declarator.kind() == "array_declarator"
+                || (!matches!(
+                    declarator.kind(),
+                    "pointer_declarator" | "function_declarator"
+                ) && decl
+                    .child_by_field_name("type")
+                    .is_some_and(|t| matches!(t.kind(), "struct_specifier" | "union_specifier"))));
+        let holds_pointer = !self.points_to_const(decl, declarator)
+            && match declarator.kind() {
+                "pointer_declarator" | "array_declarator" => true,
+                _ => decl.child_by_field_name("type").is_some_and(|t| {
+                    !matches!(t.kind(), "primitive_type" | "sized_type_specifier")
+                }),
+            };
+        Resolved {
+            key: declarator.id(),
+            automatic: parameter || block_scope,
+            aggregate,
+            holds_pointer,
+        }
+    }
+
+    /// Whether the declaration declares `declarator` a pointer to `const`
+    /// (`const char *q`, `const T *const q`): `const` among its specifiers
+    /// and one level of pointer.
+    fn points_to_const(&self, decl: &Node, declarator: &Node) -> bool {
+        let mut cursor = decl.walk();
+        let const_specifier = decl
+            .children(&mut cursor)
+            .any(|c| c.kind() == "type_qualifier" && self.text(&c) == "const");
+        const_specifier
+            && matches!(
+                declarator.kind(),
+                "pointer_declarator" | "abstract_pointer_declarator"
+            )
+            && declarator_utils::inner_declarator(declarator)
+                .is_none_or(|inner| !inner.kind().ends_with("pointer_declarator"))
+    }
+
+    fn type_is_pointer(&self, expr: &Node) -> bool {
+        self.shape(expr) == Some(Shape::Pointer)
+    }
+
+    fn type_is_array(&self, expr: &Node) -> bool {
+        self.shape(expr) == Some(Shape::Array)
+    }
+
+    /// Whether `expr`'s type is a pointer or an array, typed once per node.
+    fn shape(&self, expr: &Node) -> Option<Shape> {
+        if let Some(known) = self.shapes.borrow().get(&expr.id()) {
+            return *known;
+        }
+        let shape = self
+            .type_env
+            .get_or_init(|| self.types.map(|t| t.env().in_tree(self.file_root)))
+            .as_ref()
+            .and_then(|env| expr_type::expr_type(expr, self.source, env))
+            .map(|t| match t {
+                CType::Pointer(_) => Shape::Pointer,
+                CType::Array(_) => Shape::Array,
+                _ => Shape::Other,
+            });
+        self.shapes.borrow_mut().insert(expr.id(), shape);
+        shape
+    }
+
+    /// The identifiers whose value `expr`'s value may be, or point into
+    /// what they point to: `p`, `(T *)p`, `p + n`, `c ? p : q`, `&p->m`,
+    /// `&p[i]`, `p->arr` for an array member, a local array or record
+    /// holding `p` (`v`, `v[0]`, `x.m`), and an initializer list or
+    /// compound literal of any of these.
+    fn roots(&self, expr: &Node<'t>, out: &mut Vec<Node<'t>>) {
+        match expr.kind() {
+            "identifier" => out.push(*expr),
+            "parenthesized_expression" => {
+                if let Some(inner) = expr.named_child(0) {
+                    self.roots(&inner, out);
                 }
-                // `container->field = param;` (or any expression derived
-                // from param) — the parameter's identity escapes into a
-                // struct field for later use elsewhere (an earlier fix's own
-                // example: ringbuffer.c ptrBuffer). Any such store is
-                // sufficient evidence the parameter is potentially
-                // modified; further uses of the field are not traced.
-                if let Some(right) = node.child_by_field_name("right") {
-                    if param_stored_into_field(&left, &right, param_name, source) {
-                        return true;
+            }
+            "cast_expression" => {
+                if let Some(value) = expr.child_by_field_name("value") {
+                    self.roots(&value, out);
+                }
+            }
+            // `p + n`, `n + p` and `p - n` point into what `p` does; `p - q`
+            // of two pointers is a number.
+            "binary_expression" => {
+                let operator = expr
+                    .child_by_field_name("operator")
+                    .map(|op| self.text(&op))
+                    .unwrap_or_default();
+                let (Some(left), Some(right)) = (
+                    expr.child_by_field_name("left"),
+                    expr.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                match operator {
+                    "+" => {
+                        self.roots(&left, out);
+                        self.roots(&right, out);
+                    }
+                    "-" => {
+                        let mut subtrahend = Vec::new();
+                        self.roots(&right, &mut subtrahend);
+                        if subtrahend.is_empty() {
+                            self.roots(&left, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "conditional_expression" => {
+                for field in ["consequence", "alternative"] {
+                    if let Some(side) = expr.child_by_field_name(field) {
+                        self.roots(&side, out);
                     }
                 }
             }
-        }
-
-        // Check for increment/decrement through param (e.g., (*p)++, p->field++)
-        if node.kind() == "update_expression" {
-            if let Some(argument) = node.child_by_field_name("argument") {
-                if is_write_through_param(&argument, param_name, source) {
-                    return true;
+            "comma_expression" => {
+                if let Some(right) = expr.child_by_field_name("right") {
+                    self.roots(&right, out);
                 }
             }
+            "assignment_expression" => {
+                if let Some(right) = expr.child_by_field_name("right") {
+                    self.roots(&right, out);
+                }
+            }
+            "update_expression" => {
+                if let Some(argument) = expr.child_by_field_name("argument") {
+                    self.roots(&argument, out);
+                }
+            }
+            "pointer_expression" => {
+                let Some(argument) = expr.child_by_field_name("argument") else {
+                    return;
+                };
+                let address = expr
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(&op) == "&");
+                if address {
+                    self.object_roots(&argument, out);
+                } else if self.local_aggregate(&argument) || self.type_is_array(expr) {
+                    self.object_roots(expr, out);
+                }
+            }
+            "subscript_expression" => {
+                let base = expr.child_by_field_name("argument");
+                if base.is_some_and(|b| self.local_aggregate(&b)) || self.type_is_array(expr) {
+                    self.object_roots(expr, out);
+                }
+            }
+            "field_expression" if self.type_is_array(expr) || self.member_of_local(expr) => {
+                self.object_roots(expr, out);
+            }
+            "initializer_list" | "compound_literal_expression" | "initializer_pair" => {
+                let mut cursor = expr.walk();
+                for child in expr.named_children(&mut cursor) {
+                    self.roots(&child, out);
+                }
+            }
+            "call_expression" => {
+                let into_first = expr
+                    .child_by_field_name("function")
+                    .is_some_and(|f| RETURNS_INTO_FIRST_ARG.contains(&self.text(&f)));
+                if into_first {
+                    if let Some(first) = expr
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                    {
+                        self.roots(&first, out);
+                    }
+                }
+            }
+            _ => {}
         }
+    }
 
-        // Check if param is passed to a function that may modify it
-        if node.kind() == "call_expression"
-            && (is_param_passed_to_modifying_call(&node, param_name, source)
-                || call_writes_into_param_field(&node, param_name, source)
-                || macro_writes_param_lvalue(&node, param_name, source, macros))
+    /// The identifiers the object `lvalue` designates lies in, as
+    /// [`Self::roots`] names them: `p` for `*p`, `p->m`, `p[i]` and members
+    /// and elements of those; `x` for a local `x`, `x.m` or `x[i]`.
+    fn object_roots(&self, lvalue: &Node<'t>, out: &mut Vec<Node<'t>>) {
+        match lvalue.kind() {
+            "identifier" => out.push(*lvalue),
+            "parenthesized_expression" => {
+                if let Some(inner) = lvalue.named_child(0) {
+                    self.object_roots(&inner, out);
+                }
+            }
+            "pointer_expression" => {
+                if let Some(argument) = lvalue.child_by_field_name("argument") {
+                    if self.local_aggregate(&argument) {
+                        self.object_roots(&argument, out);
+                    } else {
+                        self.roots(&argument, out);
+                    }
+                }
+            }
+            "field_expression" => {
+                let Some(argument) = lvalue.child_by_field_name("argument") else {
+                    return;
+                };
+                let arrow = lvalue
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(&op) == "->");
+                if arrow {
+                    self.roots(&argument, out);
+                } else {
+                    self.object_roots(&argument, out);
+                }
+            }
+            "subscript_expression" => {
+                let Some(argument) = lvalue.child_by_field_name("argument") else {
+                    return;
+                };
+                if self.local_aggregate(&argument) {
+                    self.object_roots(&argument, out);
+                } else {
+                    self.roots(&argument, out);
+                    // `&p->a[i]` is in `*p` when `a` is an array member;
+                    // through a member known to be a pointer it is memory
+                    // `*p` only points to.
+                    if argument.kind() == "field_expression" && !self.type_is_pointer(&argument) {
+                        self.object_roots(&argument, out);
+                    }
+                }
+            }
+            "compound_literal_expression" => self.roots(lvalue, out),
+            _ => {}
+        }
+    }
+
+    /// Whether `expr` designates a block-scope array or record object of
+    /// this call, or a member or element of one, so that its elements are
+    /// this call's storage and not memory a pointer reaches.
+    fn local_aggregate(&self, expr: &Node<'t>) -> bool {
+        match expr.kind() {
+            "identifier" => self.resolve(expr).is_some_and(|r| r.aggregate),
+            "parenthesized_expression" => expr
+                .named_child(0)
+                .is_some_and(|e| self.local_aggregate(&e)),
+            "field_expression" => {
+                let dot = expr
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(&op) == ".");
+                dot && expr
+                    .child_by_field_name("argument")
+                    .is_some_and(|a| self.local_aggregate(&a))
+            }
+            "subscript_expression" => expr
+                .child_by_field_name("argument")
+                .is_some_and(|a| self.local_aggregate(&a)),
+            _ => false,
+        }
+    }
+
+    /// `x.m` (or `x.a.m`, `x[i].m`) of a local array or record `x`.
+    fn member_of_local(&self, field: &Node<'t>) -> bool {
+        let dot = field
+            .child_by_field_name("operator")
+            .is_some_and(|op| self.text(&op) == ".");
+        dot && field
+            .child_by_field_name("argument")
+            .is_some_and(|a| self.local_aggregate(&a))
+    }
+
+    /// The pointers through which writing `lvalue` writes: `p` for `*p`,
+    /// `p->m`, `p[i]`, `p->a[i]` and `p->s.m`. A local object, or a member or
+    /// element of a local array or record, is this call's storage: writing
+    /// it writes through nothing.
+    fn written_through(&self, lvalue: &Node<'t>, out: &mut Vec<Node<'t>>) {
+        match lvalue.kind() {
+            "parenthesized_expression" => {
+                if let Some(inner) = lvalue.named_child(0) {
+                    self.written_through(&inner, out);
+                }
+            }
+            "pointer_expression" => {
+                if let Some(argument) = lvalue.child_by_field_name("argument") {
+                    if self.local_aggregate(&argument) {
+                        self.written_through(&argument, out);
+                    } else {
+                        self.roots(&argument, out);
+                    }
+                }
+            }
+            "field_expression" | "subscript_expression" if !self.local_aggregate(lvalue) => {
+                self.object_roots(lvalue, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Where storing into `lvalue` puts the stored value.
+    fn target(&self, lvalue: &Node<'t>) -> Target {
+        match lvalue.kind() {
+            "parenthesized_expression" => match lvalue.named_child(0) {
+                Some(inner) => self.target(&inner),
+                None => Target::Nowhere,
+            },
+            "identifier" => match self.resolve(lvalue) {
+                Some(r) if r.automatic && r.holds_pointer => Target::Local(r.key),
+                Some(r) if r.automatic || !r.holds_pointer => Target::Nowhere,
+                _ => Target::Escapes,
+            },
+            "field_expression" | "subscript_expression" => {
+                if self.local_aggregate(lvalue) {
+                    let mut bottom = Vec::new();
+                    self.object_roots(lvalue, &mut bottom);
+                    match bottom.first().and_then(|b| self.resolve(b)) {
+                        Some(r) => Target::Local(r.key),
+                        None => Target::Nowhere,
+                    }
+                } else {
+                    Target::Escapes
+                }
+            }
+            _ => Target::Escapes,
+        }
+    }
+
+    /// Whether the callee `function` declares its parameter `index` a
+    /// pointer to `const`, by the declaration of it this file has in scope:
+    /// passing a pointer there writes nothing.
+    fn callee_reads_only(&self, function: &Node<'t>, index: usize) -> bool {
+        if function.kind() != "identifier" {
+            return false;
+        }
+        let name = self.text(function);
+        if let Some(read) = self.standard_printf_argument_read(function, name, index) {
+            return read;
+        }
+        self.callee_named_reads_only(function, name, index)
+    }
+
+    /// [`printf_argument_read`] for a call of `function` that is the
+    /// library's printf-family function: not the file's or project's macro
+    /// of that name, nor a local object spelled like it (ADR-0006).
+    fn standard_printf_argument_read(
+        &self,
+        function: &Node<'t>,
+        name: &str,
+        index: usize,
+    ) -> Option<bool> {
+        if !PRINTF_FAMILY.iter().any(|(n, _)| *n == name) {
+            return None;
+        }
+        if self.names_a_macro(name) {
+            let file_arms = self
+                .file_arms
+                .get_or_init(|| macro_expand::collect_function_macro_arms(self.source));
+            if !printf_macro_is_the_implementation(
+                name,
+                self.macros,
+                self.arms,
+                file_arms,
+                self.implementation_macros,
+            ) {
+                return None;
+            }
+        }
+        if let Some((_, declarator)) =
+            self.declarations
+                .resolve_identifier_declarator(function, name, self.source)
+        {
+            function_declarator_of(declarator)?;
+        }
+        let args = function.parent()?.child_by_field_name("arguments")?;
+        let &(_, format_at) = PRINTF_FAMILY.iter().find(|(n, _)| *n == name)?;
+        if index > format_at {
+            let format = args.named_child(format_at)?;
+            if format.kind() == "identifier" && self.format_strings(&format).is_none() {
+                return Some(false);
+            }
+        }
+        printf_argument_read(name, &args, index, self.source, self.format_macros)
+    }
+
+    /// The macro tables a replacement list is read against.
+    fn macro_tables<'s>(
+        &'s self,
+        file_arms: &'s HashMap<String, Vec<macro_expand::MacroArm>>,
+    ) -> MacroTables<'s> {
+        MacroTables {
+            macros: self.macros,
+            arms: self.arms,
+            file_arms,
+            implementation_macros: self.implementation_macros,
+            format_macros: self.format_macros,
+        }
+    }
+
+    /// Whether `name` is a function-like macro the file or the project
+    /// defines.
+    fn names_a_macro(&self, name: &str) -> bool {
+        self.macros.contains_key(name)
+            || self.arms.contains_key(name)
+            || self
+                .file_arms
+                .get_or_init(|| macro_expand::collect_function_macro_arms(self.source))
+                .contains_key(name)
+    }
+
+    /// Whether the call of the macro `name` whose callee is `at` passes, as
+    /// its argument `format`, a printf format whose `...` argument `slot`
+    /// is only read ([`ArmUses::formats`]); false where `at` calls another
+    /// name, whose arguments are not this call's.
+    fn call_site_format_reads(
+        &self,
+        at: &Node<'t>,
+        name: &str,
+        format: usize,
+        slot: usize,
+    ) -> bool {
+        if at.kind() != "identifier" || self.text(at) != name {
+            return false;
+        }
+        let Some(format) = at
+            .parent()
+            .filter(|c| c.kind() == "call_expression")
+            .and_then(|c| c.child_by_field_name("arguments"))
+            .and_then(|args| args.named_child(format))
+        else {
+            return false;
+        };
+        self.format_strings(&format)
+            .is_some_and(|formats| formats.iter().all(|f| printf_slot_read(f, slot)))
+    }
+
+    /// [`FormatMacros::strings`] for a format in the file, except that an
+    /// identifier the file declares, a local or a parameter spelled like
+    /// some macro, is an object and no literal (ADR-0006).
+    fn format_strings(&self, format: &Node<'t>) -> Option<Vec<String>> {
+        if format.kind() == "identifier"
+            && self
+                .declarations
+                .resolve_identifier_declarator(format, self.text(format), self.source)
+                .is_some()
+        {
+            return None;
+        }
+        self.format_macros.strings(format, self.source)
+    }
+
+    /// [`Self::callee_reads_only`] for the function `name` names where `at`
+    /// is.
+    fn callee_named_reads_only(&self, at: &Node<'t>, name: &str, index: usize) -> bool {
+        // Their standard prototypes take every argument after the
+        // destination as a source to read (`const void *`, `const char *`).
+        if READ_ONLY_FUNCTIONS.contains(&name)
+            || (index > 0 && WRITE_DEST_FIRST_ARG_FUNCTIONS.contains(&name))
+            || (index == 0 && READS_FIRST_ARG_ONLY.contains(&name))
+            || (index > 0 && STREAM_FIRST_ARG_FUNCTIONS.contains(&name))
         {
             return true;
         }
+        // A function-like macro reads its argument only when every
+        // definition hands that parameter, whole, only to callees that read
+        // only, and does nothing else with it but read, and so does the
+        // function of that name where one is declared: the remedy is one
+        // `const` that every build compiles with, so a write in any of them
+        // wins.
+        if self.names_a_macro(name) {
+            let file_arms = self
+                .file_arms
+                .get_or_init(|| macro_expand::collect_function_macro_arms(self.source));
+            let every_definition_reads = self
+                .macro_writes
+                .param_passed_to(name, index, &self.macro_tables(file_arms))
+                .iter()
+                .all(|found| {
+                    found.as_ref().is_some_and(|found| {
+                        found.passed.iter().all(|(callee, j)| {
+                            callee != name && self.callee_named_reads_only(at, callee, *j)
+                        }) && found.formats.iter().all(|&(format, slot)| {
+                            self.call_site_format_reads(at, name, format, slot)
+                        })
+                    })
+                });
+            return every_definition_reads
+                && self
+                    .function_named_reads_only(at, name, index)
+                    .unwrap_or(true);
+        }
+        self.function_named_reads_only(at, name, index)
+            .unwrap_or(false)
+    }
 
-        false
-    })
-    .is_some()
-}
-
-/// An element/field/deref lvalue of `param` (`param[i]`, `param->f`,
-/// `*param`) handed to a function-like macro whose body assigns that
-/// parameter is a write to what `param` points at.
-///
-/// This is the one call shape [`is_param_passed_to_modifying_call`] rightly
-/// ignores for a real function -- `f(st[0])` passes a *value*, so `f` cannot
-/// touch `st` -- but a macro substitutes the argument text, so
-/// `CHACHA20_QUARTERROUND(st[0], st[4], st[8], st[12])` expanding to
-/// `st[0] += st[4]; …` writes `st` on every invocation (pure-ftpd
-/// `alt_arc4random.c`). Which parameters a macro assigns comes
-/// from `macro_expand::macro_writes_param_indices`, which expands the body
-/// (nested macros included) rather than pattern-matching its text here. A
-/// bare `param` argument is not this function's concern: the generic
-/// unknown-callee rule already treats it as potentially modified.
-fn macro_writes_param_lvalue(
-    call_node: &Node,
-    param_name: &str,
-    source: &str,
-    macros: &HashMap<String, FunctionMacro>,
-) -> bool {
-    if macros.is_empty() {
-        return false;
-    }
-    let name = match call_node.child_by_field_name("function") {
-        Some(f) if f.kind() == "identifier" => ast_utils::get_node_text(&f, source).to_string(),
-        _ => return false,
-    };
-    if !macros.contains_key(&name) {
-        return false;
-    }
-    let written = macro_expand::macro_writes_param_indices(macros, &name, macro_expand::Live::All);
-    if written.is_empty() {
-        return false;
-    }
-    let args = match call_node.child_by_field_name("arguments") {
-        Some(a) => a,
-        None => return false,
-    };
-    let mut index = 0usize;
-    for i in 0..args.child_count() {
-        let arg = match args.child(i) {
-            Some(a) => a,
-            None => continue,
+    /// Whether the function `name` declares parameter `index` one it only
+    /// reads, by the declaration in scope at `at`, failing that the
+    /// prototype the file gives elsewhere (a `static` defined below the
+    /// call), failing that the one a header or another scanned file
+    /// declares. `None` when nothing declares a function of that name.
+    fn function_named_reads_only(&self, at: &Node<'t>, name: &str, index: usize) -> Option<bool> {
+        let Some((_, declarator)) =
+            self.declarations
+                .resolve_identifier_declarator(at, name, self.source)
+        else {
+            let own = self.file_const_pointee_params.get_or_init(|| {
+                ast_utils::const_pointee_parameter_indices(
+                    &self.file_root,
+                    self.source,
+                    ast_utils::PrototypeScope::Visible,
+                )
+            });
+            return own
+                .get(name)
+                .or_else(|| self.const_pointee_params.get(name).map(|c| &c.indices))
+                .map(|indices| indices.contains(&index));
         };
-        if arg.kind() == "," || arg.kind() == "(" || arg.kind() == ")" {
-            continue;
+        let Some(function_declarator) = function_declarator_of(declarator) else {
+            return Some(false);
+        };
+        let Some(list) = function_declarator.child_by_field_name("parameters") else {
+            return Some(false);
+        };
+        let mut cursor = list.walk();
+        let Some(param) = list
+            .named_children(&mut cursor)
+            .filter(|p| matches!(p.kind(), "parameter_declaration" | "variadic_parameter"))
+            .nth(index)
+        else {
+            return Some(false);
+        };
+        if param.kind() != "parameter_declaration" {
+            return Some(false);
         }
-        if written.contains(&index) && is_write_through_param(&arg, param_name, source) {
-            return true;
-        }
-        index += 1;
+        // An arithmetic parameter receives a copy of a value: no pointer.
+        let arithmetic = param.child_by_field_name("type").is_some_and(|t| {
+            matches!(
+                t.kind(),
+                "primitive_type" | "sized_type_specifier" | "enum_specifier"
+            )
+        });
+        Some(match param.child_by_field_name("declarator") {
+            Some(d) if arithmetic && d.kind() == "identifier" => true,
+            Some(_) => ast_utils::parameter_points_to_const(
+                &param,
+                self.source,
+                self.file_type_macros.get_or_init(|| {
+                    ast_utils::const_pointer_type_macros(&self.file_root, self.source)
+                }),
+            ),
+            None => false,
+        })
     }
-    false
 }
 
-/// True if `left` is a struct-field target (e.g. `container->buf`,
-/// `s.field`) and `right` is (or derives from) `param_name` — the
-/// parameter's identity has escaped into a struct field. Reuses the shared
-/// `lvalue_of` parser instead of duplicating `arg_is_param`'s text-equality
-/// check. Additive to (not a replacement for) `is_write_through_param`,
-/// which covers the opposite direction (`param->field = x`, a write
-/// *through* param).
-fn param_stored_into_field(left: &Node, right: &Node, param_name: &str, source: &str) -> bool {
-    let Some(left_lv) = lvalue_of(left, source) else {
-        return false;
+/// The `function_declarator` a declarator declares a function with, seen
+/// through its pointer and parenthesized layers: `None` for an object.
+fn function_declarator_of<'t>(declarator: Node<'t>) -> Option<Node<'t>> {
+    let mut cur = declarator;
+    loop {
+        if cur.kind() == "function_declarator" {
+            return Some(cur);
+        }
+        cur = declarator_utils::inner_declarator(&cur)?;
+    }
+}
+
+/// The standard printf family, each with its format parameter's index.
+const PRINTF_FAMILY: &[(&str, usize)] = &[
+    ("printf", 0),
+    ("fprintf", 1),
+    ("sprintf", 1),
+    ("snprintf", 2),
+    ("wprintf", 0),
+    ("fwprintf", 1),
+    ("swprintf", 2),
+];
+
+/// Whether argument `index` of a call to the standard printf-family
+/// function `name`, its arguments `args`, is only read; `None` when `name`
+/// is not one. Before the format: the stream (its `FILE` object's
+/// position, buffer and error state) and a `s*printf` destination are
+/// written, and `snprintf`'s size read. The format is read. A `...` argument is read when
+/// the format is a string literal after preprocessing (adjacent literals
+/// and object-like macros of literals, `PFX "%s"`, `"%" PRIx64`, joined as
+/// translation phase 6 joins them) and no conversion that consumes the
+/// argument is `%n`, which stores through it: conversions pair with
+/// arguments in order, or by their `%k$` number in a format that numbers
+/// them. An argument past every conversion of an ordered format is
+/// evaluated and ignored (C11 7.21.6.1p2), so read. Where the format may
+/// be one of several strings (a macro defined differently in another arm),
+/// the argument must be read under each. After a format that is not a
+/// literal, any `...` argument may be one `%n` writes.
+fn printf_argument_read(
+    name: &str,
+    args: &Node,
+    index: usize,
+    text: &str,
+    format_macros: &FormatMacros,
+) -> Option<bool> {
+    let &(_, format_at) = PRINTF_FAMILY.iter().find(|(n, _)| *n == name)?;
+    if index < format_at {
+        return Some(index > 0);
+    }
+    if index == format_at {
+        return Some(true);
+    }
+    let format = args.named_child(format_at)?;
+    let Some(formats) = format_macros.strings(&format, text) else {
+        return Some(false);
     };
-    if !left_lv.is_field() {
-        return false;
-    }
-    lvalue_of(right, source).is_some_and(|rv| rv.root_var() == param_name)
+    let slot = index - format_at - 1;
+    Some(formats.iter().all(|format| printf_slot_read(format, slot)))
 }
 
-/// Collect local pointer variables that are initialized from a parameter.
-///
-/// Detects patterns like `T *cur = param;` or `T *alias = (T *)param;`.
-/// Returns the names of local aliases so modifications through them
-/// can be attributed back to the original parameter.
-fn collect_pointer_aliases(body: &Node, param_name: &str, source: &str) -> Vec<String> {
-    let mut aliases = Vec::new();
-    for node in query::find_descendants_of_kind(*body, "declaration") {
-        // Look for init_declarator children with pointer declarator
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if child.kind() == "init_declarator" {
-                    // Check if the initializer value is the parameter
-                    if let Some(value) = child.child_by_field_name("value") {
-                        if arg_is_param(&value, param_name, source) {
-                            // Extract the declared name from the declarator
-                            if let Some(declarator) = child.child_by_field_name("declarator") {
-                                if let Some(name) =
-                                    find_identifier_in_declarator(&declarator, source)
-                                {
-                                    aliases.push(name);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// Whether the printf format `format` only reads `...` argument `slot` (0
+/// the first).
+fn printf_slot_read(format: &str, slot: usize) -> bool {
+    use crate::utility::cert_c::format_slots::{self, Reading};
+    if let Some(by_argument) = format_slots::printf_positional_arguments(format) {
+        return by_argument
+            .get(slot)
+            .is_some_and(|conversions| !conversions.is_empty() && !conversions.contains(&'n'));
     }
-    aliases
+    match format_slots::printf_reading(format) {
+        Reading::OtherFamily => false,
+        reading => reading.spec(slot).is_none_or(|spec| !spec.ends_with('n')),
+    }
 }
 
-/// Extract the identifier name from a declarator node (handles pointer_declarator wrapping).
-fn find_identifier_in_declarator(node: &Node, source: &str) -> Option<String> {
-    if node.kind() == "identifier" {
-        return Some(ast_utils::get_node_text(node, source).to_string());
-    }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            if let Some(name) = find_identifier_in_declarator(&child, source) {
-                return Some(name);
+/// What handing a macro's parameter `tracked` to the standard printf-family
+/// function `name` as argument `index` of `args`, in the replacement list
+/// `text`, does with the macro call's argument. Where `__VA_ARGS__` stands
+/// at or before the format (`#define DBG(...) fprintf(stderr,
+/// __VA_ARGS__)`), the format is one of the call's own arguments, and so it
+/// is where the format is a named parameter (`#define LOG(fmt, ...)
+/// printf(fmt, __VA_ARGS__)`): the argument's slot is known, and whether
+/// it is read is the call site's format's to say ([`Use::Format`]). An
+/// argument whose place among the call's arguments `__VA_ARGS__` makes
+/// unknown may be anything, `%n`'s included.
+fn printf_use_in_body(
+    name: &str,
+    args: &Node,
+    index: usize,
+    text: &str,
+    format_macros: &FormatMacros,
+    tracked: &Tracked,
+) -> Use {
+    let verdict = |read: bool| if read { Use::Read } else { Use::Write };
+    let Some(&(_, format_at)) = PRINTF_FAMILY.iter().find(|(n, _)| *n == name) else {
+        return Use::Write;
+    };
+    // The stream or destination is written; `snprintf`'s size is read.
+    let before_format = |at: usize| at > 0;
+    let spelled: Vec<&str> = args
+        .named_child_nodes()
+        .map(|a| {
+            if a.kind() == "identifier" {
+                ast_utils::get_node_text(&a, text)
+            } else {
+                ""
             }
-        }
-    }
-    None
-}
-
-/// Check if a node represents writing through a parameter (dereferencing the pointed-to data).
-///
-/// Handles: `*param`, `param->field`, `param[i]`, `param->field[i]`,
-/// `param->field1->field2`, `(*param).field`, and nested combinations.
-fn is_write_through_param(node: &Node, param_name: &str, source: &str) -> bool {
-    match node.kind() {
-        "pointer_expression" => {
-            // *param
-            if let Some(argument) = node.child_by_field_name("argument") {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                // `*param++`/`*param--` (or prefix `*++param`/`*--param`) —
-                // the dereference's operand is the `update_expression`
-                // itself (`param++`), not a bare identifier, so the text
-                // match above never fires even though this is a genuine
-                // write through `param` (an earlier fix: hostap's
-                // `*d++ ^= *s++;` xor idiom).
-                if argument.kind() == "update_expression" {
-                    if let Some(inner) = argument.child_by_field_name("argument") {
-                        let inner_text = ast_utils::get_node_text(&inner, source);
-                        if inner_text == param_name {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        "field_expression" => {
-            // param->field or param->field1->field2
-            if let Some(argument) = node.child_by_field_name("argument") {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                // Nested: param->field1->field2, (*param).field, etc.
-                return is_write_through_param(&argument, param_name, source);
-            }
-        }
-        "subscript_expression" => {
-            // param[i] or param->items[i]
-            if let Some(argument) = node.child_by_field_name("argument") {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                // Nested: param->items[i]
-                return is_write_through_param(&argument, param_name, source);
-            }
-        }
-        "parenthesized_expression" => {
-            // (*param) — unwrap parens
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    if child.kind() != "(" && child.kind() != ")" {
-                        return is_write_through_param(&child, param_name, source);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    false
-}
-
-/// Check if an argument is `&(param->field)`, `&param[i]`, or similar address-of
-/// expressions that take the address of the parameter's member data.
-///
-/// Passing `&(param->field)` to a non-read-only function means the callee can
-/// modify `param->field`, so the struct pointed to by `param` is modified.
-fn arg_addresses_param_member(node: &Node, param_name: &str, source: &str) -> bool {
-    // tree-sitter C parses &expr as pointer_expression (same node kind as *expr)
-    if node.kind() != "pointer_expression" {
-        return false;
-    }
-    // Check for & operator (vs * dereference)
-    if let Some(op_node) = node.child_by_field_name("operator") {
-        if ast_utils::get_node_text(&op_node, source) != "&" {
-            return false;
-        }
+        })
+        .collect();
+    let variadic_at = tracked
+        .variadic
+        .and_then(|(_, v)| spelled.iter().position(|s| *s == v));
+    let tracked_is_variadic = tracked
+        .variadic
+        .is_some_and(|(_, v)| spelled.get(index) == Some(&v));
+    // Where the argument stands among the call's arguments once
+    // `__VA_ARGS__` is spread.
+    let at = if tracked_is_variadic {
+        index + tracked.offset
     } else {
-        return false;
-    }
-    // The operand of & should derive from param (e.g., param->field, param[i])
-    if let Some(argument) = node.child_by_field_name("argument") {
-        return expr_derives_from_param(&argument, param_name, source);
-    }
-    false
-}
-
-/// Check if an expression is rooted in a parameter (for address-of detection).
-///
-/// Matches: `param->field`, `param[i]`, `(*param).field`, `((param->field))`,
-/// and nested combinations like `param->a->b`.
-fn expr_derives_from_param(node: &Node, param_name: &str, source: &str) -> bool {
-    match node.kind() {
-        "field_expression" => {
-            if let Some(argument) = node.child_by_field_name("argument") {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                return expr_derives_from_param(&argument, param_name, source);
-            }
-            false
-        }
-        "subscript_expression" => {
-            if let Some(argument) = node.child(0) {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                return expr_derives_from_param(&argument, param_name, source);
-            }
-            false
-        }
-        "pointer_expression" => {
-            if let Some(argument) = node.child_by_field_name("argument") {
-                let text = ast_utils::get_node_text(&argument, source);
-                if text == param_name {
-                    return true;
-                }
-                return expr_derives_from_param(&argument, param_name, source);
-            }
-            false
-        }
-        "parenthesized_expression" => {
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    if child.kind() != "(" && child.kind() != ")" {
-                        return expr_derives_from_param(&child, param_name, source);
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Check if an argument expression is the parameter itself (directly or through a cast).
-///
-/// Only matches direct usage: `param`, `(void*)param`, `((param))`.
-/// Does NOT match derived expressions like `param->field` or `param[i]`,
-/// because passing a member's value to a function doesn't constitute
-/// modification of the struct the parameter points to.
-fn arg_is_param(node: &Node, param_name: &str, source: &str) -> bool {
-    match node.kind() {
-        "identifier" => ast_utils::get_node_text(node, source) == param_name,
-        "cast_expression" => {
-            // (void*)param
-            if let Some(value) = node.child_by_field_name("value") {
-                return arg_is_param(&value, param_name, source);
-            }
-            false
-        }
-        "parenthesized_expression" => {
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    if child.kind() != "(" && child.kind() != ")" {
-                        return arg_is_param(&child, param_name, source);
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Is `node` a chain of pointer-arithmetic offsets rooted at `param_name`
-/// (`param + K`, `K + param`, `param - K`, or nested combinations like
-/// `param + K1 - K2`)? Unlike `arg_is_param`'s deliberately-narrow "direct
-/// usage only" scope, an offset expression still points into the same
-/// object `param` points to, so a callee that writes through it (e.g.
-/// hostap's `WPA_PUT_BE32(block + AES_BLOCK_SIZE - 4, val)`, which parses as
-/// `(block + AES_BLOCK_SIZE) - 4`) modifies memory owned by `param`'s
-/// pointee just as directly as passing `param` itself would.
-fn arg_is_param_pointer_offset(node: &Node, param_name: &str, source: &str) -> bool {
-    match node.kind() {
-        "identifier" => ast_utils::get_node_text(node, source) == param_name,
-        "parenthesized_expression" => {
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    if child.kind() != "(" && child.kind() != ")" {
-                        return arg_is_param_pointer_offset(&child, param_name, source);
-                    }
-                }
-            }
-            false
-        }
-        "binary_expression" => {
-            let Some(op) = node.child_by_field_name("operator") else {
-                return false;
-            };
-            let op_text = ast_utils::get_node_text(&op, source);
-            if op_text != "+" && op_text != "-" {
-                return false;
-            }
-            let left_matches = node
-                .child_by_field_name("left")
-                .is_some_and(|l| arg_is_param_pointer_offset(&l, param_name, source));
-            if left_matches {
-                return true;
-            }
-            op_text == "+"
-                && node
-                    .child_by_field_name("right")
-                    .is_some_and(|r| arg_is_param_pointer_offset(&r, param_name, source))
-        }
-        _ => false,
-    }
-}
-
-/// Check if a pointer parameter is passed to a function that may modify it.
-///
-/// Returns true if the param (or an expression rooted in it) appears as an
-/// argument to a function call, and that function is NOT in the read-only
-/// whitelist. This conservatively assumes unknown functions may write through
-/// their pointer arguments.
-fn is_param_passed_to_modifying_call(call_node: &Node, param_name: &str, source: &str) -> bool {
-    let args = match call_node.child_by_field_name("arguments") {
-        Some(a) => a,
-        None => return false,
+        index
     };
-
-    // Check if param appears as any argument (direct, cast, or address-of-member)
-    let mut param_is_arg = false;
-    for i in 0..args.child_count() {
-        if let Some(arg) = args.child(i) {
-            if arg.kind() == "," || arg.kind() == "(" || arg.kind() == ")" {
-                continue;
+    if let Some(v) = variadic_at {
+        if v < index && !tracked_is_variadic {
+            return Use::Write;
+        }
+        if v <= format_at {
+            let Some((start, _)) = tracked.variadic else {
+                return Use::Write;
+            };
+            if v + 1 != spelled.len() {
+                return Use::Write;
             }
-            if arg_is_param(&arg, param_name, source)
-                || arg_addresses_param_member(&arg, param_name, source)
-                || arg_is_param_pointer_offset(&arg, param_name, source)
-            {
-                param_is_arg = true;
-                break;
+            return match at.cmp(&format_at) {
+                std::cmp::Ordering::Less => verdict(before_format(at)),
+                std::cmp::Ordering::Equal => Use::Read,
+                std::cmp::Ordering::Greater => {
+                    Use::Format(start + (format_at - v), at - format_at - 1)
+                }
+            };
+        }
+    }
+    match at.cmp(&format_at) {
+        std::cmp::Ordering::Less => verdict(before_format(at)),
+        std::cmp::Ordering::Equal => Use::Read,
+        std::cmp::Ordering::Greater => {
+            let slot = at - format_at - 1;
+            let Some(format) = args.named_child(format_at) else {
+                return Use::Write;
+            };
+            let format_text = ast_utils::get_node_text(&format, text);
+            if format.kind() == "identifier" {
+                if let Some(param) = tracked.params.iter().position(|p| p == format_text) {
+                    return Use::Format(param, slot);
+                }
+            }
+            match format_macros.strings(&format, text) {
+                Some(formats) => verdict(formats.iter().all(|f| printf_slot_read(f, slot))),
+                None => Use::Write,
             }
         }
     }
-
-    if !param_is_arg {
-        return false;
-    }
-
-    // Get function name — if it's a known read-only function, not a modification
-    if let Some(func) = call_node.child_by_field_name("function") {
-        let func_name = ast_utils::get_node_text(&func, source);
-        if READ_ONLY_FUNCTIONS.contains(&func_name) {
-            return false;
-        }
-    }
-
-    // Unknown or non-read-only function with our param as argument → assume modification
-    true
 }
 
-/// A function definition's named parameters, with const-qualification and
-/// pointer status.
-fn extract_function_parameters(func_node: &Node, source: &str) -> Vec<Param> {
-    for i in 0..func_node.child_count() {
-        if let Some(child) = func_node.child(i) {
-            if child.kind() == "function_declarator"
-                || is_pointer_or_array_with_func_declarator(&child)
-            {
-                if let Some(param_list) = find_parameter_list(&child) {
-                    return params_of_list(&param_list, source);
-                }
-            }
-        }
-    }
-    Vec::new()
+/// What one replacement list is read against: the function-like macros it
+/// may invoke, and the object-like ones a printf format in it may be
+/// spelled through.
+#[derive(Clone, Copy)]
+struct MacroTables<'a> {
+    macros: &'a HashMap<String, FunctionMacro>,
+    arms: &'a HashMap<String, Vec<macro_expand::ProjectMacroArm>>,
+    file_arms: &'a HashMap<String, Vec<macro_expand::MacroArm>>,
+    implementation_macros: &'a HashSet<String>,
+    format_macros: &'a FormatMacros<'a, 'a>,
 }
 
-/// Check if node is a pointer/array declarator that contains a function declarator
-fn is_pointer_or_array_with_func_declarator(node: &Node) -> bool {
-    if node.kind() == "pointer_declarator" || node.kind() == "array_declarator" {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                if child.kind() == "function_declarator"
-                    || is_pointer_or_array_with_func_declarator(&child)
-                {
-                    return true;
-                }
-            }
-        }
+impl MacroTables<'_> {
+    /// [`printf_macro_is_the_implementation`] for `name`.
+    fn printf_implementation(&self, name: &str) -> bool {
+        printf_macro_is_the_implementation(
+            name,
+            self.macros,
+            self.arms,
+            self.file_arms,
+            self.implementation_macros,
+        )
     }
-    false
 }
 
-/// Analyze a parameter declaration to extract name, const status, and pointer status
-///
-/// Returns: Some((name, is_const, is_pointer, line, col)) or None
-fn analyze_parameter(param: &Node, source: &str) -> Option<(String, bool, bool, usize, usize)> {
-    let mut is_const = false;
-    let mut is_pointer = false;
-    let mut param_name = String::new();
-    let mut line = 0;
-    let mut col = 0;
+/// The object-like macros of string literals and names a printf format may
+/// be spelled through: the file's own for a name it defines, else every
+/// one a scanned file or resolved header makes.
+struct FormatMacros<'a, 't> {
+    project: &'a HashMap<String, Vec<String>>,
+    /// The file's own, read when a format first needs them.
+    file: &'a OnceCell<HashMap<String, Vec<String>>>,
+    root: Node<'t>,
+    source: &'a str,
+}
 
-    // Check for type qualifiers (const)
-    for i in 0..param.child_count() {
-        if let Some(child) = param.child(i) {
-            match child.kind() {
-                "type_qualifier" => {
-                    let text = ast_utils::get_node_text(&child, source);
-                    if text == "const" {
-                        is_const = true;
-                    }
+/// How deep object-like macros of a format are followed, and how many
+/// alternative strings one format may stand for, before it counts as not
+/// a literal.
+const MAX_FORMAT_MACRO_DEPTH: usize = 8;
+const MAX_FORMAT_ALTERNATIVES: usize = 16;
+
+impl FormatMacros<'_, '_> {
+    /// The strings the expression `node` may be after preprocessing, each
+    /// as written between its quotes; `None` when it is not one, or not
+    /// only string literals and object-like macros of them.
+    fn strings(&self, node: &Node, text: &str) -> Option<Vec<String>> {
+        let parts: Vec<Node> = match node.kind() {
+            "concatenated_string" => node.named_child_nodes().collect(),
+            "string_literal" | "identifier" => vec![*node],
+            _ => return None,
+        };
+        let mut out = vec![String::new()];
+        for part in parts {
+            let alternatives = match part.kind() {
+                "string_literal" => {
+                    vec![crate::utility::cert_c::format_slots::string_literal_text(
+                        &part, text,
+                    )?]
                 }
-                "pointer_declarator" => {
-                    // Function-pointer-typed parameter (e.g. `void (*cb)(int)`,
-                    // `char **(*completion_cb)(void *, const char *, int)`).
-                    // DCL13-C is about pointers to DATA not changed by the
-                    // function; const on a function-pointer *type* qualifies
-                    // the pointer variable itself, not the pointee (code), so
-                    // it doesn't carry the same meaning CERT intends here and
-                    // isn't idiomatic C. Skip it entirely rather than
-                    // flagging it as an unmodified pointer.
-                    if declarator_utils::is_function_declarator(&child) {
-                        continue;
-                    }
-                    is_pointer = true;
-                    param_name = ast_utils::get_identifier_from_declarator(&child, source);
-                    if !param_name.is_empty() {
-                        let pos = child.start_position();
-                        line = pos.row + 1;
-                        col = pos.column + 1;
-                    }
-                }
-                "array_declarator" => {
-                    // Array of function pointers (e.g. `void (*cbs[])(int)`) —
-                    // same rationale as the pointer_declarator case above.
-                    if declarator_utils::is_function_declarator(&child) {
-                        continue;
-                    }
-                    is_pointer = true; // Arrays decay to pointers in function parameters
-                    param_name = ast_utils::get_identifier_from_declarator(&child, source);
-                    if !param_name.is_empty() {
-                        let pos = child.start_position();
-                        line = pos.row + 1;
-                        col = pos.column + 1;
-                    }
-                }
-                "identifier"
-                    // Direct identifier (might be non-pointer parameter)
-                    if param_name.is_empty() => {
-                        param_name = ast_utils::get_node_text(&child, source).to_string();
-                        let pos = child.start_position();
-                        line = pos.row + 1;
-                        col = pos.column + 1;
-                    }
-                "primitive_type" | "type_identifier" | "struct_specifier" | "union_specifier"
-                | "enum_specifier"
-                    // Type specifier - check if followed by pointer
-                    if i + 1 < param.child_count() => {
-                        if let Some(next) = param.child(i + 1) {
-                            if next.kind() == "*" || next.kind() == "abstract_pointer_declarator" {
-                                is_pointer = true;
+                "identifier" => self.expand(ast_utils::get_node_text(&part, text), 0)?,
+                _ => return None,
+            };
+            out = joined(&out, &alternatives)?;
+        }
+        Some(out)
+    }
+
+    /// The strings the object-like macro `name` may expand to.
+    fn expand(&self, name: &str, depth: usize) -> Option<Vec<String>> {
+        if depth >= MAX_FORMAT_MACRO_DEPTH {
+            return None;
+        }
+        use crate::utility::cert_c::format_slots::{self, LiteralToken};
+        let own = self
+            .file
+            .get_or_init(|| format_slots::string_literal_macros(&self.root, self.source));
+        let definitions = own.get(name).or_else(|| self.project.get(name))?;
+        let mut out = Vec::new();
+        for body in definitions {
+            let mut strings = vec![String::new()];
+            for token in format_slots::literal_tokens(body)? {
+                let alternatives = match token {
+                    LiteralToken::String(s) => vec![s],
+                    LiteralToken::Name(n) => self.expand(&n, depth + 1)?,
+                };
+                strings = joined(&strings, &alternatives)?;
+            }
+            out.extend(strings);
+            if out.len() > MAX_FORMAT_ALTERNATIVES {
+                return None;
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+}
+
+/// Each of `prefixes` followed by each of `suffixes`; `None` past
+/// [`MAX_FORMAT_ALTERNATIVES`].
+fn joined(prefixes: &[String], suffixes: &[String]) -> Option<Vec<String>> {
+    if prefixes.len() * suffixes.len() > MAX_FORMAT_ALTERNATIVES {
+        return None;
+    }
+    Some(
+        prefixes
+            .iter()
+            .flat_map(|p| suffixes.iter().map(move |s| format!("{p}{s}")))
+            .collect(),
+    )
+}
+
+/// What a function body does with pointers, read once for all of its
+/// parameters.
+struct BodyFacts {
+    /// `target <- sources`: a local object that may come to hold a pointer
+    /// into what any source object points to.
+    edges: HashMap<usize, Vec<usize>>,
+    /// Objects through which the body writes, or whose value it hands to a
+    /// callee that may write through it, returns, or stores where it
+    /// outlives the call as a pointer to non-`const`.
+    written: HashSet<usize>,
+}
+
+/// The values a pointer variable takes in turn. A plain `p = value;` that
+/// every run of the body executes once, before what follows it (a statement
+/// of the body, or of a block nested in it, in a function without `goto` or
+/// labels), starts a new value of `p`: an occurrence after it, and its own
+/// left operand, name that value, linked to what `p` held before only
+/// through the roots of `value`. `data = malloc(n); return data;` returns
+/// nothing of what `data` pointed to on entry.
+#[derive(Default)]
+struct Versions {
+    /// Per object: `(byte after the assignment, the new value's key)`, in
+    /// order.
+    by_key: HashMap<usize, Vec<(usize, usize)>>,
+    /// The left operand of each such assignment: the new value's key.
+    left: HashMap<usize, usize>,
+}
+
+impl Versions {
+    fn of<'t>(body: &Node<'t>, reader: &Reader<'_, 't>) -> Self {
+        let mut versions = Versions::default();
+        let jumps = query::find_first_descendant(*body, |n| {
+            matches!(n.kind(), "goto_statement" | "labeled_statement")
+        });
+        if jumps.is_some() {
+            return versions;
+        }
+        let mut blocks = vec![*body];
+        while let Some(block) = blocks.pop() {
+            let mut cursor = block.walk();
+            for statement in block.named_children(&mut cursor) {
+                match statement.kind() {
+                    "compound_statement" => blocks.push(statement),
+                    "expression_statement" => {
+                        let Some(assignment) = statement
+                            .named_child(0)
+                            .filter(|a| a.kind() == "assignment_expression")
+                        else {
+                            continue;
+                        };
+                        let plain = assignment
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| reader.text(&op) == "=");
+                        let Some(left) = assignment
+                            .child_by_field_name("left")
+                            .filter(|l| plain && l.kind() == "identifier")
+                        else {
+                            continue;
+                        };
+                        if let Some(r) = reader.resolve(&left) {
+                            if r.automatic && r.holds_pointer {
+                                versions
+                                    .by_key
+                                    .entry(r.key)
+                                    .or_default()
+                                    .push((statement.end_byte(), assignment.id()));
+                                versions.left.insert(left.id(), assignment.id());
                             }
                         }
                     }
+                    _ => {}
+                }
+            }
+        }
+        for values in versions.by_key.values_mut() {
+            values.sort_unstable();
+        }
+        versions
+    }
+
+    /// The key of the value of the object `key` that the occurrence `node`
+    /// names.
+    fn key_at(&self, node: &Node, key: usize) -> usize {
+        if let Some(&value) = self.left.get(&node.id()) {
+            return value;
+        }
+        self.by_key
+            .get(&key)
+            .and_then(|values| {
+                values
+                    .iter()
+                    .rev()
+                    .find(|(after, _)| *after <= node.start_byte())
+            })
+            .map_or(key, |&(_, value)| value)
+    }
+}
+
+impl BodyFacts {
+    fn collect<'t>(func: &Node<'t>, body: &Node<'t>, reader: &Reader<'_, 't>) -> Self {
+        let mut edges: Vec<(usize, Vec<Node<'t>>)> = Vec::new();
+        let mut written: Vec<Node<'t>> = Vec::new();
+        let mut written_keys: Vec<(Node<'t>, usize)> = Vec::new();
+        let versions = Versions::of(body, reader);
+        let returns_const = returns_pointer_to_const(func, reader);
+        let mut stack = vec![*body];
+        while let Some(node) = stack.pop() {
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+            match node.kind() {
+                "init_declarator" => {
+                    let (Some(declarator), Some(value)) = (
+                        node.child_by_field_name("declarator"),
+                        node.child_by_field_name("value"),
+                    ) else {
+                        continue;
+                    };
+                    let mut roots = Vec::new();
+                    reader.roots(&value, &mut roots);
+                    if roots.is_empty() {
+                        continue;
+                    }
+                    let Some(ident) = declared_identifier(&declarator) else {
+                        continue;
+                    };
+                    match reader.resolve(&ident) {
+                        Some(r) if r.automatic && r.holds_pointer => {
+                            edges.push((versions.key_at(&ident, r.key), roots))
+                        }
+                        Some(r) if r.automatic || !r.holds_pointer => {}
+                        _ => written.extend(roots),
+                    }
+                }
+                "assignment_expression" => {
+                    let Some(left) = node.child_by_field_name("left") else {
+                        continue;
+                    };
+                    reader.written_through(&left, &mut written);
+                    let plain = node
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| reader.text(&op) == "=");
+                    let Some(right) = node.child_by_field_name("right").filter(|_| plain) else {
+                        continue;
+                    };
+                    let mut roots = Vec::new();
+                    reader.roots(&right, &mut roots);
+                    if roots.is_empty() {
+                        continue;
+                    }
+                    match reader.target(&left) {
+                        Target::Local(key) => edges.push((versions.key_at(&left, key), roots)),
+                        Target::Escapes => written.extend(roots),
+                        Target::Nowhere => {}
+                    }
+                }
+                "update_expression" => {
+                    if let Some(argument) = node.child_by_field_name("argument") {
+                        reader.written_through(&argument, &mut written);
+                    }
+                }
+                "call_expression" => {
+                    collect_call(&node, reader, &mut written);
+                    macro_free_writes(&node, reader, &mut written_keys);
+                }
+                "return_statement" if !returns_const => {
+                    if let Some(value) = node.named_child(0) {
+                        reader.roots(&value, &mut written);
+                    }
+                }
                 _ => {}
             }
         }
+        let mut by_target: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (target, roots) in edges {
+            for root in roots {
+                if let Some(r) = reader.resolve(&root) {
+                    by_target
+                        .entry(versions.key_at(&root, r.key))
+                        .or_default()
+                        .push(target);
+                }
+            }
+        }
+        BodyFacts {
+            edges: by_target,
+            written: written
+                .iter()
+                .filter_map(|n| reader.resolve(n).map(|r| versions.key_at(n, r.key)))
+                .chain(written_keys.iter().map(|(n, key)| versions.key_at(n, *key)))
+                .collect(),
+        }
     }
 
-    if !param_name.is_empty() {
-        Some((param_name, is_const, is_pointer, line, col))
-    } else {
-        None
+    /// Whether nothing the body does writes what the parameter `key` points
+    /// to, through it or through any local that may come to hold a pointer
+    /// into it, and no such pointer outlives the call as a pointer to
+    /// non-`const`.
+    fn leaves_unchanged(&self, key: usize) -> bool {
+        let mut seen = HashSet::from([key]);
+        let mut work = vec![key];
+        while let Some(object) = work.pop() {
+            if self.written.contains(&object) {
+                return false;
+            }
+            for &next in self.edges.get(&object).into_iter().flatten() {
+                if seen.insert(next) {
+                    work.push(next);
+                }
+            }
+        }
+        true
     }
 }
 
-/// Find the compound_statement (body) of a function
-fn find_compound_statement<'a>(func_node: &Node<'a>) -> Option<Node<'a>> {
-    for i in 0..func_node.child_count() {
-        if let Some(child) = func_node.child(i) {
-            if child.kind() == "compound_statement" {
-                return Some(child);
+/// A call's arguments: each that may carry a pointer into a parameter's
+/// pointee is written unless the callee is known to read only.
+fn collect_call<'t>(call: &Node<'t>, reader: &Reader<'_, 't>, written: &mut Vec<Node<'t>>) {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
+    let function = call.child_by_field_name("function");
+    let name = function.map(|f| reader.text(&f)).unwrap_or_default();
+    let read_only = READ_ONLY_FUNCTIONS.contains(&name);
+    let macro_writes = macro_written_indices(name, reader.macros);
+    let mut cursor = args.walk();
+    for (index, arg) in args.named_children(&mut cursor).enumerate() {
+        if !read_only {
+            let mut roots = Vec::new();
+            reader.roots(&arg, &mut roots);
+            // A copy's source `&x` copies the bytes of `x` itself, a pointer
+            // into the pointee when `x` holds one: the copy may outlive the
+            // call.
+            let copies_a_pointer = index > 0
+                && WRITE_DEST_FIRST_ARG_FUNCTIONS.contains(&name)
+                && is_address_of(&arg, reader);
+            if !roots.is_empty()
+                && (copies_a_pointer
+                    || !function.is_some_and(|f| reader.callee_reads_only(&f, index)))
+            {
+                written.extend(roots);
+            }
+        }
+        if index == 0 && WRITE_DEST_FIRST_ARG_FUNCTIONS.contains(&name) {
+            reader.object_roots(&arg, written);
+        }
+        // A function-like macro substitutes the argument text, so an
+        // element or member passed to one whose body assigns that
+        // parameter (`CHACHA20_QUARTERROUND(st[0], st[4], …)` expanding to
+        // `st[0] += st[4]; …`) is written. Which parameters a macro assigns
+        // comes from `macro_expand::macro_writes_param_indices`, which
+        // expands the body, nested macros included.
+        if macro_writes.contains(&index) {
+            reader.written_through(&arg, written);
+        }
+    }
+}
+
+/// Whether `expr` is `&x` of a variable `x`, through parentheses and casts.
+fn is_address_of(expr: &Node, reader: &Reader) -> bool {
+    match expr.kind() {
+        "parenthesized_expression" => expr
+            .named_child(0)
+            .is_some_and(|e| is_address_of(&e, reader)),
+        "cast_expression" => expr
+            .child_by_field_name("value")
+            .is_some_and(|e| is_address_of(&e, reader)),
+        "pointer_expression" => {
+            expr.child_by_field_name("operator")
+                .is_some_and(|op| reader.text(&op) == "&")
+                && expr
+                    .child_by_field_name("argument")
+                    .is_some_and(|a| a.kind() == "identifier")
+        }
+        _ => false,
+    }
+}
+
+/// The parameters the function-like macro `name` assigns, if it is one.
+fn macro_written_indices(name: &str, macros: &HashMap<String, FunctionMacro>) -> Vec<usize> {
+    if !macros.contains_key(name) {
+        return Vec::new();
+    }
+    macro_expand::macro_writes_param_indices(macros, name, macro_expand::Live::All)
+        .into_iter()
+        .collect()
+}
+
+/// The objects a function-like macro invocation reaches through the names
+/// its replacement list uses without declaring them: `#define ALERT(t)
+/// pend_alert(ssl, t)` names the caller's `ssl`, resolved where the
+/// invocation is. Each counts as written unless every use of it in the
+/// replacement list, nested macros included, is a whole argument of a callee
+/// known to read only.
+fn macro_free_writes<'t>(
+    call: &Node<'t>,
+    reader: &Reader<'_, 't>,
+    keys: &mut Vec<(Node<'t>, usize)>,
+) {
+    let Some(function) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "identifier")
+    else {
+        return;
+    };
+    let name = reader.text(&function);
+    if !reader.macros.contains_key(name) {
+        return;
+    }
+    let file_arms = reader
+        .file_arms
+        .get_or_init(|| macro_expand::collect_function_macro_arms(reader.source));
+    let written = reader
+        .macro_writes
+        .written_free_names(name, &reader.macro_tables(file_arms));
+    for free in written.iter() {
+        let writes = free.written
+            || free
+                .passed
+                .iter()
+                .any(|(callee, index)| !reader.callee_named_reads_only(&function, callee, *index));
+        if !writes {
+            continue;
+        }
+        if let Some(r) = reader.resolve_name_at(&function, &free.name) {
+            keys.push((function, r.key));
+        }
+    }
+}
+
+/// Per macro name, the identifiers its replacement lists (nested macros
+/// included) use without declaring them and may write through: built once
+/// per macro, since a macro is invoked at many calls.
+#[derive(Default)]
+struct MacroFreeWrites {
+    by_macro: RefCell<HashMap<String, Rc<Vec<FreeName>>>>,
+    /// Per (macro, argument index), per definition: `None` when that
+    /// definition may write through the argument itself, else each
+    /// `(callee, argument index)` it is handed to whole.
+    by_param: RefCell<HashMap<(String, usize), Rc<ArgumentUses>>>,
+}
+
+/// Per definition of a macro, what it does with one argument: `None` for a
+/// definition that may write through it, else what [`ArmUses`] lists.
+type ArgumentUses = Vec<Option<ArmUses>>;
+
+/// What one definition of a macro does with an argument it does not write
+/// through.
+#[derive(Default)]
+struct ArmUses {
+    /// Each `(callee, argument index)` it hands the argument to whole.
+    passed: Vec<(String, usize)>,
+    /// Each `(format, slot)` where it hands the argument to the standard
+    /// printf family as `...` argument `slot` of a format the call of the
+    /// macro passes as its argument `format`: read when that argument is a
+    /// literal whose conversion for `slot` is not `%n`.
+    formats: Vec<(usize, usize)>,
+}
+
+/// One identifier a macro uses without declaring it: whether some use
+/// writes through it or keeps it, and else each `(callee, argument index)`
+/// it is handed to whole, which the caller's declarations decide.
+struct FreeName {
+    name: String,
+    written: bool,
+    passed: Vec<(String, usize)>,
+}
+
+/// What one use of a macro's free name or parameter does with it.
+enum Use {
+    Read,
+    Write,
+    Passed(String, usize),
+    /// `...` argument `slot` of a printf-family call whose format is the
+    /// macro call's argument at this index ([`ArmUses::formats`]).
+    Format(usize, usize),
+}
+
+/// The macro parameter whose uses a replacement list is searched for, and
+/// where its argument stands: the named parameters, and the variadic one
+/// with the index of its first argument and how far past it the argument
+/// is.
+struct Tracked<'a> {
+    params: &'a [String],
+    variadic: Option<(usize, &'a str)>,
+    offset: usize,
+}
+
+impl MacroFreeWrites {
+    fn param_passed_to(&self, name: &str, index: usize, tables: &MacroTables) -> Rc<ArgumentUses> {
+        let key = (name.to_string(), index);
+        if let Some(found) = self.by_param.borrow().get(&key) {
+            return Rc::clone(found);
+        }
+        let result = Rc::new(param_uses(name, index, tables));
+        self.by_param.borrow_mut().insert(key, Rc::clone(&result));
+        result
+    }
+
+    fn written_free_names(&self, name: &str, tables: &MacroTables) -> Rc<Vec<FreeName>> {
+        let macros = tables.macros;
+        if let Some(found) = self.by_macro.borrow().get(name) {
+            return Rc::clone(found);
+        }
+        let mut free = HashSet::new();
+        let mut seen = HashSet::new();
+        macro_free_names(name, macros, &mut seen, &mut free);
+        let mut names: Vec<String> = free.into_iter().collect();
+        names.sort();
+        let mut written: Vec<FreeName> = names
+            .into_iter()
+            .map(|name| FreeName {
+                name,
+                written: false,
+                passed: Vec::new(),
+            })
+            .collect();
+        let mut parser = tree_sitter::Parser::new();
+        let parsed = parser.set_language(&crate::parser::c_language()).is_ok();
+        for m in seen.iter().flat_map(|n| macro_definitions(n, macros)) {
+            let may_write = macro_expand::identifiers_body_may_write(&m.body);
+            let wrapped = format!("void dcl13_macro_body(void) {{\n{}\n;}}\n", m.body);
+            let tree = if parsed {
+                parser.parse(&wrapped, None)
+            } else {
+                None
+            };
+            let used = macro_expand::body_identifiers(&m.body);
+            for free in written.iter_mut().filter(|f| !f.written) {
+                if may_write.contains(&free.name) {
+                    free.written = true;
+                    continue;
+                }
+                let Some(tree) = &tree else {
+                    free.written |= used.contains(&free.name);
+                    continue;
+                };
+                let is_macro = |n: &str| macros.contains_key(n) && !tables.printf_implementation(n);
+                let found_uses = uses(
+                    &tree.root_node(),
+                    &wrapped,
+                    &free.name,
+                    &is_macro,
+                    tables,
+                    None,
+                );
+                if has_unparsed_occurrence(&tree.root_node(), &wrapped, &free.name) {
+                    free.written = true;
+                    continue;
+                }
+                for u in found_uses {
+                    match u {
+                        Use::Read => {}
+                        Use::Write | Use::Format(..) => free.written = true,
+                        Use::Passed(callee, index) => free.passed.push((callee, index)),
+                    }
+                }
+            }
+        }
+        let written = Rc::new(written);
+        self.by_macro
+            .borrow_mut()
+            .insert(name.to_string(), Rc::clone(&written));
+        written
+    }
+}
+
+/// What each of the macro `name`'s definitions does with argument
+/// `index`: `None` for one that may write through it or takes fewer
+/// arguments, else each callee it hands the argument to whole. Every
+/// definition the project makes is listed, variadic ones included: an
+/// argument past the named parameters is the variadic one, and handing
+/// `__VA_ARGS__` on passes it at the same distance past where
+/// `__VA_ARGS__` stands.
+fn param_uses(name: &str, index: usize, tables: &MacroTables) -> ArgumentUses {
+    let MacroTables {
+        macros,
+        arms,
+        file_arms,
+        ..
+    } = *tables;
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&crate::parser::c_language()).is_err() {
+        return Vec::new();
+    }
+    // The file's own definitions and every header's; failing both, the
+    // expansion table's (whose variadic parameter, if any, is spelled
+    // `...` or `args...` in its list).
+    let mut definitions: Vec<macro_expand::MacroArm> = file_arms
+        .get(name)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .chain(arms.get(name).into_iter().flatten().map(|a| a.arm.clone()))
+        .collect();
+    if definitions.is_empty() {
+        definitions = macro_definitions(name, macros)
+            .into_iter()
+            .map(|m| {
+                let mut arm = macro_expand::MacroArm::from(m);
+                if let Some(last) = arm.params.last().cloned() {
+                    if let Some(named) = last.strip_suffix("...") {
+                        arm.params.pop();
+                        let spelled = if named.trim().is_empty() {
+                            "__VA_ARGS__".to_string()
+                        } else {
+                            named.trim().to_string()
+                        };
+                        arm.variadic = Some((arm.params.len(), spelled));
+                    }
+                }
+                arm
+            })
+            .collect();
+    }
+    definitions
+        .iter()
+        .map(|arm| {
+            let (param, offset) = match (arm.params.get(index), &arm.variadic) {
+                (Some(param), _) => (param.clone(), 0),
+                (None, Some((start, spelled))) if index >= *start => {
+                    (spelled.clone(), index - start)
+                }
+                _ => return None,
+            };
+            let body = swallowed_commas_spelled_plainly(&arm.body, &param);
+            if macro_expand::identifiers_body_may_write(&body).contains(&param) {
+                return None;
+            }
+            let wrapped = format!("void dcl13_macro_body(void) {{\n{body}\n;}}\n");
+            let tree = parser.parse(&wrapped, None)?;
+            let mut found = ArmUses::default();
+            let is_macro = |n: &str| {
+                (macros.contains_key(n) || arms.contains_key(n)) && !tables.printf_implementation(n)
+            };
+            let tracked = Tracked {
+                params: &arm.params,
+                variadic: arm.variadic.as_ref().map(|(start, v)| (*start, v.as_str())),
+                offset,
+            };
+            let found_uses = uses(
+                &tree.root_node(),
+                &wrapped,
+                &param,
+                &is_macro,
+                tables,
+                Some(&tracked),
+            );
+            if has_unparsed_occurrence(&tree.root_node(), &wrapped, &param) {
+                return None;
+            }
+            for u in found_uses {
+                match u {
+                    Use::Read => {}
+                    Use::Write => return None,
+                    Use::Passed(callee, j) => found.passed.push((callee, j + offset)),
+                    Use::Format(format, slot) => found.formats.push((format, slot)),
+                }
+            }
+            Some(found)
+        })
+        .collect()
+}
+
+/// Whether the parsed replacement list `root`, of `text`, spells `name`
+/// somewhere its parse holds no token of it: outside string and character
+/// literals and comments, and not as an operand of `#` or `##`, but inside
+/// text the parse read as no C (`cas_##bits(dst, ...)`, a paste that
+/// leaves the rest of its line a directive's text). What such an
+/// occurrence does is unknown.
+fn has_unparsed_occurrence(root: &Node, text: &str, name: &str) -> bool {
+    let mut tokens = HashSet::new();
+    let mut opaque = Vec::new();
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "comment" | "string_literal" | "char_literal") {
+            opaque.push(node.byte_range());
+            continue;
+        }
+        if node.child_count() == 0 {
+            if node.utf8_text(text.as_bytes()).ok() == Some(name) {
+                tokens.insert(node.start_byte());
+            }
+            continue;
+        }
+        stack.extend(node.children(&mut node.walk()));
+    }
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(range) = opaque.iter().find(|r| r.contains(&i)) {
+            i = range.end;
+            continue;
+        }
+        if !is_word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word(bytes[i]) {
+            i += 1;
+        }
+        if &text[start..i] != name || tokens.contains(&start) {
+            continue;
+        }
+        let pasted_or_stringized =
+            text[..start].trim_end().ends_with('#') || text[i..].trim_start().starts_with("##");
+        if !pasted_or_stringized {
+            return true;
+        }
+    }
+    false
+}
+
+/// `body` with GNU's `, ## __VA_ARGS__` (or `, ## args`) spelled `,
+/// __VA_ARGS__`: the paste only drops the comma when nothing is passed, and
+/// as written it is no C expression to parse.
+fn swallowed_commas_spelled_plainly(body: &str, variadic: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find("##") {
+        let after = rest[at + 2..].trim_start();
+        let before = rest[..at].trim_end();
+        if before.ends_with(',')
+            && after.starts_with(variadic)
+            && !after[variadic.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            out.push_str(before);
+            out.push(' ');
+            rest = after;
+        } else {
+            out.push_str(&rest[..at + 2]);
+            rest = &rest[at + 2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether some occurrence of `name` in the parsed replacement list `root`
+/// may carry its value somewhere it can be written through: handed to a
+/// callee that may write through that parameter, stored, returned, or its
+/// address taken. A dereference, a member or element read, a comparison,
+/// `sizeof`, and a callee's name are reads; an assignment through it is
+/// [`macro_expand::identifiers_body_may_write`]'s.
+fn uses(
+    root: &Node,
+    text: &str,
+    name: &str,
+    is_macro: &dyn Fn(&str) -> bool,
+    tables: &MacroTables,
+    tracked: Option<&Tracked>,
+) -> Vec<Use> {
+    query::find_descendants_of_kind(*root, "identifier")
+        .into_iter()
+        .filter(|n| ast_utils::get_node_text(n, text) == name)
+        .map(|occurrence| use_of(occurrence, text, is_macro, tables.format_macros, tracked))
+        .collect()
+}
+
+fn use_of(
+    occurrence: Node,
+    text: &str,
+    is_macro: &dyn Fn(&str) -> bool,
+    format_macros: &FormatMacros,
+    tracked: Option<&Tracked>,
+) -> Use {
+    let verdict = |w: bool| if w { Use::Write } else { Use::Read };
+    let mut cur = occurrence;
+    // Whether `cur` still carries the pointer value (not a member or
+    // element read through it).
+    let mut pointer = true;
+    while let Some(parent) = cur.parent() {
+        let field = |f: &str| {
+            parent
+                .child_by_field_name(f)
+                .is_some_and(|c| c.id() == cur.id())
+        };
+        match parent.kind() {
+            "parenthesized_expression" | "cast_expression" => {}
+            "binary_expression" => {
+                let op = parent
+                    .child_by_field_name("operator")
+                    .map(|o| ast_utils::get_node_text(&o, text))
+                    .unwrap_or_default();
+                let offset = op == "+" || (op == "-" && field("left"));
+                if !(pointer && offset) {
+                    return Use::Read;
+                }
+            }
+            "conditional_expression" => {
+                if field("condition") {
+                    return Use::Read;
+                }
+            }
+            "pointer_expression" => {
+                let op = parent
+                    .child_by_field_name("operator")
+                    .map(|o| ast_utils::get_node_text(&o, text))
+                    .unwrap_or_default();
+                if op == "&" {
+                    // `&p` hands on the variable itself; `&p->m` a pointer
+                    // into what it points to.
+                    if pointer {
+                        return Use::Write;
+                    }
+                    pointer = true;
+                } else {
+                    return Use::Read;
+                }
+            }
+            "field_expression" | "subscript_expression" => {
+                if !field("argument") {
+                    return Use::Read;
+                }
+                pointer = false;
+            }
+            // A member handed on whole may be an array member, a pointer
+            // into the pointee: the callee decides, as for the pointer.
+            "argument_list" if !pointer && cur.kind() != "field_expression" => {
+                return Use::Read;
+            }
+            "argument_list" => {
+                let Some(call) = parent.parent().filter(|c| c.kind() == "call_expression") else {
+                    return Use::Write;
+                };
+                let index = {
+                    let mut cursor = parent.walk();
+                    let position = parent
+                        .named_children(&mut cursor)
+                        .position(|a| a.id() == cur.id())
+                        .unwrap_or(0);
+                    position
+                };
+                let callee = call
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "identifier")
+                    .map(|f| ast_utils::get_node_text(&f, text));
+                return match callee {
+                    Some(callee) if READ_ONLY_FUNCTIONS.contains(&callee) => Use::Read,
+                    Some(callee) if STREAM_FIRST_ARG_FUNCTIONS.contains(&callee) => {
+                        verdict(index == 0)
+                    }
+                    Some(callee) if is_macro(callee) => Use::Write,
+                    Some(callee) => match tracked {
+                        Some(tracked) if PRINTF_FAMILY.iter().any(|(n, _)| *n == callee) => {
+                            printf_use_in_body(callee, &parent, index, text, format_macros, tracked)
+                        }
+                        _ => {
+                            match printf_argument_read(callee, &parent, index, text, format_macros)
+                            {
+                                Some(read) => verdict(!read),
+                                None => Use::Passed(callee.to_string(), index),
+                            }
+                        }
+                    },
+                    None => Use::Write,
+                };
+            }
+            "call_expression" => return verdict(!field("function")),
+            "sizeof_expression"
+            | "expression_statement"
+            | "if_statement"
+            | "while_statement"
+            | "do_statement"
+            | "for_statement"
+            | "switch_statement"
+            | "unary_expression" => return Use::Read,
+            _ => return verdict(pointer),
+        }
+        cur = parent;
+    }
+    verdict(pointer)
+}
+
+/// Whether the function-like macro `name`, a standard printf-family name,
+/// is the implementation's own form of that function rather than a
+/// project's wrapper: only headers from outside the project define it, or
+/// every definition is a call of a name reserved to the implementation
+/// (C11 7.1.3: `__` or `_` and a capital), as glibc's and Apple's
+/// fortified `#define printf(...) __printf_chk (...)` and `#define
+/// sprintf(str, ...) __builtin___sprintf_chk (...)` are. A call of it is
+/// the standard function's, read as one.
+fn printf_macro_is_the_implementation(
+    name: &str,
+    macros: &HashMap<String, FunctionMacro>,
+    arms: &HashMap<String, Vec<macro_expand::ProjectMacroArm>>,
+    file_arms: &HashMap<String, Vec<macro_expand::MacroArm>>,
+    implementation_macros: &HashSet<String>,
+) -> bool {
+    if !PRINTF_FAMILY.iter().any(|(n, _)| *n == name) {
+        return false;
+    }
+    let own = file_arms.get(name);
+    if own.is_none() && implementation_macros.contains(name) {
+        return true;
+    }
+    let bodies: Vec<&str> = own
+        .into_iter()
+        .flatten()
+        .map(|a| a.body.as_str())
+        .chain(
+            arms.get(name)
+                .into_iter()
+                .flatten()
+                .map(|a| a.arm.body.as_str()),
+        )
+        .chain(
+            macro_definitions(name, macros)
+                .into_iter()
+                .map(|m| m.body.as_str()),
+        )
+        .collect();
+    !bodies.is_empty() && bodies.iter().all(|body| calls_a_reserved_name(body))
+}
+
+/// Whether the replacement list `body` is a call of a name reserved to the
+/// implementation: `__printf_chk (...)`, `__builtin___sprintf_chk (...)`.
+fn calls_a_reserved_name(body: &str) -> bool {
+    let body = body.trim_start();
+    let end = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(body.len());
+    let (callee, rest) = body.split_at(end);
+    let reserved = callee.starts_with("__")
+        || (callee.starts_with('_') && callee[1..].starts_with(|c: char| c.is_ascii_uppercase()));
+    reserved && rest.trim_start().starts_with('(')
+}
+
+/// The definitions of the macro `name`: the one expansions use and every
+/// live alternative.
+fn macro_definitions<'m>(
+    name: &str,
+    macros: &'m HashMap<String, FunctionMacro>,
+) -> Vec<&'m FunctionMacro> {
+    let Some(m) = macros.get(name) else {
+        return Vec::new();
+    };
+    std::iter::once(m)
+        .chain(m.alternatives.iter().flatten())
+        .collect()
+}
+
+/// The identifiers the replacement lists of `name`, and of the macros they
+/// invoke, use without declaring them as a parameter; `seen` collects every
+/// macro visited.
+fn macro_free_names(
+    name: &str,
+    macros: &HashMap<String, FunctionMacro>,
+    seen: &mut HashSet<String>,
+    free: &mut HashSet<String>,
+) {
+    if !seen.insert(name.to_string()) {
+        return;
+    }
+    for m in macro_definitions(name, macros) {
+        for ident in macro_expand::body_identifiers(&m.body) {
+            if macros.contains_key(&ident) {
+                macro_free_names(&ident, macros, seen, free);
+            } else if !m.params.contains(&ident) {
+                free.insert(ident);
             }
         }
     }
-    None
+}
+
+/// Whether the function returns a pointer to `const`, so a pointer into a
+/// parameter's pointee it returns cannot be written through by the caller.
+fn returns_pointer_to_const(func: &Node, reader: &Reader) -> bool {
+    match func.child_by_field_name("declarator") {
+        Some(d) if d.kind() == "pointer_declarator" => {
+            let mut cursor = func.walk();
+            let const_specifier = func
+                .children(&mut cursor)
+                .any(|c| c.kind() == "type_qualifier" && reader.text(&c) == "const");
+            const_specifier
+                && declarator_utils::inner_declarator(&d)
+                    .is_some_and(|inner| inner.kind() == "function_declarator")
+        }
+        _ => false,
+    }
 }

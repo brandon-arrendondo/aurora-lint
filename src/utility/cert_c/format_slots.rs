@@ -37,6 +37,7 @@
 //! and the printf reading stands alone. Collapsing the two cases silently
 //! suppressed every printf format carrying a flag or a precision.
 
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 /// What a conversion specification does with the one argument it consumes.
@@ -265,6 +266,203 @@ pub fn printf_reading(format: &str) -> Reading {
         }
     }
     Reading::Parsed(slots)
+}
+
+/// For a printf format that numbers its arguments (POSIX `%n$`), the
+/// conversion characters that name each argument: entry `k` lists every
+/// directive that consumes argument `k + 1`, `'*'` for a `*m$` width or
+/// precision. `None` when no directive is positional, so the format pairs
+/// conversions with arguments in order ([`printf_reading`]). A format that
+/// numbers some directives and not others, which POSIX leaves undefined,
+/// names no argument.
+pub fn printf_positional_arguments(format: &str) -> Option<Vec<Vec<char>>> {
+    let f: Vec<char> = format.chars().collect();
+    let mut by_argument: Vec<Vec<char>> = Vec::new();
+    let mut positional = false;
+    let mut sequential = false;
+    // The argument a `k$` at `i` names, and where its text ends.
+    let number = |i: usize| -> Option<(usize, usize)> {
+        let mut j = i;
+        while j < f.len() && f[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == i || j >= f.len() || f[j] != '$' {
+            return None;
+        }
+        let k: usize = f[i..j].iter().collect::<String>().parse().ok()?;
+        (k > 0).then_some((k - 1, j + 1))
+    };
+    let name = |k: usize, conversion: char, by_argument: &mut Vec<Vec<char>>| {
+        if by_argument.len() <= k {
+            by_argument.resize(k + 1, Vec::new());
+        }
+        by_argument[k].push(conversion);
+    };
+    let mut i = 0usize;
+    while i < f.len() {
+        if f[i] != '%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < f.len() && f[i] == '%' {
+            i += 1;
+            continue;
+        }
+        let argument = match number(i) {
+            Some((k, next)) => {
+                positional = true;
+                i = next;
+                Some(k)
+            }
+            None => {
+                sequential = true;
+                None
+            }
+        };
+        while i < f.len() && matches!(f[i], '-' | '+' | ' ' | '#' | '0' | '\'') {
+            i += 1;
+        }
+        for precision in [false, true] {
+            if precision {
+                if i >= f.len() || f[i] != '.' {
+                    break;
+                }
+                i += 1;
+            }
+            if i < f.len() && f[i] == '*' {
+                i += 1;
+                match number(i) {
+                    Some((m, next)) => {
+                        name(m, '*', &mut by_argument);
+                        i = next;
+                    }
+                    None => sequential = true,
+                }
+            } else {
+                while i < f.len() && f[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        i = skip_length_modifier(&f, i);
+        let Some(&conversion) = f.get(i) else {
+            break;
+        };
+        if conversion == '%' {
+            continue;
+        }
+        i += 1;
+        if let (Some(k), true) = (argument, conversion != 'm') {
+            name(k, conversion, &mut by_argument);
+        }
+    }
+    if !positional {
+        return None;
+    }
+    if sequential {
+        return Some(Vec::new());
+    }
+    Some(by_argument)
+}
+
+/// Every object-like `#define` in `root`, in any arm, whose replacement
+/// list is only string literals and names ([`literal_tokens`]): a format
+/// spelled `PFX "%s"` or `"%" PRIx64` is one literal once these expand.
+/// Each distinct body once, as written.
+pub fn string_literal_macros(root: &Node, source: &str) -> HashMap<String, Vec<String>> {
+    // A `#define` sits at file scope or in a conditional or `extern "C"`
+    // block there, never inside a function body, so those are not walked.
+    fn defines<'a>(node: &Node<'a>, out: &mut Vec<Node<'a>>) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "preproc_def" => out.push(child),
+                kind if kind.starts_with("preproc_")
+                    || matches!(kind, "linkage_specification" | "declaration_list" | "ERROR") =>
+                {
+                    defines(&child, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    defines(root, &mut found);
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for def in found {
+        let (Some(name), Some(value)) = (
+            def.child_by_field_name("name"),
+            def.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        let Ok(body) = value.utf8_text(source.as_bytes()) else {
+            continue;
+        };
+        let body = body.trim();
+        if literal_tokens(body).is_none() {
+            continue;
+        }
+        let Ok(name) = name.utf8_text(source.as_bytes()) else {
+            continue;
+        };
+        let bodies = out.entry(name.to_string()).or_default();
+        if !bodies.iter().any(|b| b == body) {
+            bodies.push(body.to_string());
+        }
+    }
+    out
+}
+
+/// One token of a replacement list made only of string literals and names.
+pub enum LiteralToken {
+    /// A string literal's text between its quotes.
+    String(String),
+    /// An identifier, which may be another such macro.
+    Name(String),
+}
+
+/// The tokens of `body` when it is only string literals (any encoding
+/// prefix) and identifiers; `None` otherwise.
+pub fn literal_tokens(body: &str) -> Option<Vec<LiteralToken>> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == '"' && matches!(word.as_str(), "L" | "u" | "U" | "u8")
+            {
+                continue;
+            }
+            tokens.push(LiteralToken::Name(word));
+            continue;
+        }
+        if c != '"' {
+            return None;
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i] != '"' {
+            i += if chars[i] == '\\' { 2 } else { 1 };
+        }
+        if i >= chars.len() {
+            return None;
+        }
+        tokens.push(LiteralToken::String(chars[start..i].iter().collect()));
+        i += 1;
+    }
+    (!tokens.is_empty()).then_some(tokens)
 }
 
 /// Read `format` as a scanf-family format string.
@@ -623,6 +821,28 @@ mod tests {
     fn a_positional_format_is_refused_whole() {
         assert_eq!(uses(&printf_reading("%2$s %1$d")), vec![SlotUse::Unknown]);
         assert!(!slot_dereferences_either_direction("%2$s %1$d", 0));
+    }
+
+    #[test]
+    fn positional_directives_name_their_arguments() {
+        assert_eq!(printf_positional_arguments("%s %d"), None);
+        assert_eq!(
+            printf_positional_arguments("%2$s %1$n"),
+            Some(vec![vec!['n'], vec!['s']])
+        );
+        assert_eq!(
+            printf_positional_arguments("%1$s %1$s %%3$s"),
+            Some(vec![vec!['s', 's']])
+        );
+        assert_eq!(
+            printf_positional_arguments("%1$*3$.*2$ls"),
+            Some(vec![vec!['s'], vec!['*'], vec!['*']])
+        );
+        assert_eq!(printf_positional_arguments("%1$s %s"), Some(Vec::new()));
+        assert_eq!(
+            printf_positional_arguments("%3$m %1$zu"),
+            Some(vec![vec!['u']])
+        );
     }
 
     #[test]

@@ -1588,6 +1588,24 @@ pub struct ProjectContext {
     /// to callees whose contract actually forbids aliasing.
     #[serde(default)]
     pub restrict_params: HashMap<String, Vec<usize>>,
+    /// `function name -> indices of its parameters declared pointer to
+    /// const`, for every function any scanned file or resolved header
+    /// defines or declares, an empty list for one with none. The indices of
+    /// every declaration of a name are unioned; a `.c` file's `static`
+    /// functions are left out, a header's kept. A header from outside the
+    /// project speaks only for a name nothing in the project declares
+    /// ([`ConstPointeeParams`]). Lets DCL13-C read a callee's prototype from
+    /// the header that declares it when the calling file has none in scope.
+    #[serde(default)]
+    pub const_pointee_params: Arc<HashMap<String, ConstPointeeParams>>,
+    /// Every object-like macro any scanned file or resolved header defines
+    /// as only string literals and names (`#define PFX "x:"`, glibc's
+    /// `#define PRIx64 __PRI64_PREFIX "x"`), each distinct body as written
+    /// ([`string_literal_macros`](crate::utility::cert_c::format_slots::string_literal_macros)):
+    /// a printf format spelled through them is a literal after
+    /// preprocessing.
+    #[serde(default)]
+    pub string_literal_macros: Arc<HashMap<String, Vec<String>>>,
     /// Function names reachable (including the root itself) from a real
     /// concurrent-execution root: an ISR handler, a thread-spawn entry
     /// point (`pthread_create`/`thrd_create`/`CreateThread`, direct or
@@ -2233,7 +2251,34 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 135;
+const PRESCAN_CACHE_FORMAT: u32 = 139;
+
+/// One function's parameters declared pointer to const
+/// ([`ProjectContext::const_pointee_params`]), and whether the project
+/// itself declares the function. A library header outside the project
+/// declaring a function of the same name (nettle's `#define aes_encrypt
+/// nettle_aes_encrypt` and its prototype) declares another function, so
+/// once a scanned file or project header declares the name, only those
+/// declarations count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConstPointeeParams {
+    /// The parameters any counted declaration declares pointer to const.
+    pub indices: Vec<usize>,
+    /// Whether the counted declarations are the project's own.
+    pub from_project: bool,
+}
+
+impl ConstPointeeParams {
+    /// Fold in one declaration's `indices`, made in the project or not.
+    pub fn merge(&mut self, indices: &[usize], from_project: bool) {
+        if from_project && !self.from_project {
+            self.indices = indices.to_vec();
+            self.from_project = true;
+        } else if from_project == self.from_project {
+            crate::utility::cert_c::ast_utils::union_indices(&mut self.indices, indices);
+        }
+    }
+}
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

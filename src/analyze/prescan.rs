@@ -73,6 +73,11 @@ struct FilePrescanResult {
     /// `function -> restrict-qualified parameter indices` for the functions
     /// this file defines or declares with one.
     restrict_params: HashMap<String, Vec<usize>>,
+    /// `function -> pointer-to-const parameter indices` for every function
+    /// this file defines or declares, an empty list for one with none.
+    const_pointee_params: HashMap<String, Vec<usize>>,
+    /// This file's object-like macros of string literals and names.
+    string_literal_macros: HashMap<String, Vec<String>>,
     /// The file this result came from, header or not (`source_path` is
     /// `.c`-only by design), for naming the origin of a macro definition.
     display_path: String,
@@ -251,6 +256,8 @@ impl FilePrescanResult {
             char_macro_constants: HashMap::new(),
             macro_definition_audit: Default::default(),
             restrict_params: HashMap::new(),
+            const_pointee_params: HashMap::new(),
+            string_literal_macros: HashMap::new(),
             display_path: String::new(),
             struct_field_types: HashMap::new(),
             struct_field_shapes: HashMap::new(),
@@ -452,7 +459,20 @@ fn process_file(
         result.char_macro_constants = const_eval::collect_char_constants(&root, &source);
         result.macro_definition_audit =
             crate::analyze::macro_gaps::audit_definitions(&source, &file_path.to_string_lossy());
-        result.restrict_params = ast_utils::restrict_parameter_indices(&root, &source);
+        // A `static` function in a header is every includer's; one in a
+        // `.c` file is that file's own, read from the file itself.
+        (result.restrict_params, result.const_pointee_params) =
+            ast_utils::prototype_parameter_tables(
+                &root,
+                &source,
+                if is_header {
+                    ast_utils::PrototypeScope::Visible
+                } else {
+                    ast_utils::PrototypeScope::Exported
+                },
+            );
+        result.string_literal_macros =
+            crate::utility::cert_c::format_slots::string_literal_macros(&root, &source);
 
         result.function_summaries = function_summary::compute_summaries(
             &root,
@@ -973,6 +993,9 @@ fn prescan_file_list(
     let mut function_macro_origin: HashMap<String, String> = HashMap::new();
     let mut macro_gaps: Vec<crate::analyze::macro_gaps::MacroGap> = Vec::new();
     let mut restrict_params: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut const_pointee_params: HashMap<String, super::context::ConstPointeeParams> =
+        HashMap::new();
+    let mut string_literal_macros: HashMap<String, Vec<String>> = HashMap::new();
     let mut struct_field_types: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut struct_field_shapes: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut struct_typedef_aliases: HashMap<String, String> = HashMap::new();
@@ -1348,6 +1371,15 @@ fn prescan_file_list(
         const_eval::merge_char_macro_constants(&mut char_macro_constants, r.char_macro_constants);
         for (name, indices) in r.restrict_params {
             restrict_params.entry(name).or_insert(indices);
+        }
+        for (name, indices) in r.const_pointee_params {
+            const_pointee_params
+                .entry(name)
+                .or_default()
+                .merge(&indices, true);
+        }
+        for (name, bodies) in r.string_literal_macros {
+            add_distinct(string_literal_macros.entry(name).or_default(), bodies);
         }
         merge_record_tables(
             &mut struct_field_types,
@@ -2092,6 +2124,8 @@ fn prescan_file_list(
         unresolved_project_headers: HashSet::new(),
         macro_gaps,
         restrict_params,
+        const_pointee_params: Arc::new(const_pointee_params),
+        string_literal_macros: Arc::new(string_literal_macros),
         concurrency_reachable: Arc::new(concurrency_reachable),
         value_only_globals: Arc::new(value_only_globals),
         file_scope_macro_items: Arc::new(file_scope_macro_items),
@@ -9602,8 +9636,25 @@ fn harvest_header_macros(
         }
     }
     let header_audit = crate::analyze::macro_gaps::audit_definitions(hsource, header_path);
-    for (name, indices) in ast_utils::restrict_parameter_indices(root, hsource) {
+    let (header_restrict, header_const_pointee) =
+        ast_utils::prototype_parameter_tables(root, hsource, ast_utils::PrototypeScope::Visible);
+    for (name, indices) in header_restrict {
         context.restrict_params.entry(name).or_insert(indices);
+    }
+    for (name, indices) in header_const_pointee {
+        Arc::make_mut(&mut context.const_pointee_params)
+            .entry(name)
+            .or_default()
+            .merge(&indices, !outside_project);
+    }
+    for (name, bodies) in crate::utility::cert_c::format_slots::string_literal_macros(root, hsource)
+    {
+        add_distinct(
+            Arc::make_mut(&mut context.string_literal_macros)
+                .entry(name)
+                .or_default(),
+            bodies,
+        );
     }
     for (name, m) in header_function_macros {
         match Arc::make_mut(&mut context.function_macros).entry(name) {
@@ -11218,6 +11269,15 @@ pub(crate) fn is_missing_project_header(
         .map(|d| d.to_path_buf())
         .chain(include_search_paths.iter().map(PathBuf::from))
         .any(|root| lookup.dir_exists(&root, parent))
+}
+
+/// `more` appended to `into`, each body not already there once.
+fn add_distinct(into: &mut Vec<String>, more: Vec<String>) {
+    for body in more {
+        if !into.contains(&body) {
+            into.push(body);
+        }
+    }
 }
 
 #[cfg(test)]

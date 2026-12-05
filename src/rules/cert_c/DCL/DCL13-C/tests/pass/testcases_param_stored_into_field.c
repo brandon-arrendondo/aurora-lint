@@ -6,7 +6,9 @@
  * field is later written through elsewhere. The parameter's identity has
  * escaped into the struct, so it must not be recommended as const, even
  * though it is never written through directly. Mirrors CERT wiki's
- * ringbuffer.c:275 ptrBuffer example.
+ * ringbuffer.c:275 ptrBuffer example. `writer` writes through the
+ * pointer member, not through `rb`, so its `rb` is a pointer to const
+ * (const is shallow).
  */
 
 struct ringbuf {
@@ -17,6 +19,6 @@ void ringbuf_init(struct ringbuf *rb, char *buf) {
     rb->data = buf;
 }
 
-void writer(struct ringbuf *rb) {
+void writer(const struct ringbuf *rb) {
     rb->data[0] = 'x';
 }

@@ -6,7 +6,7 @@ use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::node_index::{NearestColumn, NodeIndex};
 use crate::utility::cert_c::pp_tokens;
 use lang_parsing_substrate::query;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 // ============================================================================
@@ -3664,17 +3664,259 @@ fn resolver_parameter_declaration<'a>(
 /// callee -- a call that repeats an argument is undefined only if the
 /// parameter it lands on is restrict-qualified.
 pub fn restrict_parameter_indices(root: &Node, source: &str) -> HashMap<String, Vec<usize>> {
-    fn walk(node: &Node, source: &str, out: &mut HashMap<String, Vec<usize>>) {
+    parameter_indices_where(root, source, is_restrict_parameter)
+}
+
+/// Whether the parameter declaration `p` is `restrict`-qualified.
+fn is_restrict_parameter(p: &Node, source: &str) -> bool {
+    query::find_first_descendant(*p, |n| {
+        n.kind() == "type_qualifier"
+            && matches!(
+                get_node_text(&n, source),
+                "restrict" | "__restrict" | "__restrict__"
+            )
+    })
+    .is_some()
+}
+
+/// Which functions [`const_pointee_parameter_indices`] reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrototypeScope {
+    /// What another translation unit can call: a `static` function is left
+    /// out, since no other file can call it.
+    Exported,
+    /// Every function the file declares, `static` ones too: a header's are
+    /// every includer's, and a `.c` file's are its own calls'.
+    Visible,
+}
+
+/// For every function this file defines or declares, the indices of its
+/// parameters declared as a pointer to `const` one level down
+/// ([`parameter_points_to_const`]), an empty list for one with none, so a
+/// function declared to take only pointers to non-const is known as one. A
+/// caller passing a pointer to one of those parameters hands the callee no
+/// way to write what it points to without a cast: the prototype is the
+/// fact, whatever file defines the function. Every declaration counts: a
+/// parameter is in when any of them declares it so, since prototypes in
+/// different `#if` arms are alternatives and a finding in one build is
+/// reported (ADR-0010). `scope` picks the functions.
+pub fn const_pointee_parameter_indices(
+    root: &Node,
+    source: &str,
+    scope: PrototypeScope,
+) -> HashMap<String, Vec<usize>> {
+    const_pointee_forms(&parameter_forms(root, source), root, source, scope)
+}
+
+/// [`const_pointee_parameter_indices`] over forms already read.
+fn const_pointee_forms(
+    forms: &[ParameterForm],
+    root: &Node,
+    source: &str,
+    scope: PrototypeScope,
+) -> HashMap<String, Vec<usize>> {
+    let type_macros = const_pointer_type_macros(root, source);
+    let keep = |p: &Node, source: &str| parameter_points_to_const(p, source, &type_macros);
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for form in forms {
+        if form.internal && scope == PrototypeScope::Exported {
+            continue;
+        }
+        union_indices(
+            out.entry(form.name.clone()).or_default(),
+            &form.indices_where(source, keep),
+        );
+    }
+    out
+}
+
+/// [`restrict_parameter_indices`] and [`const_pointee_parameter_indices`]
+/// from one walk of the file's prototypes.
+pub fn prototype_parameter_tables(
+    root: &Node,
+    source: &str,
+    scope: PrototypeScope,
+) -> (HashMap<String, Vec<usize>>, HashMap<String, Vec<usize>>) {
+    let forms = parameter_forms(root, source);
+    (
+        first_forms_where(&forms, source, is_restrict_parameter),
+        const_pointee_forms(&forms, root, source, scope),
+    )
+}
+
+/// The object-like macros this file defines, in any arm, as a pointer to
+/// `const` one level deep: `#define __CONST_SOCKADDR_ARG const struct
+/// sockaddr *`, read by its definition rather than its name. A type with
+/// `const` before its one `*`, and nothing after it but the pointer's own
+/// qualifiers.
+pub fn const_pointer_type_macros(root: &Node, source: &str) -> HashSet<String> {
+    fn walk(node: &Node, source: &str, out: &mut HashSet<String>) {
+        for child in node.child_nodes() {
+            match child.kind() {
+                "preproc_def" => {
+                    let (Some(name), Some(value)) = (
+                        child.child_by_field_name("name"),
+                        child.child_by_field_name("value"),
+                    ) else {
+                        continue;
+                    };
+                    if is_const_pointer_type(get_node_text(&value, source)) {
+                        out.insert(get_node_text(&name, source).to_string());
+                    }
+                }
+                kind if kind.starts_with("preproc_")
+                    || kind == "linkage_specification"
+                    || kind == "declaration_list" =>
+                {
+                    walk(&child, source, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn is_const_pointer_type(body: &str) -> bool {
+        let Some((pointee, after)) = body.split_once('*') else {
+            return false;
+        };
+        let words: Vec<&str> = pointee.split_whitespace().collect();
+        let word = |w: &&str| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        words.len() >= 2
+            && words.iter().all(word)
+            && words.contains(&"const")
+            && after.split_whitespace().all(|w| {
+                matches!(
+                    w,
+                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
+                )
+            })
+    }
+    let mut out = HashSet::new();
+    walk(root, source, &mut out);
+    out
+}
+
+/// Add `more` to the sorted index list `into`, keeping it sorted and free of
+/// duplicates.
+pub fn union_indices(into: &mut Vec<usize>, more: &[usize]) {
+    into.extend_from_slice(more);
+    into.sort_unstable();
+    into.dedup();
+}
+
+/// Whether a `parameter_declaration` declares a pointer to `const` one
+/// level deep: `const T *p`, `const T *const p`, `const T s[]` or
+/// `const T *` unnamed, or a plain `p` of a type spelled by one of
+/// `type_macros` ([`const_pointer_type_macros`]: glibc's
+/// `__CONST_SOCKADDR_ARG __addr`). Not `T *const p` (the pointer's own
+/// qualifier), and not `const T **p` or `const T *v[]`, whose pointee is a
+/// pointer the callee may write.
+pub fn parameter_points_to_const(
+    param: &Node,
+    source: &str,
+    type_macros: &HashSet<String>,
+) -> bool {
+    let declarator = param.child_by_field_name("declarator");
+    if declarator.is_none_or(|d| d.kind() == "identifier")
+        && param
+            .child_by_field_name("type")
+            .is_some_and(|t| type_macros.contains(get_node_text(&t, source)))
+    {
+        return true;
+    }
+    let const_specifier = param
+        .child_nodes()
+        .any(|c| c.kind() == "type_qualifier" && get_node_text(&c, source) == "const");
+    let Some(declarator) = param.child_by_field_name("declarator") else {
+        return false;
+    };
+    let one_level = matches!(
+        declarator.kind().trim_start_matches("abstract_"),
+        "pointer_declarator" | "array_declarator"
+    ) && declarator
+        .child_by_field_name("declarator")
+        .is_none_or(|inner| {
+            !inner.kind().ends_with("pointer_declarator")
+                && !inner.kind().ends_with("array_declarator")
+        });
+    const_specifier && one_level
+}
+
+/// The indices of each function's (or function pointer's) parameters that
+/// `keep` accepts, for every one this file defines or declares, by name:
+/// the first declaration with any.
+fn parameter_indices_where(
+    root: &Node,
+    source: &str,
+    keep: impl Fn(&Node, &str) -> bool + Copy,
+) -> HashMap<String, Vec<usize>> {
+    first_forms_where(&parameter_forms(root, source), source, keep)
+}
+
+/// Per name, the indices `keep` accepts in the first undamaged form that
+/// has any.
+fn first_forms_where(
+    forms: &[ParameterForm],
+    source: &str,
+    keep: impl Fn(&Node, &str) -> bool + Copy,
+) -> HashMap<String, Vec<usize>> {
+    let mut out = HashMap::new();
+    for form in forms.iter().filter(|f| !f.damaged) {
+        let indices = form.indices_where(source, keep);
+        if !indices.is_empty() {
+            out.entry(form.name.clone()).or_insert(indices);
+        }
+    }
+    out
+}
+
+/// One declaration's or definition's parameter list, as
+/// [`parameter_forms`] reads it.
+struct ParameterForm<'a> {
+    name: String,
+    /// Its `parameter_declaration`s, in order.
+    params: Vec<Node<'a>>,
+    /// Declared `static`.
+    internal: bool,
+    /// Read from a parser `ERROR` a macro after the parameter list caused
+    /// ([`prototypes_damaged_by_a_trailing_macro`]).
+    damaged: bool,
+}
+
+impl ParameterForm<'_> {
+    /// The indices of the parameters `keep` accepts.
+    fn indices_where(&self, source: &str, keep: impl Fn(&Node, &str) -> bool) -> Vec<usize> {
+        self.params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| keep(p, source))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// Every function (or function pointer) this file defines or declares, in
+/// file order, with its parameter list.
+fn parameter_forms<'a>(root: &Node<'a>, source: &str) -> Vec<ParameterForm<'a>> {
+    fn walk<'a>(node: &Node<'a>, source: &str, out: &mut Vec<ParameterForm<'a>>) {
+        if node.kind() == "ERROR" {
+            for (declarator, internal) in prototypes_damaged_by_a_trailing_macro(node, source) {
+                record(&declarator, source, internal, true, out);
+            }
+        }
         for child in node.child_nodes() {
             match child.kind() {
                 "function_definition" | "declaration" => {
                     // A function's own list; failing that, a function
                     // pointer's (`void (*fp)(int *restrict, int *restrict)`),
-                    // since a call through it is undefined the same way.
+                    // since a call through it reads the same list.
                     let declarator = own_function_declarator(&child)
                         .or_else(|| first_function_declarator(&child));
                     if let Some(declarator) = declarator {
-                        record_restrict_params(&declarator, source, out);
+                        let internal = child.child_nodes().any(|c| {
+                            c.kind() == "storage_class_specifier"
+                                && get_node_text(&c, source) == "static"
+                        });
+                        record(&declarator, source, internal, false, out);
                     }
                 }
                 kind if kind.starts_with("preproc_")
@@ -3688,10 +3930,12 @@ pub fn restrict_parameter_indices(root: &Node, source: &str) -> HashMap<String, 
             }
         }
     }
-    fn record_restrict_params(
-        declarator: &Node,
+    fn record<'a>(
+        declarator: &Node<'a>,
         source: &str,
-        out: &mut HashMap<String, Vec<usize>>,
+        internal: bool,
+        damaged: bool,
+        out: &mut Vec<ParameterForm<'a>>,
     ) {
         let Some(name_node) = declarator.child_by_field_name("declarator") else {
             return;
@@ -3707,28 +3951,66 @@ pub fn restrict_parameter_indices(root: &Node, source: &str) -> HashMap<String, 
         let Some(params) = declarator.child_by_field_name("parameters") else {
             return;
         };
-        let indices: Vec<usize> = params
-            .named_child_nodes()
-            .filter(|p| p.kind() == "parameter_declaration")
-            .enumerate()
-            .filter(|(_, p)| {
-                query::find_first_descendant(*p, |n| {
-                    n.kind() == "type_qualifier"
-                        && matches!(
-                            get_node_text(&n, source),
-                            "restrict" | "__restrict" | "__restrict__"
-                        )
-                })
-                .is_some()
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if !indices.is_empty() {
-            out.entry(name).or_insert(indices);
-        }
+        out.push(ParameterForm {
+            name,
+            params: params
+                .named_child_nodes()
+                .filter(|p| p.kind() == "parameter_declaration")
+                .collect(),
+            internal,
+            damaged,
+        });
     }
-    let mut out = HashMap::new();
+    let mut out = Vec::new();
     walk(root, source, &mut out);
+    out
+}
+
+/// The prototypes in a parser `ERROR` that a macro after the parameter list
+/// broke: glibc's `extern long strtol (const char *, char **, int) __THROW
+/// __nonnull ((1));` parses as an `ERROR` holding the specifiers and a
+/// `function_declarator` with the macro inside it, not as a `declaration`.
+/// A `function_declarator` (or a pointer to one) counts when its nearest
+/// preceding sibling is a type, so a call or an expression that happens to
+/// sit in the same damaged region is not taken for a prototype. Each comes
+/// with whether `static` stands among the specifiers before it.
+fn prototypes_damaged_by_a_trailing_macro<'a>(
+    error: &Node<'a>,
+    source: &str,
+) -> Vec<(Node<'a>, bool)> {
+    const TYPES: &[&str] = &[
+        "primitive_type",
+        "sized_type_specifier",
+        "type_identifier",
+        "struct_specifier",
+        "union_specifier",
+        "enum_specifier",
+        "macro_type_specifier",
+    ];
+    let children: Vec<Node<'a>> = error.named_child_nodes().collect();
+    let mut out = Vec::new();
+    for (at, child) in children.iter().enumerate() {
+        let declarator = match child.kind() {
+            "function_declarator" => Some(*child),
+            "pointer_declarator" => first_function_declarator(child),
+            _ => None,
+        };
+        let Some(declarator) = declarator else {
+            continue;
+        };
+        if at == 0 || !TYPES.contains(&children[at - 1].kind()) {
+            continue;
+        }
+        let internal = children[..at]
+            .iter()
+            .rev()
+            .take_while(|c| {
+                TYPES.contains(&c.kind())
+                    || matches!(c.kind(), "type_qualifier" | "storage_class_specifier")
+            })
+            .any(|c| c.kind() == "storage_class_specifier" && get_node_text(c, source) == "static");
+        out.push((declarator, internal));
+    }
     out
 }
 

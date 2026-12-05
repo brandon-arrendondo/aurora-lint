@@ -13509,3 +13509,163 @@ fn a_typedef_only_a_file_the_copy_does_not_include_declares_is_no_type_there() {
         2
     );
 }
+
+#[test]
+fn a_macro_of_a_function_name_reads_only_when_the_function_does_too() {
+    // DCL13-C: the header declares `get_config` a function taking a
+    // pointer to non-const in one build and a macro that drops its
+    // argument in the other; `uses` hands `cf` to it, and `const` there
+    // would not compile in the first build. `fill` is `main.c`'s own
+    // function, which writes, whatever another file's `#define fill`
+    // reads.
+    let header = "struct cf { int x; };\n\
+                  struct cfg { int y; };\n\
+                  #ifdef USE_SSL\n\
+                  struct cfg *get_config(struct cf *cf);\n\
+                  #else\n\
+                  #define get_config(a) 0\n\
+                  #endif\n";
+    let other = "#define fill(x) ((void)(x))\n\
+                 int other(void) { return 0; }\n";
+    let user = "#include \"vtls.h\"\n\
+                int uses(struct cf *cf) { struct cfg *c = get_config(cf); return c ? c->y : 0; }\n\
+                static void fill(char *p) { *p = 0; }\n\
+                void g(char *q) { fill(q); }\n";
+    let found = findings_in_main(
+        &[("vtls.h", header), ("other.c", other), ("main.c", user)],
+        "DCL13-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_static_function_speaks_only_for_its_own_file() {
+    // DCL13-C: another file's `static int helper(const char *)` is not the
+    // `helper` that `main.c` links against, whose header takes `char *`, so
+    // `q` may be written. A `static` function `main.c` defines below its
+    // call, and a `static inline` one in a header, are the callees there,
+    // and both read.
+    let header = "void helper(char *s);\n\
+                  static inline int peek(const char *s) { return *s; }\n";
+    let other = "static int helper(const char *s) { return *s; }\n\
+                 int other_use(const char *s) { return helper(s); }\n";
+    let user = "#include \"api.h\"\n\
+                void linked(char *q) { helper(q); }\n\
+                int own_static(char *r) { return later(r); }\n\
+                static int later(const char *s) { return *s; }\n\
+                int header_static(char *t) { return peek(t); }\n";
+    let found = findings_in_main(
+        &[("api.h", header), ("other.c", other), ("main.c", user)],
+        "DCL13-C",
+    );
+    let lines: Vec<usize> = found
+        .iter()
+        .map(|f| f["line"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(lines, [3, 5], "{found:?}");
+}
+
+#[test]
+fn a_header_type_macro_of_a_pointer_to_const_declares_a_read() {
+    // DCL13-C: the header spells `send_to`'s address parameter through a
+    // `#define` of `const struct addr *`, as glibc spells `sendto`'s, so
+    // `drv`'s member handed there is only read; `get_name`'s macro spells a
+    // pointer to non-const, which may write.
+    let header = "struct addr { int family; };\n\
+                  #define CONST_ADDR_ARG const struct addr *\n\
+                  #define ADDR_ARG struct addr *\n\
+                  long send_to(int fd, CONST_ADDR_ARG to, unsigned len);\n\
+                  int get_name(int fd, ADDR_ARG to, unsigned *len);\n";
+    let user = "#include \"net.h\"\n\
+                struct drv { struct addr peer; int fd; };\n\
+                long sent(struct drv *drv) { return send_to(drv->fd, &drv->peer, 4); }\n\
+                int named(struct drv *drv, unsigned *n) { return get_name(drv->fd, &drv->peer, n); }\n";
+    let found = findings_in_main(&[("net.h", header), ("main.c", user)], "DCL13-C");
+    let lines: Vec<usize> = found
+        .iter()
+        .map(|f| f["line"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(lines, [3], "{found:?}");
+}
+
+#[test]
+fn a_library_header_s_printf_macro_prototype_and_format_macros_are_read() {
+    // DCL13-C: the header fortifies `printf` the way a C library does
+    // (a call of a name reserved to the implementation), declares
+    // `to_long` with an attribute macro after its parameter list, and
+    // spells a conversion through object-like macros. `show` and `parse`
+    // only read through their pointers; `count` hands its pointer to a
+    // `%n` the macro spells, which stores through it.
+    let header = "extern int printf(const char *format, ...);\n\
+                  extern int __printf_chk(int flag, const char *format, ...);\n\
+                  #define printf(...) __printf_chk(1, __VA_ARGS__)\n\
+                  #define __THROW __attribute__((__nothrow__))\n\
+                  extern long to_long(const char *nptr, char **endptr, int base) __THROW;\n\
+                  #define PRI_PREFIX \"l\"\n\
+                  #define PRI_LONG PRI_PREFIX \"d\"\n\
+                  #define COUNT_FMT \"%n\"\n";
+    let user = "#include \"lib.h\"\n\
+                void show(char *s, long v) { printf(\"%s=%\" PRI_LONG, s, v); }\n\
+                long parse(char *s) { char *end; return to_long(s, &end, 0); }\n\
+                void count(int *n) { printf(COUNT_FMT, n); }\n";
+    let found = findings_in_main(&[("lib.h", header), ("main.c", user)], "DCL13-C");
+    let lines: Vec<usize> = found
+        .iter()
+        .map(|f| f["line"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(lines, [2, 3], "{found:?}");
+}
+
+/// A header outside the project declares another function of a name the
+/// project declares itself, as a crypto library renaming its own
+/// `block_encrypt` does: the project's `void *ctx` prototype is the one a
+/// call reaches, so `seal`'s key may be written. `block_check` is only
+/// the project's, declared `const void *`, so `check`'s key is only read.
+#[test]
+fn dcl13_an_outside_header_does_not_speak_for_a_function_the_project_declares() {
+    let project = fixtures().join("dcl13_outside_header_declares_another_function_of_the_name");
+    let proj = project.join("proj");
+    let lib = project.join("lib");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let (code, _, stderr) = run_aurora_lint(&[
+        proj.join("main.c").to_str().unwrap(),
+        "-d",
+        proj.to_str().unwrap(),
+        "-I",
+        lib.to_str().unwrap(),
+        "--rules",
+        "DCL13-C",
+        "--profile",
+        "strict",
+        "-e",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let found: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let lines: Vec<u64> = found.iter().map(|f| f["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [4], "{found:?}");
+}
+
+#[test]
+fn a_callee_a_header_declares_pointer_to_const_reads_what_it_is_handed() {
+    // DCL13-C: a member array handed to a callee the header declares
+    // `const unsigned char *` is only read, so `c` could point to const;
+    // handed to one declared `unsigned char *`, it may be written. Neither
+    // callee is declared in `main.c` itself.
+    let header = "struct conf { unsigned char addr[6]; };\n\
+                  int addr_ok(const unsigned char *addr);\n\
+                  void addr_set(unsigned char *addr);\n\
+                  int copy_out(unsigned char *dst, const unsigned char *src, int n);\n";
+    let user = "#include \"api.h\"\n\
+                int read_only(struct conf *c) { return addr_ok(c->addr); }\n\
+                void written(struct conf *c) { addr_set(c->addr); }\n\
+                int copied(struct conf *c, unsigned char *out) { return copy_out(out, c->addr, 6); }\n";
+    let found = findings_in_main(&[("api.h", header), ("main.c", user)], "DCL13-C");
+    let lines: Vec<usize> = found
+        .iter()
+        .map(|f| f["line"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(lines, [2, 4], "{found:?}");
+}
