@@ -16,7 +16,7 @@ use crate::utility::cert_c::ast_utils::{
     self, get_node_text, get_sanitized_node_text, ScopeDeclarations,
 };
 use crate::utility::cert_c::data_model::{self, Rank};
-use crate::utility::cert_c::expr_type::{integer_literal_width, FileTypes, TypeEnv};
+use crate::utility::cert_c::expr_type::{self, integer_literal_width, FileTypes, TypeEnv};
 use crate::utility::cert_c::float_typing;
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::overflow_helpers;
@@ -2423,6 +2423,22 @@ impl Int30C {
                 }
                 if self.is_pointer_arithmetic(node, source, type_map, None, None) {
                     return false;
+                }
+                // The operation is done in its operands' PROMOTED type
+                // (C11 6.3.1.1, 6.3.1.8): `p->h + p->h` on two `unsigned
+                // short` members, or `b->size + 1` on a narrow unsigned
+                // bit-field, is `int` arithmetic, which cannot wrap as
+                // unsigned; where it can overflow, that is INT32-C's
+                // finding. Read from the operation's own type, so only an
+                // operation known to be done in a signed type is passed
+                // over, and its operands are still looked into. A type that
+                // depends on a width the data model leaves open (`unsigned
+                // short` under ISO C may promote to `unsigned int`) is
+                // unknown and keeps the reading below.
+                if expr_type::expr_type(node, source, type_map.env)
+                    .is_some_and(|ty| ty.is_integer() && ty.is_unsigned() == Some(false))
+                {
+                    return recurse(&left) || recurse(&right);
                 }
                 self.is_unsigned_type(&self.infer_type(node, source, type_map))
                     || self.is_unsigned_type(&self.infer_type(&left, source, type_map))

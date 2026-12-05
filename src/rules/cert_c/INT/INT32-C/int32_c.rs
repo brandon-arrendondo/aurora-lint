@@ -820,6 +820,23 @@ impl Int32C {
     /// covers. Shared by [`check_binary_operation`] and
     /// [`check_assignment_operation`], both of which have `left`/`right`
     /// fields.
+    /// Whether the signed addition `node` provably stays in the range of the
+    /// type it is done in, from its operands' bounds
+    /// ([`const_eval::operation_stays_in_its_type`]).
+    fn addition_stays_in_its_type(&self, node: &Node, source: &str, type_map: &FileTypes) -> bool {
+        let macros = self.current_macros.borrow();
+        let vra_ranges = self.vra_var_ranges_at(node, source);
+        const_eval::operation_stays_in_its_type(
+            node,
+            source,
+            &macros,
+            vra_ranges.as_ref(),
+            type_map.env,
+            self.data_model.get(),
+            const_eval::OperationsChecked::Signed,
+        ) == Some(true)
+    }
+
     fn operands_are_floating(&self, node: &Node, source: &str, env: &TypeEnv) -> bool {
         ["left", "right"].iter().any(|f| {
             node.child_by_field_name(f).is_some_and(|n| {
@@ -877,6 +894,18 @@ impl Int32C {
                 // lands. An unresolved destination proves nothing, so it does
                 // not skip.
                 if self.result_fits_destination(node, source, type_map, site) {
+                    return;
+                }
+
+                // Skip an addition its operands' bounds keep inside the type
+                // it is done in, as the size path does: `(n >> 24) + 1` on an
+                // `int n` of a known width cannot reach `INT_MAX`. Not for a
+                // result stored back into a narrower type, which is the
+                // truncating-store channel and is checked against the
+                // destination above.
+                if !self.result_is_narrow_store(node, source, type_map, site)
+                    && self.addition_stays_in_its_type(node, source, type_map)
+                {
                     return;
                 }
 
@@ -3829,9 +3858,11 @@ impl Int32C {
     /// `INT_MIN`), or an `update_expression`. A `pointer_expression`'s `*`
     /// is a deref, and a `sizeof` is a compile-time constant whose operand
     /// is unevaluated -- neither can overflow, so `sizeof` is not descended
-    /// into at all. Operator set matches `contains_arithmetic`'s
-    /// deliberately (`%` excluded) so this stays an FP fix and does not
-    /// widen what the check fires on.
+    /// into at all. Operator set matches `contains_arithmetic`'s (`%`
+    /// excluded), plus `<<`: a left shift is a multiplication by `2^k`, and
+    /// `a << 24` on a promoted `uint8_t` overflows `int` as `a * 16777216`
+    /// does. A shift by an amount that may reach the width is INT34-C's
+    /// finding, which reports it, and is not reported here.
     fn node_contains_arithmetic(&self, node: &Node, source: &str) -> bool {
         if node.kind() == "sizeof_expression" {
             return false;
@@ -3844,7 +3875,7 @@ impl Int32C {
                 if let Some(child) = node.child(i) {
                     if matches!(
                         get_node_text(&child, source),
-                        "+" | "-" | "*" | "/" | "++" | "--"
+                        "+" | "-" | "*" | "/" | "<<" | "++" | "--"
                     ) {
                         return true;
                     }

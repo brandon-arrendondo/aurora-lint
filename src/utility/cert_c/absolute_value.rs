@@ -509,6 +509,14 @@ pub fn value_bounds(
                             within((lo, hi))
                         })
                 }
+                Some(op @ ("<<" | ">>")) => operand("left")
+                    .zip(operand("right"))
+                    .and_then(|(left, amount)| shift_bounds(op, left, amount, values_of(node)?))
+                    .and_then(within),
+                Some(op @ ("&" | "|" | "^")) => operand("left")
+                    .zip(operand("right"))
+                    .and_then(|(left, right)| bitwise_bounds(op, left, right))
+                    .and_then(within),
                 _ => None,
             }
         }
@@ -540,6 +548,70 @@ pub fn value_bounds(
         _ => None,
     };
     derived.or_else(own)
+}
+
+/// Bounds on `x << k` or `x >> k`, from `x` in `left` and `k` in `amount`,
+/// for a shift whose result, the promoted left operand, has the values
+/// `result`. `None` when an amount may be negative or reach the width of
+/// that type (undefined, INT34-C's), and for `<<` of a value that may be
+/// negative (undefined too, C11 6.5.7p4).
+///
+/// A left shift of a non-negative value is `x * 2^k` while it stays in
+/// range, and the caller holds the result to its type. A right shift of a
+/// non-negative value is `x / 2^k` (6.5.7p5). Of a negative value it is
+/// implementation-defined: the bounds cover both what an arithmetic shift
+/// gives (`floor(x / 2^k)`) and what a logical one does (the unsigned
+/// pattern shifted, at most `(2^N - 1) >> k`), which needs the type's exact
+/// width `N`, so an open width leaves the shift unbounded.
+fn shift_bounds(
+    op: &str,
+    (a, b): (i128, i128),
+    (s0, s1): (i128, i128),
+    result: IntegerValues,
+) -> Option<(i128, i128)> {
+    if s0 < 0 || s1 >= i128::from(result.width.min) {
+        return None;
+    }
+    let (s0, s1) = (u32::try_from(s0).ok()?, u32::try_from(s1).ok()?);
+    if op == "<<" {
+        if a < 0 {
+            return None;
+        }
+        return Some((a.checked_shl(s0)?, b.checked_shl(s1)?));
+    }
+    let lo = if a >= 0 { a >> s1 } else { a >> s0 };
+    let arithmetic_hi = if b >= 0 { b >> s0 } else { b >> s1 };
+    if a >= 0 {
+        return Some((lo, arithmetic_hi));
+    }
+    let width = result.width.max.filter(|max| *max == result.width.min)?;
+    let logical_hi = ((1i128 << width) - 1) >> s0;
+    Some((lo.min(0), arithmetic_hi.max(logical_hi)))
+}
+
+/// Bounds on `x & y`, `x | y` or `x ^ y` when both operands are known to be
+/// non-negative: an `&` is no greater than either, and an `|` or `^` sets no
+/// bit above the highest either has. `None` when either may be negative,
+/// whose bits the representation decides.
+fn bitwise_bounds(op: &str, (a, b): (i128, i128), (c, d): (i128, i128)) -> Option<(i128, i128)> {
+    if a < 0 || c < 0 {
+        return None;
+    }
+    if op == "&" {
+        return Some((0, b.min(d)));
+    }
+    let highest = b.max(d);
+    let mask = if highest == 0 {
+        0
+    } else {
+        let bits = 128 - highest.leading_zeros();
+        if bits >= 127 {
+            return None;
+        }
+        (1i128 << bits) - 1
+    };
+    let lo = if op == "|" { a.max(c) } else { 0 };
+    Some((lo, mask))
 }
 
 /// How an operand compares with the most negative value of the signed
