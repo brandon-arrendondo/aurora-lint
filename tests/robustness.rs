@@ -1977,7 +1977,12 @@ fn time_series(
 /// its reading of which of the alias's definitions are in force at a call,
 /// and one function of guards against a name it never declares under
 /// STR31-C times that rule's tracing of a terminator store's index through
-/// the guards.
+/// the guards. Under EXP33-C, a structure with one anonymous union of many
+/// members, defined in two `#if` arms, times the merging of each arm's
+/// union into one storage, and structures nested four deep, each with many
+/// members of the next one's type, time the reading of member types, which
+/// a layout copied under every member path makes grow as the fourth power
+/// of the members.
 /// Each series' time must grow no faster than [`SIZE_SERIES_MAX_SLOPE`]
 /// over its sizes, so a step that rescans the whole file per item fails
 /// here rather than as a watchdog hang on a large real file. Every series'
@@ -1987,7 +1992,7 @@ fn time_series(
 #[ignore = "size series: run in release with --ignored (CI robustness job)"]
 fn generated_size_series_scale_near_linearly() {
     let _runner = timed();
-    let series: [Series; 14] = [
+    let series: [Series; 16] = [
         (
             "one_line_functions",
             Some("MSC04-C"),
@@ -2067,8 +2072,47 @@ fn generated_size_series_scale_near_linearly() {
             guards_against_an_unresolved_name,
             128,
         ),
+        (
+            "anonymous_union_in_two_arms",
+            Some("EXP33-C"),
+            anonymous_union_in_two_arms,
+            500,
+        ),
+        (
+            "nested_member_fan_out",
+            Some("EXP33-C"),
+            nested_member_fan_out,
+            8,
+        ),
     ];
     assert_series_near_linear(&series);
+}
+
+/// A structure with an anonymous union of `n` members, defined in two `#if`
+/// arms, and a function writing one member of it and reading another.
+fn anonymous_union_in_two_arms(n: usize) -> Vec<u8> {
+    let members: String = (0..n).map(|k| format!("int u{k}; ")).collect();
+    format!(
+        "#ifdef A\nstruct U {{ int tag; union {{ {members}}}; }};\n#else\n\
+         struct U {{ int tag; union {{ {members}long extra; }}; }};\n#endif\n\
+         int g(void) {{ struct U s; s.u0 = 1; return s.tag; }}\n"
+    )
+    .into_bytes()
+}
+
+/// Structures nested four deep, each with `n` members of the next one's
+/// type, and a function writing one member of the outermost and reading
+/// one deep below another.
+fn nested_member_fan_out(n: usize) -> Vec<u8> {
+    let mut out = String::from("struct L4 { int v; };\n");
+    for level in (0..4).rev() {
+        let members: String = (0..n)
+            .map(|k| format!("struct L{} m{k}; ", level + 1))
+            .collect();
+        out.push_str(&format!("struct L{level} {{ {members}int z; }};\n"));
+    }
+    out.push_str("int h(void) { struct L0 x; x.z = 1; return x.m0.m0.m0.m0.v; }\n");
+    out.into_bytes()
 }
 
 /// One function that holds an alias into an array and computes one flat

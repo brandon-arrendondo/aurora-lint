@@ -8,9 +8,11 @@ use super::cfg::{BasicBlock, BlockId, CfgEdge, FunctionCfg};
 use super::const_eval;
 use super::dataflow::{find_node_at_range, StatementLookup};
 use super::macro_expand::FunctionMacro;
+use super::name_writes::strip_parens;
 use crate::utility::cert_c::node_children::NodeChildren;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use tree_sitter::Node;
 
@@ -151,6 +153,28 @@ pub struct VarInfo {
     /// it is set, no later constant-offset write starts an element set:
     /// `q = p; p[0] = 1; q[3] = 7` writes element 3 too.
     pub elements_escaped: bool,
+    /// The layout of the structure type the variable is declared with, when
+    /// the file holds the definition in scope at the declaration
+    /// ([`StructureLayouts::resolve`]): a structure (not a union, an array or
+    /// a pointer) whose members a write to one of them leaves apart. A write
+    /// to one member of a union initializes its storage, so a union is never
+    /// one.
+    pub structure: Option<Arc<StructureLayout>>,
+    /// The members of a structure written so far, by name, while writes to
+    /// its members (`s.a = 1`, `s.a.x = 1`, `s.a[0] = 1`) are all it has had
+    /// on every path: `Some` only with [`InitState::Initialized`], set by the
+    /// first such write to an uninitialized structure. A read of a member
+    /// outside it reads one never written (`s.a = 1; use(s.b);`). `None`
+    /// means the structure was written whole (by an initializer, an
+    /// assignment, a copy into it, or a call it is handed to), or is not
+    /// tracked by member. The set is a must-set: paths join to the members
+    /// both wrote, as an object written on only one path is maybe
+    /// uninitialized.
+    /// The set holds each storage by its number in the layout
+    /// ([`StructureLayout::storage_id`]), sorted, and is shared between the
+    /// states it passes through unchanged, copied only when a write changes
+    /// it.
+    pub members_written: Option<Arc<Vec<u32>>>,
 }
 
 impl VarInfo {
@@ -166,7 +190,30 @@ impl VarInfo {
             allocation_count: None,
             elements_written: None,
             elements_escaped: false,
+            structure: None,
+            members_written: None,
         }
+    }
+
+    /// The variable written whole: its state Initialized, and every member
+    /// with it.
+    pub fn initialize(&mut self) {
+        self.state = InitState::Initialized;
+        self.members_written = None;
+    }
+
+    /// Whether `member` of this structure is one its writes so far leave
+    /// unwritten on some path ([`VarInfo::members_written`]).
+    pub fn member_unwritten(&self, member: &str) -> bool {
+        let id = self
+            .structure
+            .as_ref()
+            .and_then(|layout| layout.storage_id(member));
+        self.state == InitState::Initialized
+            && self
+                .members_written
+                .as_ref()
+                .is_some_and(|written| id.is_none_or(|id| written.binary_search(&id).is_err()))
     }
 
     /// Whether the element at `offset` of the buffer this variable points to
@@ -210,8 +257,79 @@ fn join_elements(a: &VarInfo, b: &VarInfo, state: InitState) -> Option<BTreeSet<
     }
 }
 
+/// The members of a structure written on both of two joining paths, when
+/// the join leaves it Initialized: a path that wrote it whole wrote every
+/// member, so the other path's members are those both wrote. A storage
+/// holding an array is kept when either path wrote it, as a plain array
+/// written on one path is ([`StructureLayout::array_storage_ids`]): an
+/// element write in a loop that may not run fills it as far as an
+/// element read is concerned.
+fn join_members(a: &VarInfo, b: &VarInfo, state: InitState) -> Option<Arc<Vec<u32>>> {
+    if state != InitState::Initialized {
+        return None;
+    }
+    let arrays: &[u32] = a
+        .structure
+        .as_deref()
+        .map(|layout| layout.array_storage_ids.as_slice())
+        .unwrap_or(&[]);
+    let joined = join_member_sets(&a.members_written, &b.members_written);
+    if arrays.is_empty() {
+        return joined;
+    }
+    let mut joined = joined?;
+    let either = |id: u32| {
+        [&a.members_written, &b.members_written]
+            .iter()
+            .any(|side| side.as_ref().is_none_or(|w| w.binary_search(&id).is_ok()))
+    };
+    for &id in arrays {
+        if either(id) {
+            if let Err(at) = joined.binary_search(&id) {
+                Arc::make_mut(&mut joined).insert(at, id);
+            }
+        }
+    }
+    Some(joined)
+}
+
+/// The members both of two sets hold, a missing set holding every member.
+fn join_member_sets(a: &Option<Arc<Vec<u32>>>, b: &Option<Arc<Vec<u32>>>) -> Option<Arc<Vec<u32>>> {
+    match (a, b) {
+        (Some(x), Some(y)) if Arc::ptr_eq(x, y) || x == y => Some(Arc::clone(x)),
+        (Some(x), Some(y)) => {
+            // Both sorted: walk them side by side.
+            let (mut i, mut j, mut both) = (0, 0, Vec::new());
+            while i < x.len() && j < y.len() {
+                match x[i].cmp(&y[j]) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => {
+                        both.push(x[i]);
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            Some(Arc::new(both))
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (None, None) => None,
+    }
+}
+
 /// State map: variable name -> VarInfo.
 pub type InitStateMap = HashMap<String, VarInfo>;
+
+/// Whether two facts about one variable track it by the same structure
+/// layout.
+fn same_structure(a: &Option<Arc<StructureLayout>>, b: &Option<Arc<StructureLayout>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
 
 /// Join two state maps (union of keys, lattice join per key).
 /// Variables present in one map but not the other are copied as-is from
@@ -224,6 +342,11 @@ fn join_states(a: &InitStateMap, b: &InitStateMap) -> InitStateMap {
         let state = entry.state.join(info_b.state);
         entry.elements_written = join_elements(entry, info_b, state);
         entry.elements_escaped |= info_b.elements_escaped;
+        entry.members_written = join_members(entry, info_b, state);
+        if !same_structure(&entry.structure, &info_b.structure) {
+            entry.structure = None;
+            entry.members_written = None;
+        }
         entry.state = state;
     }
     result
@@ -238,6 +361,11 @@ fn join_var_info(a: &VarInfo, b: &VarInfo) -> VarInfo {
         state,
         elements_written: join_elements(a, b, state),
         elements_escaped: a.elements_escaped || b.elements_escaped,
+        members_written: join_members(a, b, state),
+        structure: a
+            .structure
+            .clone()
+            .filter(|_| same_structure(&a.structure, &b.structure)),
         is_unsigned_char: a.is_unsigned_char || b.is_unsigned_char,
         is_array: a.is_array || b.is_array,
         is_static: a.is_static || b.is_static,
@@ -275,12 +403,16 @@ fn join_with_goto(normal_path: &InitStateMap, goto_path: &InitStateMap) -> InitS
             (Some(ia), Some(ib)) => {
                 let mut merged = ia.clone();
                 merged.state = ia.state.join(ib.state);
+                merged.members_written = join_members(ia, ib, merged.state);
                 result.insert(var.clone(), merged);
             }
             (Some(ia), None) => {
                 // Variable declared on normal path, skipped by goto
                 let mut merged = ia.clone();
                 merged.state = ia.state.join(InitState::Uninitialized);
+                if merged.state != InitState::Initialized {
+                    merged.members_written = None;
+                }
                 result.insert(var.clone(), merged);
             }
             (None, Some(ib)) => {
@@ -633,6 +765,13 @@ pub struct InitAnalysisConfig {
     /// initializer that invokes one is classified as its expansion, so
     /// `#define my_malloc(n) malloc(n)` allocates as `malloc` does.
     pub function_macros: Arc<HashMap<String, FunctionMacro>>,
+    /// The structures the file defines, by the scope of each definition
+    /// ([`structure_layouts`]): a variable declared with one has its members
+    /// tracked one by one ([`VarInfo::members_written`]).
+    pub structure_layouts: Arc<StructureLayouts>,
+    /// What the transfer reads again each time a read replays its block,
+    /// kept the first time it is read.
+    pub memo: TransferMemo,
 }
 
 // ---------------------------------------------------------------------------
@@ -697,6 +836,206 @@ fn process_statement(
             find_and_process_init_expressions(node, source, state, tracked_vars, config);
         }
     }
+    apply_nested_member_writes(node, source, state, None, config);
+}
+
+/// The numbers of the storages a member write covers
+/// ([`member_storage_ids`]), `None` where they are not known.
+type StorageIds = Option<Rc<[u32]>>;
+
+/// A layout's address with an lvalue's node and byte range.
+type NodeKey = (usize, usize, usize, usize);
+
+/// The variable and member of each member write a statement nests
+/// ([`nested_member_writes`]).
+type MemberWrites = Rc<[(String, String)]>;
+
+/// [`StorageIds`] with the layout they number, kept alive so its address
+/// names no other layout while the memo lives.
+type KeptStorageIds = (Arc<StructureLayout>, StorageIds);
+
+/// What [`process_statement`] would otherwise work out anew each time a
+/// read replays a block from its top, which a block of many statements
+/// does once per read: per statement, the member writes nested in it
+/// ([`apply_nested_member_writes`]), and per structure layout and member,
+/// the storages a write to it covers ([`written_storage`]).
+#[derive(Default)]
+pub struct TransferMemo {
+    /// By the statement's node and byte range: an analysis may read more
+    /// than one tree of a file.
+    nested_member_writes: RefCell<HashMap<(usize, usize, usize), MemberWrites>>,
+    /// By the layout's address, which the layout kept beside it holds.
+    storage_ids: RefCell<HashMap<(usize, String), KeptStorageIds>>,
+    /// [`written_storage`] by the layout's address and the written lvalue's
+    /// node and byte range.
+    written_storages: RefCell<HashMap<NodeKey, StorageIds>>,
+}
+
+/// Whether the expression `write`, inside `statement`, is sequenced before
+/// what the statement evaluates at `offset`: a comma operator's left
+/// operand, the left operand of `&&` or `||`, or a conditional's condition
+/// before the rest, an earlier declarator of a declaration, or an earlier
+/// statement of a statement expression. Without one of them between the
+/// write and the read (`(s.b = 2) + s.b`), the two are unsequenced and the
+/// read may come first.
+fn sequenced_before(write: &Node, offset: usize, statement: &Node) -> bool {
+    let mut child = *write;
+    while child.id() != statement.id() {
+        let Some(parent) = child.parent() else {
+            return false;
+        };
+        let after = offset >= child.end_byte() && offset < parent.end_byte();
+        let separates = match parent.kind() {
+            "comma_expression" | "declaration" | "compound_statement" => true,
+            "binary_expression" => parent
+                .child_by_field_name("operator")
+                .is_some_and(|o| matches!(o.kind(), "&&" | "||")),
+            "conditional_expression" => parent
+                .child_by_field_name("condition")
+                .is_some_and(|c| c.id() == child.id()),
+            _ => false,
+        };
+        if after && separates {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Count the writes the statement `node` makes to the members of a
+/// structure tracked member by member ([`VarInfo::members_written`])
+/// wherever in it they are: in a call's or a macro's argument
+/// (`check(s.b = 3)`, `CHECK((s.p = malloc(4)) != NULL)`), an initializer
+/// (`int r = (s.b = get()) + 1;`), a comma operand or a statement
+/// expression (`({ s.b = 2; })`, a block in parentheses to the parser),
+/// which the transfer above does not reach.
+/// With `before`, only the writes that end before that offset, for a read
+/// inside the statement. It only adds members a structure has written, or
+/// ends its tracking where the storage written is not known, so it can only
+/// end a report. Writes in the arms of a statement nested in it are not
+/// the statement's own and are left alone.
+fn apply_nested_member_writes(
+    node: &Node,
+    source: &str,
+    state: &mut InitStateMap,
+    before: Option<usize>,
+    config: &InitAnalysisConfig,
+) {
+    // A write the transfer does not reach sits inside a call, parentheses,
+    // a comma or a block: a statement without one (`s.b = 1;`) has none.
+    let text = source.get(node.start_byte()..node.end_byte()).unwrap_or("");
+    if !text.contains('.') || !text.contains('=') || !text.contains(['(', ',', '{']) {
+        return;
+    }
+    let writes: MemberWrites = match before {
+        None => {
+            let known = config
+                .memo
+                .nested_member_writes
+                .borrow()
+                .get(&(node.id(), node.start_byte(), node.end_byte()))
+                .cloned();
+            known.unwrap_or_else(|| {
+                let found: MemberWrites = nested_member_writes(node, source, None).into();
+                config.memo.nested_member_writes.borrow_mut().insert(
+                    (node.id(), node.start_byte(), node.end_byte()),
+                    Rc::clone(&found),
+                );
+                found
+            })
+        }
+        Some(_) => nested_member_writes(node, source, before).into(),
+    };
+    for (variable, member) in writes.iter() {
+        let Some(info) = state
+            .get_mut(variable)
+            .filter(|i| i.state == InitState::Initialized && i.members_written.is_some())
+        else {
+            continue;
+        };
+        if let Some(path) = member.strip_prefix('*') {
+            apply_member_deref_write(info, path, config);
+            continue;
+        }
+        match member_storage_ids(info, member, config) {
+            Some(storages) => {
+                if let Some(written) = info.members_written.as_mut() {
+                    for &id in storages.iter() {
+                        if let Err(at) = written.binary_search(&id) {
+                            Arc::make_mut(written).insert(at, id);
+                        }
+                    }
+                }
+            }
+            None => info.members_written = None,
+        }
+    }
+}
+
+/// The variable and member of each plain assignment `node` holds whose left
+/// side writes a member of a variable with `.` ([`member_write_target`]),
+/// outside the arms of a statement nested in it; with `before`, only those
+/// sequenced before that offset ([`sequenced_before`]).
+fn nested_member_writes(node: &Node, source: &str, before: Option<usize>) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "assignment_expression"
+            && before.is_none_or(|offset| sequenced_before(&n, offset, node))
+            && n.child_by_field_name("operator")
+                .is_some_and(|o| o.utf8_text(source.as_bytes()).ok() == Some("="))
+        {
+            if let Some(left) = n.child_by_field_name("left") {
+                if let Some(target) = member_write_target(&left, source) {
+                    found.push(target);
+                } else {
+                    // Marked as a store through the member, for the layout
+                    // to judge ([`apply_member_deref_write`]).
+                    found.extend(
+                        member_deref_targets(&left, source)
+                            .into_iter()
+                            .map(|(variable, path)| (variable, format!("*{path}"))),
+                    );
+                }
+            }
+        }
+        let mut cursor = n.walk();
+        for child in n.named_children(&mut cursor) {
+            let own = match child.kind() {
+                "function_definition"
+                | "if_statement"
+                | "while_statement"
+                | "for_statement"
+                | "do_statement"
+                | "switch_statement" => false,
+                "compound_statement" => {
+                    n.kind() == "parenthesized_expression" || n.id() == node.id()
+                }
+                // An operand of `sizeof`, `_Alignof` or `typeof` is not
+                // evaluated: `sizeof(s.b = 1)` writes nothing.
+                "sizeof_expression"
+                | "alignof_expression"
+                | "macro_type_specifier"
+                | "typeof_specifier" => false,
+                "call_expression" => !child.child_by_field_name("function").is_some_and(|f| {
+                    matches!(
+                        f.utf8_text(source.as_bytes()).unwrap_or(""),
+                        "typeof"
+                            | "__typeof__"
+                            | "__typeof"
+                            | "typeof_unqual"
+                            | "__typeof_unqual__"
+                    )
+                }),
+                _ => true,
+            };
+            if own {
+                stack.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// The state of a declaration with no initializer. An object with static or
@@ -782,6 +1121,7 @@ fn process_declaration(
                     );
                     let is_array = false;
                     let mut info = VarInfo::new(init_state);
+                    info.structure = declared_structure(node, source, config);
                     info.is_unsigned_char = is_unsigned_char;
                     info.is_char_type = is_char_type;
                     info.is_array = is_array;
@@ -1511,6 +1851,11 @@ fn process_assignment_init(
         var_name = pointer_sum_store_target(&left, source, state).unwrap_or_default();
     }
     if var_name.is_empty() {
+        for (variable, path) in member_deref_targets(&left, source) {
+            if let Some(info) = state.get_mut(&variable) {
+                apply_member_deref_write(info, &path, config);
+            }
+        }
         return;
     }
 
@@ -1589,6 +1934,7 @@ fn apply_identifier_assignment_state(
     // into the one the variable now points to.
     info.elements_written = None;
     info.elements_escaped = false;
+    info.members_written = None;
     if let Some(array_alloc) = array_decay {
         // Array-to-pointer decay: ptr = uninit_array
         // The pointer now points to uninitialized content.
@@ -1597,7 +1943,7 @@ fn apply_identifier_assignment_state(
         return;
     }
     let Some(right) = node.child_by_field_name("right") else {
-        info.state = InitState::Initialized;
+        info.initialize();
         info.allocation_count = None;
         return;
     };
@@ -1671,16 +2017,129 @@ fn apply_lvalue_assignment_state(
                 None => info.elements_written = None,
             }
         }
+        // A structure written member by member so far: one more member.
+        InitState::Initialized if info.members_written.is_some() => {
+            match written_storage(info, left, source, config) {
+                Some(storages) => {
+                    if let Some(written) = info.members_written.as_mut() {
+                        for &id in storages.iter() {
+                            if let Err(at) = written.binary_search(&id) {
+                                Arc::make_mut(written).insert(at, id);
+                            }
+                        }
+                    }
+                }
+                None => info.members_written = None,
+            }
+        }
         InitState::Uninitialized => {
+            let member = written_storage(info, left, source, config);
             if left.kind() == "field_expression" && !has_subscript_in_chain {
                 // Simple field write: s.field = val → initialized
-                info.state = InitState::Initialized;
+                info.initialize();
             }
             if left.kind() == "subscript_expression" {
-                info.state = InitState::Initialized;
+                info.initialize();
+            }
+            if let Some(storages) = member.filter(|_| info.state == InitState::Initialized) {
+                info.members_written = Some(Arc::new(storages.to_vec()));
             }
         }
         _ => {}
+    }
+}
+
+/// The storage a write to `left` covers in the structure `info` tracks,
+/// in some build: the member [`written_member`] names, or the anonymous
+/// union holding it, and for a macro the structure's body defines, each
+/// member it expands onto ([`StructureLayout::written_storages`]). `None`
+/// for a variable tracked whole, and for a name whose storage is not known
+/// (a macro the body does not define).
+fn written_storage(
+    info: &VarInfo,
+    left: &Node,
+    source: &str,
+    config: &InitAnalysisConfig,
+) -> Option<Rc<[u32]>> {
+    let layout = info.structure.as_ref()?;
+    let key = (
+        Arc::as_ptr(layout) as usize,
+        left.id(),
+        left.start_byte(),
+        left.end_byte(),
+    );
+    if let Some(known) = config.memo.written_storages.borrow().get(&key) {
+        return known.clone();
+    }
+    let ids = member_storage_ids(info, &written_member(left, source)?, config);
+    config
+        .memo
+        .written_storages
+        .borrow_mut()
+        .insert(key, ids.clone());
+    ids
+}
+
+/// [`written_storage`] for a write to `member`, by the numbers the layout
+/// gives its storages, worked out once per layout and member for the file.
+fn member_storage_ids(
+    info: &VarInfo,
+    member: &str,
+    config: &InitAnalysisConfig,
+) -> Option<Rc<[u32]>> {
+    let layout = info.structure.as_ref()?;
+    let key = (Arc::as_ptr(layout) as usize, member.to_string());
+    if let Some((_, known)) = config.memo.storage_ids.borrow().get(&key) {
+        return known.clone();
+    }
+    let ids: Option<Rc<[u32]>> = layout
+        .written_storages(member)
+        .and_then(|storages| {
+            storages
+                .iter()
+                .map(|storage| layout.storage_id(storage))
+                .collect::<Option<Vec<u32>>>()
+        })
+        .map(Rc::from);
+    config
+        .memo
+        .storage_ids
+        .borrow_mut()
+        .insert(key, (Arc::clone(layout), ids.clone()));
+    ids
+}
+
+/// The member of a structure variable an lvalue writes, through any
+/// members and elements below it: `s.a = 1`, `s.a.x = 1` and `s.a[0] = 1`
+/// all write `a`. `None` when the lvalue does not name a member of the
+/// variable itself with `.` (`p->a`, `arr[0].a`, `*s.p`).
+pub fn written_member(left: &Node, source: &str) -> Option<String> {
+    member_write_target(left, source).map(|(_, member)| member)
+}
+
+/// The variable and the member of it an lvalue writes, as
+/// [`written_member`] reads it: `("s", "a")` for `s.a.x = 1`.
+pub fn member_write_target(left: &Node, source: &str) -> Option<(String, String)> {
+    let text = |n: &Node| n.utf8_text(source.as_bytes()).unwrap_or("").to_string();
+    let mut node = *left;
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => node = node.named_child(0)?,
+            "subscript_expression" => node = node.child_by_field_name("argument")?,
+            "field_expression" => {
+                let argument = strip_parentheses(node.child_by_field_name("argument")?);
+                if argument.kind() == "identifier" {
+                    let operator = node.child_by_field_name("operator")?;
+                    if text(&operator) != "." {
+                        return None;
+                    }
+                    let field = node.child_by_field_name("field")?;
+                    return Some((text(&argument), text(&field)));
+                }
+                node = argument;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -1693,6 +2152,844 @@ fn strip_parentheses(mut node: Node) -> Node {
         }
     }
     node
+}
+
+/// The variables and member paths an lvalue may store through when it
+/// dereferences a member access with `.`: `("s", "arr")` for `*s.arr = 1`,
+/// `*(s.arr + 1) = 1`, `*(1 + s.arr) = 1` and `*(s.arr + n - 1) = 1`,
+/// `("s", "in.v")` for `*(s).in.v = 1`, under any parentheses. The pointer
+/// a sum dereferences is one of the operands of `+` at any depth, or the
+/// left one of `-`; every member path among them is a candidate, since
+/// which one is the pointer (`*(s.arr + s.b)`) is the layout's to say.
+/// Whether a candidate is an element of the member, or a pointer the
+/// member holds (`*s.p = 1`), is the layout's to say too
+/// ([`StructureLayout::may_be_array`]).
+pub fn member_deref_targets(left: &Node, source: &str) -> Vec<(String, String)> {
+    let node = strip_parens(*left);
+    let Some(argument) = node
+        .child_by_field_name("operator")
+        .filter(|o| node.kind() == "pointer_expression" && o.kind() == "*")
+        .and_then(|_| node.child_by_field_name("argument"))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut stack = vec![argument];
+    while let Some(n) = stack.pop() {
+        let n = strip_parens(n);
+        let operator = (n.kind() == "binary_expression")
+            .then(|| n.child_by_field_name("operator"))
+            .flatten()
+            .map(|o| o.kind());
+        match operator {
+            Some("+") => stack.extend(
+                [
+                    n.child_by_field_name("left"),
+                    n.child_by_field_name("right"),
+                ]
+                .into_iter()
+                .flatten(),
+            ),
+            Some("-") => stack.extend(n.child_by_field_name("left")),
+            _ => found.extend(member_path(&n, source)),
+        }
+    }
+    found
+}
+
+/// The variable and the member path a `.` member access names, under any
+/// parentheses at each level: `("s", "in.v")` for `(s.in).v`. Through an
+/// element of an array member the path stops at that member, whose
+/// storage the store is in: `("s", "ins")` for `s.ins[0].v`. `None` for
+/// anything else (`p->a`, `s.a[0]`).
+pub fn member_path(node: &Node, source: &str) -> Option<(String, String)> {
+    let text = |n: &Node| n.utf8_text(source.as_bytes()).unwrap_or("").to_string();
+    let mut fields = Vec::new();
+    let mut node = strip_parens(*node);
+    loop {
+        match node.kind() {
+            "field_expression" => {
+                if text(&node.child_by_field_name("operator")?) != "." {
+                    return None;
+                }
+                fields.push(text(&node.child_by_field_name("field")?));
+                node = strip_parens(node.child_by_field_name("argument")?);
+            }
+            "subscript_expression" if !fields.is_empty() => {
+                fields.clear();
+                node = strip_parens(node.child_by_field_name("argument")?);
+            }
+            "identifier" if !fields.is_empty() => {
+                fields.reverse();
+                return Some((text(&node), fields.join(".")));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// A store through `*m` or `*(m + k)`, `m` a member path of a structure
+/// tracked member by member ([`member_deref_targets`]): an element write of
+/// the member where the layout says it may be an array, as `m[k] = v` is.
+/// Through a member that holds a pointer it writes nothing of the
+/// structure.
+fn apply_member_deref_write(info: &mut VarInfo, path: &str, config: &InitAnalysisConfig) {
+    if info.state != InitState::Initialized || info.members_written.is_none() {
+        return;
+    }
+    let Some(layout) = info.structure.as_ref() else {
+        return;
+    };
+    if !layout.may_be_array(path) {
+        return;
+    }
+    let member = path.split('.').next().unwrap_or(path);
+    match member_storage_ids(info, member, config) {
+        Some(storages) => {
+            if let Some(written) = info.members_written.as_mut() {
+                for &id in storages.iter() {
+                    if let Err(at) = written.binary_search(&id) {
+                        Arc::make_mut(written).insert(at, id);
+                    }
+                }
+            }
+        }
+        None => info.members_written = None,
+    }
+}
+
+/// How the members of one structure share storage, from its definitions in
+/// the file: each member's storage is its own, except that the members of
+/// an anonymous union (`struct { int tag; union { int i; float f; }; }`)
+/// share one, so a write to `i` covers a read of `f`. Every definition in
+/// one scope, each `#if` arm's included, is read into one layout, and a
+/// member shares storage with every member it shares it with in any of
+/// them: the build that compiles that definition reads the member so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StructureLayout {
+    /// Member name to the storage it shares, for the members of an
+    /// anonymous union: the key of its group in `groups`.
+    shared: HashMap<String, String>,
+    /// The members of each anonymous union's storage, by its key: what
+    /// `shared` maps to the key, kept so a merge of two groups reads the
+    /// members of each without a scan of every member.
+    groups: HashMap<String, BTreeSet<String>>,
+    /// The member paths declared as arrays (`buf`, `in.arr`), which decay
+    /// to a pointer when used whole.
+    arrays: HashSet<String>,
+    /// The member paths of a structure or union type the file does not
+    /// define, whose members' types are not known.
+    opaque: HashSet<String>,
+    /// Member paths of a named structure, union or typedef type, with that
+    /// type's key, until [`structure_layouts`] resolves them.
+    pending: Vec<(String, String)>,
+    /// The names the definitions declare as the structure's own members,
+    /// those of an anonymous structure or union in it included. A name
+    /// outside it (`s.alias`, where `alias` is a macro for `when.sec`)
+    /// names no member the layout knows of.
+    members: BTreeSet<String>,
+    /// The macros a definition's body defines (`# define st_mtime
+    /// st_mtim.tv_sec` beside the member it stands for), each with the
+    /// member each definition's replacement starts with; an empty name for
+    /// a replacement that starts with no member.
+    expands: BTreeMap<String, BTreeSet<String>>,
+    /// Once resolved ([`StructureLayout::resolved`]), the layout of each
+    /// member path's named structure type the file defines, read in place
+    /// rather than copied under the path, so a type nested at many paths is
+    /// read once.
+    #[serde(skip)]
+    nested: Vec<(String, Arc<StructureLayout>)>,
+    /// Once resolved, the number of each storage of the structure's own
+    /// members, in name order: what [`VarInfo::members_written`] holds.
+    #[serde(skip)]
+    storage_ids: HashMap<String, u32>,
+    /// Once resolved, the numbers of the storages holding a member that is,
+    /// or has inside it, something that may be an array, sorted: what a
+    /// join keeps when either path wrote it ([`join_members`]).
+    #[serde(skip)]
+    array_storage_ids: Vec<u32>,
+}
+
+impl StructureLayout {
+    /// Whether a definition declares `member` as one of the structure's own
+    /// members, and no build reads the name as a macro for another member:
+    /// a read of it is a read of its own storage.
+    pub fn declares(&self, member: &str) -> bool {
+        self.members.contains(member) && !self.expands.contains_key(member)
+    }
+
+    /// The storage a write to `member` covers in some build: its own, and,
+    /// for a macro the body defines, that of each member its replacement
+    /// starts with (`mtim` for `mtime` in the build that defines `mtime` as
+    /// `mtim.tv_sec`). `None` for a name the layout does not declare, or a
+    /// macro whose replacement starts with no member it declares.
+    pub fn written_storages(&self, member: &str) -> Option<BTreeSet<String>> {
+        let mut storages = BTreeSet::new();
+        if let Some(heads) = self.expands.get(member) {
+            for head in heads {
+                if !self.members.contains(head) || self.expands.contains_key(head) {
+                    return None;
+                }
+                storages.insert(self.storage_of(head));
+            }
+        }
+        if self.members.contains(member) {
+            storages.insert(self.storage_of(member));
+        }
+        (!storages.is_empty()).then_some(storages)
+    }
+
+    /// The number [`VarInfo::members_written`] holds the storage `storage`
+    /// by, once the layout is resolved. `None` for a storage of no member
+    /// the layout declares.
+    pub fn storage_id(&self, storage: &str) -> Option<u32> {
+        self.storage_ids.get(storage).copied()
+    }
+
+    /// The storage a write to `member` covers: the anonymous union it is
+    /// in, or the member itself.
+    pub fn storage_of(&self, member: &str) -> String {
+        self.shared
+            .get(member)
+            .cloned()
+            .unwrap_or_else(|| member.to_string())
+    }
+
+    /// Whether the member path `path` (`buf`, `in.arr`) may be an array,
+    /// which decays to a pointer when used whole: declared as one in some
+    /// definition, of a type name whose definition is not read (an array
+    /// typedef, `name_t name`), or below a member whose type is not read.
+    pub fn may_be_array(&self, path: &str) -> bool {
+        self.arrays.contains(path)
+            || self.opaque.contains(path)
+            || path
+                .match_indices('.')
+                .any(|(at, _)| self.opaque.contains(&path[..at]))
+            || self.nested.iter().any(|(member, inner)| {
+                path.strip_prefix(member.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|rest| inner.may_be_array(rest))
+            })
+    }
+
+    /// Whether the member `member` is, or holds at some path below it,
+    /// something that may be an array ([`StructureLayout::may_be_array`]).
+    fn member_holds_array(&self, member: &str) -> bool {
+        let below = |path: &str| {
+            path == member
+                || path
+                    .strip_prefix(member)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        };
+        self.may_be_array(member)
+            || self.arrays.iter().any(|path| below(path))
+            || self.opaque.iter().any(|path| below(path))
+            || self
+                .nested
+                .iter()
+                .any(|(path, inner)| below(path) && inner.may_hold_array())
+    }
+
+    /// Whether anything in the structure may be an array.
+    fn may_hold_array(&self) -> bool {
+        !self.arrays.is_empty()
+            || !self.opaque.is_empty()
+            || self.nested.iter().any(|(_, inner)| inner.may_hold_array())
+    }
+
+    /// Put `names` in one storage, with every member any of them already
+    /// shares storage with.
+    fn share<'n>(&mut self, names: impl IntoIterator<Item = &'n String>) {
+        let mut group: BTreeSet<String> = BTreeSet::new();
+        for name in names {
+            match self.shared.get(name).cloned() {
+                Some(key) => {
+                    if let Some(members) = self.groups.remove(&key) {
+                        group.extend(members);
+                    }
+                }
+                None => {
+                    group.insert(name.clone());
+                }
+            }
+        }
+        let Some(first) = group.first() else {
+            return;
+        };
+        let key = format!("union{{{first}}}");
+        for member in &group {
+            self.shared.insert(member.clone(), key.clone());
+        }
+        self.groups.insert(key, group);
+    }
+
+    /// Read the members of a `field_declaration_list` whose members are at
+    /// `prefix` (empty for the structure's own), those of an anonymous
+    /// structure or union in it included. Returns the names the list makes
+    /// members at its own level, so an anonymous union can group them.
+    fn read(&mut self, body: &Node, prefix: &str, source: &str) -> Vec<String> {
+        let text = |n: &Node| {
+            n.utf8_text(source.as_bytes())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let mut names = Vec::new();
+        let mut cursor = body.walk();
+        for field in body.named_children(&mut cursor) {
+            if matches!(
+                field.kind(),
+                "preproc_if"
+                    | "preproc_ifdef"
+                    | "preproc_else"
+                    | "preproc_elif"
+                    | "preproc_elifdef"
+            ) {
+                names.extend(self.read(&field, prefix, source));
+                continue;
+            }
+            if field.kind() == "preproc_def" && prefix.is_empty() {
+                if let Some(name) = field.child_by_field_name("name") {
+                    let replacement = field
+                        .child_by_field_name("value")
+                        .map(|v| text(&v))
+                        .unwrap_or_default();
+                    let head: String = replacement
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let rest = replacement[head.len()..].trim_start();
+                    let head = if head.is_empty()
+                        || head.starts_with(|c: char| c.is_ascii_digit())
+                        || !(rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+                    {
+                        String::new()
+                    } else {
+                        head
+                    };
+                    self.expands.entry(text(&name)).or_default().insert(head);
+                }
+                continue;
+            }
+            if field.kind() != "field_declaration" {
+                continue;
+            }
+            let mut declarators = field.walk();
+            let declarators: Vec<Node> = field
+                .children_by_field_name("declarator", &mut declarators)
+                .collect();
+            let Some(ty) = field.child_by_field_name("type") else {
+                continue;
+            };
+            if declarators.is_empty() {
+                // An anonymous structure or union member.
+                let Some(inner) = ty.child_by_field_name("body") else {
+                    continue;
+                };
+                let members = self.read(&inner, prefix, source);
+                if ty.kind() == "union_specifier" && prefix.is_empty() {
+                    self.share(&members);
+                }
+                names.extend(members);
+                continue;
+            }
+            for declarator in declarators {
+                let name = declarator_name(&declarator, source);
+                if name.is_empty() {
+                    continue;
+                }
+                let path = format!("{prefix}{name}");
+                if prefix.is_empty() {
+                    self.members.insert(name.clone());
+                }
+                names.push(name);
+                match declarator.kind() {
+                    "array_declarator" => {
+                        self.arrays.insert(path);
+                    }
+                    "field_identifier" => match (ty.kind(), ty.child_by_field_name("body")) {
+                        ("struct_specifier" | "union_specifier", Some(inner)) => {
+                            self.read(&inner, &format!("{path}."), source);
+                        }
+                        ("struct_specifier" | "union_specifier", None) => {
+                            if let Some(tag) = ty.child_by_field_name("name") {
+                                let kind = &ty.kind()[..ty.kind().len() - "_specifier".len()];
+                                self.pending.push((path, format!("{kind} {}", text(&tag))));
+                            }
+                        }
+                        ("type_identifier", _) => self.pending.push((path, text(&ty))),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    /// Read every member another layout records into this one.
+    pub(crate) fn merge(&mut self, other: &StructureLayout) {
+        self.arrays.extend(other.arrays.iter().cloned());
+        self.opaque.extend(other.opaque.iter().cloned());
+        self.pending.extend(other.pending.iter().cloned());
+        self.members.extend(other.members.iter().cloned());
+        for (name, heads) in &other.expands {
+            self.expands
+                .entry(name.clone())
+                .or_default()
+                .extend(heads.iter().cloned());
+        }
+        for group in other.groups.values() {
+            self.share(group);
+        }
+    }
+}
+
+/// Resolves the named member types of the layouts of one file
+/// ([`StructureLayout`]'s `pending`): each member of a structure type the
+/// file defines reads that type's layout, resolved once per type and shared
+/// by every path that names it, and each member of a type the file does not
+/// define is opaque, unless `scalar` knows the type name as a scalar
+/// typedef, which is no array. A type that contains itself by value, which
+/// no compiled build allows, reads as opaque where it recurs. A member name
+/// `macro_name` knows as a macro is not one the layout declares: in some
+/// build it expands to another member path (`#define st_mtime
+/// st_mtim.tv_sec` in the arm that declares `st_mtim`), whose storage the
+/// name does not tell.
+struct LayoutResolver<'a> {
+    file: &'a HashMap<String, StructureLayout>,
+    scalar: &'a dyn Fn(&str) -> bool,
+    macro_name: &'a dyn Fn(&str) -> bool,
+    resolved: RefCell<HashMap<String, Arc<StructureLayout>>>,
+    open: RefCell<HashSet<String>>,
+}
+
+impl<'a> LayoutResolver<'a> {
+    /// The resolved layout of the type `key` the file defines, or `None`
+    /// when it defines none, or the type is being resolved around this
+    /// call.
+    fn by_key(&self, key: &str) -> Option<Arc<StructureLayout>> {
+        if let Some(layout) = self.resolved.borrow().get(key) {
+            return Some(Arc::clone(layout));
+        }
+        let definition = self.file.get(key)?;
+        if !self.open.borrow_mut().insert(key.to_string()) {
+            return None;
+        }
+        let layout = Arc::new(self.resolve(definition));
+        self.open.borrow_mut().remove(key);
+        self.resolved
+            .borrow_mut()
+            .insert(key.to_string(), Arc::clone(&layout));
+        Some(layout)
+    }
+
+    /// `layout` with its named member types read.
+    fn resolve(&self, layout: &StructureLayout) -> StructureLayout {
+        let mut out = layout.clone();
+        out.pending.clear();
+        let expands = &out.expands;
+        let macro_name = self.macro_name;
+        out.members
+            .retain(|member| !macro_name(member) || expands.contains_key(member));
+        for (path, key) in &layout.pending {
+            match self.by_key(key) {
+                Some(inner) => out.nested.push((path.clone(), inner)),
+                None => {
+                    if self.open.borrow().contains(key.as_str()) || !(self.scalar)(key) {
+                        out.opaque.insert(path.clone());
+                    }
+                }
+            }
+        }
+        let storages: BTreeSet<String> = out.members.iter().map(|m| out.storage_of(m)).collect();
+        out.storage_ids = storages.into_iter().zip(0u32..).collect();
+        let mut arrays: Vec<u32> = out
+            .members
+            .iter()
+            .filter(|member| out.member_holds_array(member))
+            .filter_map(|member| out.storage_ids.get(&out.storage_of(member)).copied())
+            .collect();
+        arrays.sort_unstable();
+        arrays.dedup();
+        out.array_storage_ids = arrays;
+        out
+    }
+}
+
+/// A structure definition in a block: the byte range of the block, where
+/// the definition starts, and its layout.
+#[derive(Debug, Clone)]
+struct BlockStructure {
+    scope: std::ops::Range<usize>,
+    start: usize,
+    layout: Arc<StructureLayout>,
+}
+
+/// The layouts of the structures a file defines ([`structure_layouts`]),
+/// by the scope each definition is in, so a type name resolves to the
+/// definition in scope where a variable is declared (ADR-0006).
+#[derive(Debug, Clone, Default)]
+pub struct StructureLayouts {
+    /// The file-scope definitions: `struct tag`, and typedef names the file
+    /// defines at file scope as a structure.
+    file: HashMap<String, Arc<StructureLayout>>,
+    /// The definitions of `struct tag` in a block.
+    blocks: HashMap<String, Vec<BlockStructure>>,
+    /// The anonymous structures (`struct { ... } s;`), by where their
+    /// specifier starts.
+    anonymous: HashMap<usize, Arc<StructureLayout>>,
+    /// The typedef names some block defines.
+    refuted: HashSet<String>,
+}
+
+impl StructureLayouts {
+    /// The layout the type `key` (`struct tag`, or a typedef name) names at
+    /// byte `at`: a block's definition of the tag, when one in a block
+    /// around `at` precedes it (the innermost), or else the file's.
+    pub fn resolve(&self, key: &str, at: usize) -> Option<Arc<StructureLayout>> {
+        if self.refuted.contains(key) {
+            return None;
+        }
+        let block = self.blocks.get(key).and_then(|definitions| {
+            definitions
+                .iter()
+                .filter(|d| d.scope.contains(&at) && d.start < at)
+                .max_by_key(|d| d.scope.start)
+        });
+        match block {
+            Some(definition) => Some(Arc::clone(&definition.layout)),
+            None => self.file.get(key).cloned(),
+        }
+    }
+}
+
+/// The layout of the structure a declaration's type names, as the file
+/// defines it in scope at the declaration ([`StructureLayouts::resolve`]):
+/// `struct tag`, `struct { ... }`, or a typedef name the file defines as a
+/// structure. `None` for any other type, a union's included, and for a
+/// structure whose definition the file does not hold in that scope.
+fn declared_structure(
+    declaration: &Node,
+    source: &str,
+    config: &InitAnalysisConfig,
+) -> Option<Arc<StructureLayout>> {
+    let ty = declaration.child_by_field_name("type")?;
+    let layouts = &config.structure_layouts;
+    match ty.kind() {
+        "struct_specifier" => match ty.child_by_field_name("name") {
+            Some(name) => layouts.resolve(
+                &format!("struct {}", name.utf8_text(source.as_bytes()).ok()?),
+                declaration.end_byte(),
+            ),
+            None => layouts.anonymous.get(&ty.start_byte()).cloned(),
+        },
+        "type_identifier" => layouts.resolve(
+            ty.utf8_text(source.as_bytes()).ok()?,
+            declaration.end_byte(),
+        ),
+        _ => None,
+    }
+}
+
+/// The layouts of the structures the file defines ([`StructureLayout`]),
+/// by the scope of each definition ([`StructureLayouts`]):
+/// - every `struct tag { ... }` at file scope under `struct tag`, every
+///   `#if` arm's definition read into one;
+/// - every one a block defines under that block;
+/// - every typedef name the file defines at file scope as a structure
+///   (`typedef struct { ... } S;`, or `typedef struct tag S;` with that
+///   tag's definition at file scope) under the name. A typedef name
+///   another `#if` arm makes a union or a pointer is still one: the build
+///   that compiles the structure's definition reads its members apart
+///   (ADR-0010 Decision 1), and a `.` member access compiles in no build
+///   that makes it a pointer. A name a block redefines is none.
+///
+/// A structure the file names but does not define at file scope is read
+/// from the headers its translation unit can see in some configuration
+/// ([`crate::analyze::file_types::FileTypes::structure_in_reach`], every
+/// definition in reach merged); `typedef struct tag alias;` names the tag's
+/// when every definition of the alias in reach names one tag. A structure
+/// whose definition nothing in reach holds is not read, so such a variable
+/// is tracked whole.
+pub fn structure_layouts(root: &Node, source: &str) -> StructureLayouts {
+    let StructureDefinitions {
+        mut file,
+        blocks,
+        anonymous,
+        aliases,
+        refuted,
+    } = structure_definitions(root, source);
+    for (alias, tag) in aliases {
+        if let Some(layout) = file.get(&tag).cloned() {
+            file.entry(alias).or_default().merge(&layout);
+        }
+    }
+    let seen = crate::analyze::file_types::of(source);
+    if let Some(types) = &seen {
+        read_structures_in_reach(
+            root,
+            source,
+            types,
+            &mut file,
+            &refuted,
+            blocks
+                .values()
+                .map(|(_, layout)| layout)
+                .chain(anonymous.values()),
+        );
+    }
+    // A type name every definition of which in reach is a scalar: one of
+    // the file's own typedefs, one the file's translation unit sees, or a
+    // standard integer alias.
+    let mut own_typedefs = HashMap::new();
+    crate::analyze::prescan::collect_typedef_arms(root, source, &mut own_typedefs);
+    let scalar = |name: &str| -> bool {
+        if refuted.contains(name) {
+            return false;
+        }
+        match own_typedefs.get(name) {
+            Some(arms) => !arms.is_empty() && arms.iter().all(|arm| !arm.is_empty()),
+            None => {
+                seen.as_ref().is_some_and(|types| types.names_scalar(name))
+                    || crate::utility::cert_c::expr_type::standard_alias(
+                        crate::utility::cert_c::data_model::IntFacts::ISO,
+                        name,
+                    )
+                    .is_some()
+            }
+        }
+    };
+    // A name the file or any scanned file or header defines as a macro.
+    let mut own_macros = HashSet::new();
+    crate::utility::cert_c::ast_utils::collect_defined_macro_names(source, &mut own_macros);
+    let macro_name = |name: &str| -> bool {
+        own_macros.contains(name) || seen.as_ref().is_some_and(|types| types.names_macro(name))
+    };
+    let resolver = LayoutResolver {
+        file: &file,
+        scalar: &scalar,
+        macro_name: &macro_name,
+        resolved: RefCell::default(),
+        open: RefCell::default(),
+    };
+    let mut by_tag: HashMap<String, Vec<BlockStructure>> = HashMap::new();
+    for ((key, scope_start, scope_end), (start, layout)) in blocks {
+        by_tag.entry(key).or_default().push(BlockStructure {
+            scope: scope_start..scope_end,
+            start,
+            layout: Arc::new(resolver.resolve(&layout)),
+        });
+    }
+    StructureLayouts {
+        anonymous: anonymous
+            .into_iter()
+            .map(|(at, layout)| (at, Arc::new(resolver.resolve(&layout))))
+            .collect(),
+        file: file
+            .keys()
+            .filter(|key| !key.starts_with("union "))
+            .filter_map(|key| Some((key.clone(), resolver.by_key(key)?)))
+            .collect(),
+        blocks: by_tag,
+        refuted,
+    }
+}
+
+/// What [`structure_definitions`] reads: the definitions of a file, by
+/// scope, before any member type is resolved.
+struct StructureDefinitions {
+    /// File-scope `struct tag`, `union tag` and typedef-name definitions.
+    file: HashMap<String, StructureLayout>,
+    /// Block definitions, by key and block range, with where the first
+    /// starts.
+    blocks: HashMap<(String, usize, usize), (usize, StructureLayout)>,
+    /// Anonymous structures, by where their specifier starts.
+    anonymous: HashMap<usize, StructureLayout>,
+    /// File-scope `typedef struct tag alias;`, alias to `struct tag`.
+    aliases: Vec<(String, String)>,
+    /// The typedef names some block defines.
+    refuted: HashSet<String>,
+}
+
+/// Every structure and union definition `root` holds, by scope, and its
+/// typedef names ([`structure_layouts`]).
+fn structure_definitions(root: &Node, source: &str) -> StructureDefinitions {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    // The scope a node's definitions are in: the innermost block around it.
+    let scope_of = |node: &Node| -> Option<std::ops::Range<usize>> {
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.kind() == "compound_statement" {
+                return Some(parent.byte_range());
+            }
+            current = parent.parent();
+        }
+        None
+    };
+    let mut file: HashMap<String, StructureLayout> = HashMap::new();
+    let mut blocks: HashMap<(String, usize, usize), (usize, StructureLayout)> = HashMap::new();
+    let mut anonymous: HashMap<usize, StructureLayout> = HashMap::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    let mut refuted = HashSet::new();
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "struct_specifier" | "union_specifier") {
+            if let Some(body) = node.child_by_field_name("body") {
+                let kind = &node.kind()[..node.kind().len() - "_specifier".len()];
+                let mut layout = StructureLayout::default();
+                layout.read(&body, "", source);
+                match node.child_by_field_name("name") {
+                    Some(name) => {
+                        let key = format!("{kind} {}", text(&name));
+                        match scope_of(&node) {
+                            Some(scope) => {
+                                let entry = blocks
+                                    .entry((key, scope.start, scope.end))
+                                    .or_insert((node.start_byte(), StructureLayout::default()));
+                                entry.0 = entry.0.min(node.start_byte());
+                                entry.1.merge(&layout);
+                            }
+                            None => file.entry(key).or_default().merge(&layout),
+                        }
+                    }
+                    None if kind == "struct" => {
+                        anonymous.insert(node.start_byte(), layout);
+                    }
+                    None => {}
+                }
+            }
+        }
+        if node.kind() == "type_definition" {
+            let at_file_scope = scope_of(&node).is_none();
+            let structure = node
+                .child_by_field_name("type")
+                .filter(|ty| ty.kind() == "struct_specifier");
+            let mut cursor = node.walk();
+            for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                let name = declarator_name(&declarator, source);
+                if name.is_empty() {
+                    continue;
+                }
+                if !at_file_scope {
+                    refuted.insert(name);
+                    continue;
+                }
+                let Some(ty) = structure.filter(|_| declarator.kind() == "type_identifier") else {
+                    continue;
+                };
+                match ty.child_by_field_name("body") {
+                    Some(body) => {
+                        let mut layout = StructureLayout::default();
+                        layout.read(&body, "", source);
+                        file.entry(name).or_default().merge(&layout);
+                    }
+                    None => {
+                        if let Some(tag) = ty.child_by_field_name("name") {
+                            aliases.push((name, format!("struct {}", text(&tag))));
+                        }
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    StructureDefinitions {
+        file,
+        blocks,
+        anonymous,
+        aliases,
+        refuted,
+    }
+}
+
+/// The layouts of the structures `root` defines at file scope, unresolved:
+/// every `struct tag { ... }` and `union tag { ... }` under its tag, and
+/// every typedef name a file-scope `typedef` makes a structure, each `#if`
+/// arm's definition read into one ([`structure_layouts`]). What a header
+/// gives the files that include it
+/// ([`crate::analyze::context::ProjectContext::record_layouts_by_file`]).
+pub fn file_scope_layouts(root: &Node, source: &str) -> HashMap<String, StructureLayout> {
+    let mut layouts = structure_definitions(root, source);
+    for (alias, tag) in std::mem::take(&mut layouts.aliases) {
+        if let Some(layout) = layouts.file.get(&tag).cloned() {
+            layouts.file.entry(alias).or_default().merge(&layout);
+        }
+    }
+    layouts.file
+}
+
+/// Read into `file` the layout of every structure the file names that
+/// neither it defines at file scope nor a block redefines (`refuted`), from
+/// the headers in reach of its translation unit (`types`): the type of each
+/// declaration, and each member type `layouts` and those read leave
+/// pending, so a nested header structure resolves too.
+fn read_structures_in_reach<'l>(
+    root: &Node,
+    source: &str,
+    types: &crate::analyze::file_types::FileTypes,
+    file: &mut HashMap<String, StructureLayout>,
+    refuted: &HashSet<String>,
+    layouts: impl Iterator<Item = &'l StructureLayout>,
+) {
+    let text = |n: &Node| {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let mut wanted: Vec<String> = layouts
+        .flat_map(|layout| layout.pending.iter().map(|(_, key)| key.clone()))
+        .chain(
+            file.values()
+                .flat_map(|layout| layout.pending.iter().map(|(_, key)| key.clone())),
+        )
+        .collect();
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "declaration" {
+            if let Some(ty) = node.child_by_field_name("type") {
+                match ty.kind() {
+                    "struct_specifier" if ty.child_by_field_name("body").is_none() => {
+                        if let Some(name) = ty.child_by_field_name("name") {
+                            wanted.push(format!("struct {}", text(&name)));
+                        }
+                    }
+                    "type_identifier" => wanted.push(text(&ty)),
+                    _ => {}
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    let mut asked = HashSet::new();
+    while let Some(key) = wanted.pop() {
+        if file.contains_key(&key) || refuted.contains(&key) || !asked.insert(key.clone()) {
+            continue;
+        }
+        let layout = types.structure_in_reach(&key).or_else(|| {
+            // `typedef struct tag alias;`: the tag's layout, the file's own
+            // or a header's.
+            if key.contains(' ') {
+                return None;
+            }
+            let tag = format!("struct {}", types.struct_alias(&key)?);
+            file.get(&tag)
+                .cloned()
+                .or_else(|| types.structure_in_reach(&tag))
+        });
+        if let Some(layout) = layout {
+            wanted.extend(layout.pending.iter().map(|(_, key)| key.clone()));
+            file.insert(key, layout);
+        }
+    }
 }
 
 /// The identifier a typedef declarator names, through pointer, array,
@@ -2296,7 +3593,7 @@ fn collect_asm_output_inits(node: &Node, source: &str, state: &mut InitStateMap)
                         let name = ident.utf8_text(source.as_bytes()).unwrap_or("");
                         if !name.is_empty() {
                             if let Some(info) = state.get_mut(name) {
-                                info.state = InitState::Initialized;
+                                info.initialize();
                                 info.allocation_count = None;
                             }
                         }
@@ -2331,7 +3628,7 @@ fn process_gnu_asm(node: &Node, source: &str, state: &mut InitStateMap) {
             let name = val.utf8_text(source.as_bytes()).unwrap_or("");
             if !name.is_empty() {
                 if let Some(info) = state.get_mut(name) {
-                    info.state = InitState::Initialized;
+                    info.initialize();
                     info.allocation_count = None;
                 }
             }
@@ -2589,7 +3886,7 @@ fn try_process_misparsed_asm_output_operand(
                 continue;
             }
             if let Some(info) = state.get_mut(name) {
-                info.state = InitState::Initialized;
+                info.initialize();
                 info.allocation_count = None;
             }
         }
@@ -2612,7 +3909,7 @@ fn try_process_va_start(
             if arg.kind() == "identifier" {
                 let var_name = arg.utf8_text(source.as_bytes()).unwrap_or("").to_string();
                 if let Some(info) = state.get_mut(&var_name) {
-                    info.state = InitState::Initialized;
+                    info.initialize();
                 }
                 break; // Only first arg
             }
@@ -2637,7 +3934,7 @@ fn try_process_registered_macro(
     }
     for (var_name, _role) in crate::analyze::macro_semantics::output_var_args(node, source) {
         if let Some(info) = state.get_mut(&var_name) {
-            info.state = InitState::Initialized;
+            info.initialize();
         }
     }
     true
@@ -2683,7 +3980,7 @@ fn try_process_macro_output_params(
             let name = extract_var_from_arg(arg, source);
             if !name.is_empty() {
                 if let Some(info) = state.get_mut(&name) {
-                    info.state = InitState::Initialized;
+                    info.initialize();
                     info.allocation_count = None;
                 }
             }
@@ -2781,7 +4078,7 @@ fn try_process_cross_file_output_params(
             let var_name = extract_var_from_arg(&arg, source);
             if !var_name.is_empty() {
                 if let Some(info) = state.get_mut(&var_name) {
-                    info.state = InitState::Initialized;
+                    info.initialize();
                     info.allocation_count = None;
                     matched = true;
                 }
@@ -2874,7 +4171,7 @@ fn try_process_known_initializing_function(
                             info.state = InitState::MallocInitialized;
                             info.elements_written = None;
                         } else {
-                            info.state = InitState::Initialized;
+                            info.initialize();
                         }
                     }
                 }
@@ -2937,7 +4234,7 @@ fn process_unknown_function_call(
                 let var_name = extract_var_from_arg(&arg, source);
                 if !var_name.is_empty() {
                     if let Some(info) = state.get_mut(&var_name) {
-                        info.state = InitState::Initialized;
+                        info.initialize();
                     }
                 }
             }
@@ -2947,7 +4244,7 @@ fn process_unknown_function_call(
             let var_name = arg.utf8_text(source.as_bytes()).unwrap_or("").to_string();
             if let Some(info) = state.get_mut(&var_name) {
                 if info.is_array {
-                    info.state = InitState::Initialized;
+                    info.initialize();
                 } else if info.state == InitState::MallocUninitialized
                     || info.elements_written.is_some()
                 {
@@ -3179,7 +4476,7 @@ fn apply_init_edge_refinement(
                 info.state,
                 InitState::Uninitialized | InitState::MaybeUninitialized
             ) {
-                info.state = InitState::Initialized;
+                info.initialize();
             }
         }
     }
@@ -3553,6 +4850,15 @@ pub fn get_var_info_at_in(
                         byte_offset,
                     );
                 }
+                // `return (s.b = 2, s.b);`: a member write the statement
+                // finishes before the read is made.
+                apply_nested_member_writes(
+                    &stmt_node,
+                    source,
+                    &mut state,
+                    Some(byte_offset),
+                    config,
+                );
             }
         }
     }

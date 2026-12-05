@@ -820,6 +820,10 @@ pub fn typedef_arms_in_reach(
 /// ([`ProjectContext::record_member_arms_by_file`]).
 pub type RecordMemberArmsOfFile = HashMap<String, HashMap<String, Vec<String>>>;
 
+/// `struct tag, union tag or typedef name -> layout` in one file
+/// ([`ProjectContext::record_layouts_by_file`]).
+pub type RecordLayoutsOfFile = HashMap<String, crate::analyze::init_state::StructureLayout>;
+
 /// Which files' definitions [`record_member_arms_in_reach`] and
 /// [`arms_in_every_reach`] read for the translation unit of `file` (a real
 /// path): with a closure, the files it holds together with every header an
@@ -914,6 +918,26 @@ pub fn record_member_arms_in_reach(
     found.arms.sort();
     found.arms.dedup();
     defined.then_some(found)
+}
+
+/// The files other than `file` (a real path) in `by_file`
+/// ([`ProjectContext::record_layouts_by_file`]) whose definitions its
+/// translation unit can see in some configuration, read as
+/// [`arms_in_every_reach`] reads, each with whether the unit's `closure`
+/// surely includes it. Sorted, so what is merged from them is read in one
+/// order.
+pub fn layout_files_in_reach(
+    by_file: &HashMap<String, RecordLayoutsOfFile>,
+    file: &str,
+    closure: Option<&IncludeClosure>,
+) -> Vec<(String, bool)> {
+    let mut files: Vec<(String, bool)> = by_file
+        .keys()
+        .filter(|f| *f != file && admits_every_reach(closure, file, f))
+        .map(|f| (f.clone(), closure.is_some_and(|c| c.files.contains(f))))
+        .collect();
+    files.sort();
+    files
 }
 
 impl IncludeClosure {
@@ -1668,6 +1692,15 @@ pub struct ProjectContext {
     /// only in a file the unit never includes is no definition there).
     #[serde(default)]
     pub record_member_arms_by_file: Arc<HashMap<String, RecordMemberArmsOfFile>>,
+    /// `real path -> struct tag, union tag or typedef name -> how its
+    /// members share storage and which are arrays`, for every structure and
+    /// union that file defines at file scope, each `#if` arm's definition
+    /// merged (`init_state::file_scope_layouts`), for the scanned files and
+    /// the headers they include. Read through the include closure of a
+    /// translation unit ([`layout_files_in_reach`]), so a header's
+    /// structure is tracked by member in the files that can see it.
+    #[serde(default)]
+    pub record_layouts_by_file: Arc<HashMap<String, RecordLayoutsOfFile>>,
     /// `real path -> alias -> every tag` a `typedef struct tag alias;` in that
     /// file names, in any arm (`prescan::collect_struct_alias_arms`), for
     /// the scanned files and the headers they include. `struct_typedef_aliases`
@@ -2193,7 +2226,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 128;
+const PRESCAN_CACHE_FORMAT: u32 = 133;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

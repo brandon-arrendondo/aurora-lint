@@ -32,8 +32,8 @@
 //! [`const_eval`]: crate::analyze::const_eval
 
 use crate::analyze::context::{
-    arms_in_every_reach, record_member_arms_in_reach, ArmsInReach, IncludeClosure, ProjectContext,
-    RecordMemberArmsOfFile, VisibleTypes,
+    arms_in_every_reach, layout_files_in_reach, record_member_arms_in_reach, ArmsInReach,
+    IncludeClosure, ProjectContext, RecordLayoutsOfFile, RecordMemberArmsOfFile, VisibleTypes,
 };
 use crate::analyze::prescan;
 use crate::analyze::source_identity::SourceIdentity;
@@ -85,6 +85,13 @@ pub struct FileTypes {
     closure: Option<IncludeClosure>,
     typedef_arms_by_file: Arc<HashMap<String, HashMap<String, Vec<String>>>>,
     record_member_arms_by_file: Arc<HashMap<String, RecordMemberArmsOfFile>>,
+    record_layouts_by_file: Arc<HashMap<String, RecordLayoutsOfFile>>,
+    /// The files of `record_layouts_by_file` in reach
+    /// ([`layout_files_in_reach`]). Built on first use.
+    layout_files: OnceCell<Vec<(String, bool)>>,
+    /// Every `#define` name of the scanned files and headers
+    /// (`ProjectContext::defined_macro_names`).
+    macro_names: Arc<HashSet<String>>,
     /// The target's integer data model, by the settings.
     pub facts: IntFacts,
 }
@@ -132,6 +139,9 @@ pub fn enter(
         closure: IncludeClosure::of_translation_unit(&layers, path),
         typedef_arms_by_file: Arc::clone(&context.typedef_arms_by_file),
         record_member_arms_by_file: Arc::clone(&context.record_member_arms_by_file),
+        record_layouts_by_file: Arc::clone(&context.record_layouts_by_file),
+        layout_files: OnceCell::new(),
+        macro_names: Arc::clone(&context.defined_macro_names),
         facts: context.settings.facts,
     };
     CURRENT.with(|current| *current.borrow_mut() = Some(Rc::new(types)));
@@ -256,6 +266,60 @@ impl FileTypes {
                 name,
             ),
         )
+    }
+
+    /// The layout of the structure `key` (`struct tag` or a typedef name)
+    /// as the headers the file's translation unit can see in some
+    /// configuration ([`layout_files_in_reach`]), every definition merged
+    /// (ADR-0010 Decision 1). Under a computed `#include`, which may name
+    /// any header, one definition must be in a header the unit surely
+    /// includes. `None` when no header in reach defines it.
+    pub fn structure_in_reach(
+        &self,
+        key: &str,
+    ) -> Option<crate::analyze::init_state::StructureLayout> {
+        let files = self.layout_files.get_or_init(|| {
+            layout_files_in_reach(
+                &self.record_layouts_by_file,
+                &self.file,
+                self.closure.as_ref(),
+            )
+        });
+        let mut found: Option<crate::analyze::init_state::StructureLayout> = None;
+        let mut surely_included = false;
+        for (f, surely) in files {
+            let Some(layout) = self.record_layouts_by_file.get(f).and_then(|l| l.get(key)) else {
+                continue;
+            };
+            surely_included |= *surely;
+            found.get_or_insert_with(Default::default).merge(layout);
+        }
+        let computed = self.closure.as_ref().is_some_and(|c| c.any);
+        found.filter(|_| surely_included || !computed)
+    }
+
+    /// The tag `typedef struct tag alias;` gives `alias`, when every
+    /// definition of it the file can see names that one tag.
+    pub fn struct_alias(&self, alias: &str) -> Option<String> {
+        self.struct_aliases
+            .get_or_init(|| self.agreeing_aliases())
+            .get(alias)
+            .cloned()
+    }
+
+    /// Whether some scanned file or header `#define`s `name`.
+    pub fn names_macro(&self, name: &str) -> bool {
+        self.macro_names.contains(name)
+    }
+
+    /// Whether `name` is a typedef the file sees, no block redefines, and
+    /// every definition of which it can reach makes a scalar: no array,
+    /// pointer, function, structure, union or enumeration.
+    pub fn names_scalar(&self, name: &str) -> bool {
+        self.typedefs
+            .get_or_init(|| self.agreeing_typedefs())
+            .get(name)
+            .is_some_and(|spelling| !spelling.is_empty())
     }
 
     /// The typedefs the file sees that no block redefines and whose every

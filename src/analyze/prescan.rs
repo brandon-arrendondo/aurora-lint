@@ -82,6 +82,9 @@ struct FilePrescanResult {
     /// Every declaration of each record's members here
     /// (`collect_record_member_arms`).
     record_member_arms: RecordMemberArms,
+    /// The layouts of the records defined here at file scope
+    /// (`init_state::file_scope_layouts`).
+    record_layouts: crate::analyze::context::RecordLayoutsOfFile,
     /// Every `typedef struct tag alias;` here, each alias to every tag it
     /// names in some arm (`collect_struct_alias_arms`).
     struct_alias_arms: HashMap<String, Vec<String>>,
@@ -252,6 +255,7 @@ impl FilePrescanResult {
             typedef_types: HashMap::new(),
             typedef_arms: HashMap::new(),
             record_member_arms: RecordMemberArms::new(),
+            record_layouts: HashMap::new(),
             struct_alias_arms: HashMap::new(),
             array_typedefs: HashMap::new(),
             type_macros: HashMap::new(),
@@ -476,6 +480,7 @@ fn process_file(
         collect_typedef_aliases(&root, &source, &mut result.typedef_types);
         collect_typedef_arms(&root, &source, &mut result.typedef_arms);
         collect_record_member_arms(&root, &source, &mut result.record_member_arms);
+        result.record_layouts = crate::analyze::init_state::file_scope_layouts(&root, &source);
         collect_struct_alias_arms(&root, &source, &mut result.struct_alias_arms);
         collect_array_typedefs(&root, &source, &mut result.array_typedefs);
         result.type_macros =
@@ -969,6 +974,8 @@ fn prescan_file_list(
     let mut typedef_types: HashMap<String, String> = HashMap::new();
     let mut typedef_arms: HashMap<String, Vec<String>> = HashMap::new();
     let mut record_member_arms_by_file: HashMap<String, RecordMemberArms> = HashMap::new();
+    let mut record_layouts_by_file: HashMap<String, crate::analyze::context::RecordLayoutsOfFile> =
+        HashMap::new();
     let mut struct_alias_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> =
         HashMap::new();
     let mut typedef_arms_by_file: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
@@ -1361,6 +1368,16 @@ fn prescan_file_list(
                     )))
                     .or_default(),
                 r.struct_alias_arms,
+            );
+        }
+        if !r.record_layouts.is_empty() {
+            merge_record_layouts(
+                record_layouts_by_file
+                    .entry(crate::analyze::compile_commands::real_path(Path::new(
+                        &r.display_path,
+                    )))
+                    .or_default(),
+                r.record_layouts,
             );
         }
         if !r.record_member_arms.is_empty() {
@@ -2027,6 +2044,7 @@ fn prescan_file_list(
         typedef_types: Arc::new(typedef_types),
         typedef_arms: Arc::new(typedef_arms),
         record_member_arms_by_file: Arc::new(record_member_arms_by_file),
+        record_layouts_by_file: Arc::new(record_layouts_by_file),
         struct_alias_arms_by_file: Arc::new(struct_alias_arms_by_file),
         typedef_arms_by_file: Arc::new(typedef_arms_by_file),
         array_typedefs_by_file: Arc::new(array_typedefs_by_file),
@@ -8245,6 +8263,16 @@ fn collect_member_arms_of(body: &Node, source: &str, members: &mut Vec<(String, 
     }
 }
 
+/// Adds `layouts` to `all`, a record read twice merged into one.
+fn merge_record_layouts(
+    all: &mut crate::analyze::context::RecordLayoutsOfFile,
+    layouts: crate::analyze::context::RecordLayoutsOfFile,
+) {
+    for (key, layout) in layouts {
+        all.entry(key).or_default().merge(&layout);
+    }
+}
+
 /// Adds `arms` to `all`, each member's declarations kept sorted and without
 /// repeats.
 fn merge_record_member_arms(all: &mut RecordMemberArms, arms: RecordMemberArms) {
@@ -10490,6 +10518,15 @@ fn collect_header_tables(
                 .entry(header_key.to_string())
                 .or_default(),
             header_aliases,
+        );
+    }
+    let header_layouts = crate::analyze::init_state::file_scope_layouts(root, hsource);
+    if !header_layouts.is_empty() {
+        merge_record_layouts(
+            Arc::make_mut(&mut context.record_layouts_by_file)
+                .entry(header_key.to_string())
+                .or_default(),
+            header_layouts,
         );
     }
     let mut header_arms = RecordMemberArms::new();

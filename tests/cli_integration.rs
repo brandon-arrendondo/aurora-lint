@@ -223,6 +223,42 @@ fn a_member_of_a_header_s_structure_is_bounded_only_where_every_definition_agree
 }
 
 #[test]
+fn a_member_of_a_header_s_structure_is_read_uninitialized_only_where_no_write_covers_it() {
+    let header = "struct point { int x; int y; };\n\
+                  typedef struct { int w; int h; } size;\n\
+                  typedef struct rect rect;\n\
+                  struct rect { int left; int top; };\n\
+                  struct tagged { int kind; union { int i; float f; }; char name[8]; };\n";
+    let user = "#include \"shapes.h\"\n\
+                void fill(char *out);\n\
+                int a(void) { struct point p; p.x = 1; return p.y; }\n\
+                int b(void) { size z; z.w = 1; return z.h; }\n\
+                int c(void) { rect r; r.left = 1; return r.top; }\n\
+                float d(void) { struct tagged t; t.kind = 0; t.i = 1; return t.f; }\n\
+                char e(void) { struct tagged t; t.kind = 0; fill(t.name); return t.name[0]; }\n\
+                int f(void) { struct point p; p.x = 1; p.y = 2; return p.y; }\n";
+    let found = findings_in_main(&[("shapes.h", header), ("main.c", user)], "EXP33-C");
+    let lines: Vec<i64> = found.iter().filter_map(|v| v["line"].as_i64()).collect();
+    // `a`, `b` and `c` read a member no write covered. The anonymous union's
+    // members share storage, an array member handed on whole may be filled,
+    // and `f` writes the member it reads.
+    assert_eq!(lines, vec![3, 4, 5], "{found:?}");
+}
+
+#[test]
+fn a_structure_whose_definition_is_out_of_reach_is_tracked_whole() {
+    let header = "struct point { int x; int y; };\n";
+    let user = "int a(void) { struct point p; p.x = 1; return p.y; }\n";
+    // A header nothing includes defines nothing for `main.c`, and the
+    // structure's members are not told apart.
+    let found = findings_in_main(&[("unrelated.h", header), ("main.c", user)], "EXP33-C");
+    assert!(found.is_empty(), "{found:?}");
+    let missing = format!("#include \"missing.h\"\n{user}");
+    let found = findings_in_main(&[("unrelated.h", header), ("main.c", &missing)], "EXP33-C");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
 fn a_structure_the_file_never_includes_does_not_bound_its_member() {
     let user = "int f(struct rec *p) { int x = p->len + 1; return x % 7; }\n";
     let elsewhere = "#include <stdint.h>\nstruct rec { uint8_t len; };\n";

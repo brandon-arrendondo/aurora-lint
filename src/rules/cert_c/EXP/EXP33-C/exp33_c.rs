@@ -85,6 +85,8 @@ pub struct Exp33C {
     /// in value ranges ([`value_range::LibraryCalls`]), kept for the ranges
     /// analyzed here when the scan computed none.
     visible_types: RefCell<VisibleTypes>,
+    /// The structures the file defines, by tag and typedef name.
+    structure_layouts: RefCell<Arc<init_state::StructureLayouts>>,
     file_path: RefCell<Option<std::path::PathBuf>>,
     library_macros: RefCell<ProjectLibraryMacros>,
     constant_tables: RefCell<ProjectTables>,
@@ -136,6 +138,7 @@ impl Exp33C {
             settings: RefCell::default(),
             closure_dependent_constants: RefCell::default(),
             visible_types: RefCell::default(),
+            structure_layouts: RefCell::default(),
             file_path: RefCell::default(),
             library_macros: RefCell::default(),
             constant_tables: RefCell::default(),
@@ -231,6 +234,8 @@ impl Exp33C {
             static_storage_not_zeroed: !self.settings.borrow().flag("static_zero_init"),
             macro_aliases: Arc::clone(&self.file_macro_aliases.borrow()),
             function_macros: Arc::clone(&self.file_function_macros.borrow()),
+            structure_layouts: Arc::clone(&self.structure_layouts.borrow()),
+            memo: init_state::TransferMemo::default(),
         };
         (config, read_only_fns)
     }
@@ -491,6 +496,8 @@ impl CertRule for Exp33C {
             if node.kind() == "translation_unit" {
                 file_config = None;
                 let statics = init_state::collect_file_scope_statics(node, source);
+                *self.structure_layouts.borrow_mut() =
+                    Arc::new(init_state::structure_layouts(node, source));
                 *self.file_scope_statics.borrow_mut() = statics;
 
                 // Collect file-scope constants for dead-branch elimination.
@@ -1392,6 +1399,31 @@ fn check_identifier_read<'t>(
         return;
     }
 
+    // A structure written member by member: a read of a member none of
+    // those writes covers on every path reads an indeterminate value,
+    // though the structure counts as written.
+    if let Some(member) = unwritten_member_read(node, body, &var_name, &info, tree, source, config)
+    {
+        reported.insert(var_name.clone());
+        violations.push(RuleViolation {
+            rule_id: "EXP33-C".to_string(),
+            severity: Severity::High,
+            message: format!(
+                "Member '{var_name}.{member}' may be read before it is written: the writes \
+                 to '{var_name}' before this read cover only its other members"
+            ),
+            file_path: String::new(),
+            line: node.start_position().row + 1,
+            column: node.start_position().column + 1,
+            suggestion: Some(format!(
+                "Write '{var_name}.{member}' before reading it, or initialize '{var_name}' \
+                 whole (`= {{0}}` or memset)"
+            )),
+            ..Default::default()
+        });
+        return;
+    }
+
     // Only flag truly uninitialized or maybe-uninitialized reads
     if !info.state.is_unsafe() {
         return;
@@ -1446,6 +1478,440 @@ fn check_identifier_read<'t>(
         )),
         ..Default::default()
     });
+}
+
+/// `node` under any parentheses and casts.
+fn strip_value(mut node: Node<'_>) -> Node<'_> {
+    while matches!(node.kind(), "parenthesized_expression" | "cast_expression") {
+        let inner = if node.kind() == "cast_expression" {
+            node.child_by_field_name("value")
+        } else {
+            node.named_child(0)
+        };
+        match inner {
+            Some(inner) => node = inner,
+            None => break,
+        }
+    }
+    node
+}
+
+/// The member a read of the structure variable `var_name` at `node` takes
+/// without its writes having covered it on every path: `b` in `s.b` after
+/// only `s.a = 1`. The storage a member shares in an anonymous union counts
+/// as written by a write to any member of it. `None` where the
+/// plain-variable path would not report either, or where the structure's
+/// writes may not all be counted:
+/// - the member name is not one the structure's definitions declare (a
+///   macro for another member path, `#define alias when.sec`), so the
+///   storage it reads is not known;
+/// - the read is unevaluated (`__typeof__(s.b)`; `sizeof` never reaches
+///   here, since `is_read_context` already leaves it out);
+/// - an array member used whole decays to a pointer, as a plain array
+///   handed to a call does (`fill(s.buf)`, `p = s.buf`);
+/// - every write of the member sits under the `#ifdef` guard the read sits
+///   under ([`all_write_sites_ifdef_correlated`] for a member);
+/// - the structure escapes ([`structure_escapes`]).
+fn unwritten_member_read<'t>(
+    node: &Node<'t>,
+    body: &Node,
+    var_name: &str,
+    info: &init_state::VarInfo,
+    tree: &NodeIndex<'t>,
+    source: &str,
+    config: &init_state::InitAnalysisConfig,
+) -> Option<String> {
+    let layout = info.structure.as_deref()?;
+    let member = member_read(node, tree, source, layout).filter(|m| layout.declares(m))?;
+    let storage = layout.storage_of(&member);
+    if !info.member_unwritten(&storage) {
+        return None;
+    }
+    let access = tree.parent_or_climb(node)?;
+    let mut access = access;
+    while access.kind() != "field_expression" {
+        access = tree.parent_or_climb(&access)?;
+    }
+    if in_typeof(&access, tree, source) {
+        return None;
+    }
+    // The member path the access reads at its end (`in.arr` in
+    // `s.in.arr`), and the node that ends it.
+    let mut path = member.clone();
+    let mut end = access;
+    while let Some(parent) = tree.parent_or_climb(&end).filter(|p| {
+        p.kind() == "field_expression"
+            && p.child_by_field_name("operator")
+                .is_some_and(|op| get_node_text(&op, source) == ".")
+            && p.child_by_field_name("argument")
+                .is_some_and(|a| a.id() == end.id())
+    }) {
+        let Some(field) = parent.child_by_field_name("field") else {
+            break;
+        };
+        path = format!("{path}.{}", get_node_text(&field, source));
+        end = parent;
+    }
+    if layout.may_be_array(&path) && member_array_decays_unread(&end, tree, source) {
+        return None;
+    }
+    if enclosing_ifdef_guard_key(&access, body, source).is_some_and(|guard| {
+        member_writes_all_under(body, var_name, &storage, layout, &guard, source)
+    }) {
+        return None;
+    }
+    if structure_escapes(body, var_name, &storage, layout, node, source, config) {
+        return None;
+    }
+    Some(member)
+}
+
+/// Whether `node` sits in the operand of `typeof` (`__typeof__`,
+/// `__typeof`, `typeof_unqual`), which is not evaluated.
+fn in_typeof<'t>(node: &Node<'t>, tree: &NodeIndex<'t>, source: &str) -> bool {
+    let mut current = *node;
+    while let Some(parent) = tree.parent_or_climb(&current) {
+        if matches!(
+            parent.kind(),
+            "expression_statement" | "declaration" | "compound_statement" | "function_definition"
+        ) {
+            return false;
+        }
+        let head = parent
+            .child(0)
+            .map(|c| get_node_text(&c, source).trim().to_string())
+            .unwrap_or_default();
+        if matches!(
+            head.as_str(),
+            "typeof" | "__typeof__" | "__typeof" | "typeof_unqual" | "__typeof_unqual__"
+        ) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Whether an array member used whole at `access` (`s.buf`, `s.in.arr`)
+/// decays there to a pointer no element is read through yet, as a plain
+/// array does ([`array_name_decays_unread`]): stored by an assignment or an
+/// initializer, an operand of a binary operator, or handed to a function
+/// not known to read it. A known reader (`puts(s.name)`, `strlen(s.name)`)
+/// reads its elements.
+fn member_array_decays_unread<'t>(access: &Node<'t>, tree: &NodeIndex<'t>, source: &str) -> bool {
+    let mut child = *access;
+    let mut parent = tree.parent_or_climb(access);
+    while let Some(p) = parent.filter(|p| p.kind() == "parenthesized_expression") {
+        child = p;
+        parent = tree.parent_or_climb(&p);
+    }
+    let Some(parent) = parent else {
+        return false;
+    };
+    let is_field = |field: &str| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|c| c.id() == child.id())
+    };
+    match parent.kind() {
+        "assignment_expression" => is_field("right"),
+        "init_declarator" => is_field("value"),
+        "binary_expression" => true,
+        "argument_list" => tree
+            .parent_or_climb(&parent)
+            .filter(|call| call.kind() == "call_expression")
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|f| !init_state::is_non_initializing_function(get_node_text(&f, source))),
+        _ => false,
+    }
+}
+
+/// Whether the function writes the storage `storage` of `var_name`
+/// somewhere, and only under the `#ifdef` guard `guard`: the write and the
+/// read are in the same builds ([`all_write_sites_ifdef_correlated`]).
+fn member_writes_all_under(
+    body: &Node,
+    var_name: &str,
+    storage: &str,
+    layout: &init_state::StructureLayout,
+    guard: &str,
+    source: &str,
+) -> bool {
+    let mut found_any = false;
+    for assign in query::find_descendants_of_kind(*body, "assignment_expression") {
+        let Some(left) = assign.child_by_field_name("left") else {
+            continue;
+        };
+        let Some((variable, member)) =
+            init_state::member_write_target(&left, source).or_else(|| {
+                init_state::member_deref_targets(&left, source)
+                    .into_iter()
+                    .find(|(variable, path)| variable == var_name && layout.may_be_array(path))
+                    .map(|(variable, path)| {
+                        let member = path.split('.').next().unwrap_or(&path).to_string();
+                        (variable, member)
+                    })
+            })
+        else {
+            continue;
+        };
+        if variable != var_name
+            || !layout
+                .written_storages(&member)
+                .is_some_and(|storages| storages.contains(storage))
+        {
+            continue;
+        }
+        found_any = true;
+        if enclosing_ifdef_guard_key(&assign, body, source).as_deref() != Some(guard) {
+            return false;
+        }
+    }
+    found_any
+}
+
+/// Whether a structure variable `name`, read at `read` as its `member`,
+/// may have been written where its member writes are not counted: the
+/// function takes its address or a member's anywhere (`&s`, `&s.a`,
+/// `&s.a[1]`), hands it or a member of it to a function-like macro, which
+/// may assign it (`SET(s.b)`, `CLR(s)`), or uses `s.member`
+/// whole as a call argument or a value stored before the read, where an
+/// array member decays to a pointer (`memcpy(s.buf, ...)`, `q = s.buf`).
+fn structure_escapes(
+    body: &Node,
+    name: &str,
+    member: &str,
+    layout: &init_state::StructureLayout,
+    read: &Node,
+    source: &str,
+    config: &init_state::InitAnalysisConfig,
+) -> bool {
+    let strip = strip_value;
+    // The variable an lvalue chain of `.` members and elements starts at.
+    let root_is_name = |node: Node<'_>| -> bool {
+        let mut node = strip(node);
+        loop {
+            match node.kind() {
+                "identifier" => return get_node_text(&node, source) == name,
+                "subscript_expression" => match node.child_by_field_name("argument") {
+                    Some(inner) => node = strip(inner),
+                    None => return false,
+                },
+                "field_expression" => {
+                    if node
+                        .child_by_field_name("operator")
+                        .is_none_or(|op| get_node_text(&op, source) != ".")
+                    {
+                        return false;
+                    }
+                    match node.child_by_field_name("argument") {
+                        Some(inner) => node = strip(inner),
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+    };
+    let is_member = |node: Node<'_>| -> bool {
+        node.kind() == "field_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| get_node_text(&op, source) == ".")
+            && node
+                .child_by_field_name("argument")
+                .is_some_and(|arg| strip(arg).kind() == "identifier" && root_is_name(arg))
+            && node
+                .child_by_field_name("field")
+                .is_some_and(|field| layout.storage_of(get_node_text(&field, source)) == member)
+    };
+    let nodes = query::find_descendants_of_kinds(
+        *body,
+        &["pointer_expression", "call_expression", "field_expression"],
+    );
+    nodes.into_iter().any(|node| match node.kind() {
+        "pointer_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "&")
+                && node
+                    .child_by_field_name("argument")
+                    .is_some_and(&root_is_name)
+        }
+        "call_expression" => {
+            let is_macro = node.child_by_field_name("function").is_some_and(|f| {
+                config
+                    .function_macros
+                    .contains_key(get_node_text(&f, source))
+            });
+            is_macro
+                && node.child_by_field_name("arguments").is_some_and(|args| {
+                    let mut cursor = args.walk();
+                    let found = args.named_children(&mut cursor).any(&root_is_name);
+                    found
+                })
+        }
+        _ => {
+            if node.start_byte() >= read.start_byte() || !is_member(node) {
+                return false;
+            }
+            // `s.member`, or a member below it (`s.in.arr`), used whole as
+            // a value handed on: an argument, an initializer, or the right
+            // side of an assignment. The outermost `.` access of the chain
+            // is what is handed on.
+            let mut outer = node;
+            let mut parent = node.parent();
+            while let Some(p) = parent {
+                let continues = match p.kind() {
+                    "parenthesized_expression" => true,
+                    "field_expression" => {
+                        p.child_by_field_name("operator")
+                            .is_some_and(|op| get_node_text(&op, source) == ".")
+                            && p.child_by_field_name("argument")
+                                .is_some_and(|a| a.id() == outer.id())
+                    }
+                    _ => false,
+                };
+                if !continues {
+                    break;
+                }
+                outer = p;
+                parent = p.parent();
+            }
+            let Some(parent) = parent else {
+                return false;
+            };
+            match parent.kind() {
+                "argument_list" | "init_declarator" => true,
+                "assignment_expression" => parent
+                    .child_by_field_name("right")
+                    .is_some_and(|right| right.id() == outer.id()),
+                _ => false,
+            }
+        }
+    })
+}
+
+/// The member a structure variable's occurrence `node` reads with `.`:
+/// `b` in `s.b`, `s.b.c` and `s.b[1]`. `None` when the occurrence is not the
+/// argument of a `.` member access, or is the left side of a plain
+/// assignment the transfer counts as a write of the member
+/// ([`init_state::member_write_target`], [`init_state::member_deref_targets`]).
+fn member_read<'t>(
+    node: &Node<'t>,
+    tree: &NodeIndex<'t>,
+    source: &str,
+    layout: &init_state::StructureLayout,
+) -> Option<String> {
+    let mut child = *node;
+    let mut parent = tree.parent_or_climb(node)?;
+    while parent.kind() == "parenthesized_expression" {
+        child = parent;
+        parent = tree.parent_or_climb(&parent)?;
+    }
+    if parent.kind() != "field_expression"
+        || parent.child_by_field_name("argument").map(|a| a.id()) != Some(child.id())
+        || parent
+            .child_by_field_name("operator")
+            .is_none_or(|op| get_node_text(&op, source) != ".")
+    {
+        return None;
+    }
+    // `(void)s.b` discards the member unread, as `(void)x` does a variable.
+    let mut access = parent;
+    let mut above = tree.parent_or_climb(&access);
+    while let Some(outer) = above.filter(|p| p.kind() == "parenthesized_expression") {
+        access = outer;
+        above = tree.parent_or_climb(&outer);
+    }
+    // `(s).b = 2` writes the member, as `s.b = 2` does, `(s.in).x = 2`
+    // writes into `s.in`, and `(s.arr)[0] = 1` an element of `s.arr`: the
+    // left side of a plain assignment, reached through `.` member accesses
+    // and subscripts, is no read, whatever parentheses are around each
+    // level, as the transfer counts it a write (`member_write_target`).
+    let mut target = access;
+    let mut over = above;
+    while let Some(outer) = over.filter(|o| {
+        let on_target = |field: &str| {
+            o.child_by_field_name(field)
+                .is_some_and(|a| a.id() == target.id())
+        };
+        (o.kind() == "field_expression"
+            && on_target("argument")
+            && o.child_by_field_name("operator")
+                .is_some_and(|op| get_node_text(&op, source) == "."))
+            || o.kind() == "parenthesized_expression"
+            || (o.kind() == "subscript_expression" && on_target("argument"))
+    }) {
+        target = outer;
+        over = tree.parent_or_climb(&outer);
+    }
+    // `*s.arr = 1`, `*(s.arr + n - 1) = 1` and `*(1 + s.arr) = 1` write an
+    // element of an array member as `s.arr[1] = 1` does, and `*s.ins[0].v`
+    // one of `s.ins` (`member_deref_targets`); through a member holding a
+    // pointer (`*s.p = 1`) they read the pointer. The climb is the walk
+    // `member_deref_targets` makes down from the `*`: parentheses, either
+    // operand of `+` and the left one of `-`.
+    let own_path = init_state::member_path(&target, source);
+    if let Some((_, own)) = own_path.as_ref().filter(|(_, p)| layout.may_be_array(p)) {
+        let mut operand = target;
+        let mut up = over;
+        while let Some(u) = up {
+            let on_spine = match u.kind() {
+                "parenthesized_expression" => true,
+                "binary_expression" => {
+                    let is = |field: &str| {
+                        u.child_by_field_name(field)
+                            .is_some_and(|c| c.id() == operand.id())
+                    };
+                    match u.child_by_field_name("operator").map(|op| op.kind()) {
+                        Some("+") => is("left") || is("right"),
+                        Some("-") => is("left"),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if !on_spine {
+                break;
+            }
+            operand = u;
+            up = tree.parent_or_climb(&u);
+        }
+        if let Some(deref) = up.filter(|u| {
+            u.kind() == "pointer_expression"
+                && u.child_by_field_name("operator")
+                    .is_some_and(|op| get_node_text(&op, source) == "*")
+                && u.child_by_field_name("argument")
+                    .is_some_and(|a| a.id() == operand.id())
+                && init_state::member_deref_targets(u, source)
+                    .iter()
+                    .any(|(_, path)| path == own)
+        }) {
+            target = deref;
+            over = tree.parent_or_climb(&deref);
+            while let Some(p) = over.filter(|p| p.kind() == "parenthesized_expression") {
+                target = p;
+                over = tree.parent_or_climb(&p);
+            }
+        }
+    }
+    if over.is_some_and(|assignment| {
+        assignment.kind() == "assignment_expression"
+            && assignment
+                .child_by_field_name("left")
+                .is_some_and(|left| left.id() == target.id())
+            && assignment
+                .child_by_field_name("operator")
+                .is_some_and(|op| get_node_text(&op, source) == "=")
+    }) {
+        return None;
+    }
+    if above.is_some_and(|cast| {
+        cast.kind() == "cast_expression" && is_void_discard_cast(&cast, &access, source)
+    }) {
+        return None;
+    }
+    Some(get_node_text(&parent.child_by_field_name("field")?, source).to_string())
 }
 
 /// Whether an occurrence of an array's name decays to its address without
