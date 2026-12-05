@@ -986,7 +986,7 @@ pub fn dominating_write<'a, T>(
     index: &WriteIndex,
     classify: impl Fn(&Node<'a>) -> Option<Option<T>>,
 ) -> Option<Dominating<'a, T>> {
-    dominating_from(site, index, climb(site), var, |stmt| {
+    dominating_from(site, index, climb(site), var, false, |stmt| {
         classify(stmt)
             .map(|found| found.map(Dominating::Other))
             .or_else(|| assignment_of(stmt, var, source).map(|a| a.map(Dominating::Assignment)))
@@ -1010,16 +1010,23 @@ fn dominating_assignment_from<'a>(
     index: &WriteIndex,
     ancestors: impl Iterator<Item = Node<'a>>,
 ) -> Option<DominatingAssignment<'a>> {
-    dominating_from(site, index, ancestors, var, |stmt| {
+    dominating_from(site, index, ancestors, var, true, |stmt| {
         assignment_of(stmt, var, source)
     })
 }
 
+/// With `indexed`, `classify` must answer `None` of every statement that
+/// neither declares `var` nor writes it as the index counts writes, as
+/// [`assignment_of`] does: the preceding statements are then read only
+/// where the index places a label, a write or a declaration of `var`, the
+/// others being ones the walk would pass over, so a query costs what bears
+/// on `var` rather than every statement before the site.
 fn dominating_from<'a, T>(
     site: &Node<'a>,
     index: &WriteIndex,
     ancestors: impl Iterator<Item = Node<'a>>,
     var: &str,
+    indexed: bool,
     classify: impl Fn(&Node<'a>) -> Option<Option<T>>,
 ) -> Option<T> {
     let mut loops: Vec<Node<'a>> = Vec::new();
@@ -1037,15 +1044,20 @@ fn dominating_from<'a, T>(
                 .is_some_and(|alt| alt.id() == current.id());
         let straight_line = !is_alternative
             && (BLOCK_LIKE_KINDS.contains(&parent.kind()) || parent.kind() == "case_statement");
-        let mut preceding: Vec<Node<'a>> = Vec::new();
-        let mut cursor = parent.walk();
-        for child in parent.named_children(&mut cursor) {
-            if child.start_byte() >= current.start_byte() {
-                break;
+        let preceding: Box<dyn Iterator<Item = Node<'a>>> = if indexed {
+            Box::new(index.children_bearing_on(&parent, current.start_byte(), var))
+        } else {
+            let mut preceding = Vec::new();
+            let mut cursor = parent.walk();
+            for child in parent.named_children(&mut cursor) {
+                if child.start_byte() >= current.start_byte() {
+                    break;
+                }
+                preceding.push(child);
             }
-            preceding.push(child);
-        }
-        for stmt in preceding.into_iter().rev() {
+            Box::new(preceding.into_iter().rev())
+        };
+        for stmt in preceding {
             if index.label_within(&stmt) {
                 return None;
             }
@@ -1084,6 +1096,9 @@ pub struct WriteIndex {
     labels: Vec<usize>,
     /// Per variable, the byte range of each write, ascending by start.
     writes: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    /// Per variable, the start byte of each `declaration` declaring it,
+    /// ascending.
+    declarations: std::collections::HashMap<String, Vec<usize>>,
 }
 
 impl WriteIndex {
@@ -1116,6 +1131,18 @@ impl WriteIndex {
                 self.labels.push(node.start_byte());
                 return;
             }
+            "declaration" => {
+                let mut cursor = node.walk();
+                for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                    if let Some(name) = declared_name(&declarator, source) {
+                        let starts = self.declarations.entry(name.to_string()).or_default();
+                        if starts.last() != Some(&node.start_byte()) {
+                            starts.push(node.start_byte());
+                        }
+                    }
+                }
+                return;
+            }
             "assignment_expression" => bare(node.child_by_field_name("left")),
             "update_expression" => bare(node.child_by_field_name("argument")),
             "pointer_expression"
@@ -1130,6 +1157,41 @@ impl WriteIndex {
                 .entry(var)
                 .or_default()
                 .push((node.start_byte(), node.end_byte()));
+        }
+    }
+
+    /// The named children of `parent` that start before `before` and hold a
+    /// label, a write of `var` or a declaration of it, nearest `before`
+    /// first: the only ones of them [`dominating_from`] stops at when its
+    /// `classify` is [`assignment_of`]. Found one at a time, so a walk that
+    /// stops at the nearest reads no further.
+    fn children_bearing_on<'s, 'a>(
+        &'s self,
+        parent: &Node<'a>,
+        before: usize,
+        var: &str,
+    ) -> BearingChildren<'s, 'a> {
+        let from = parent.start_byte();
+        let labels = {
+            let lo = self.labels.partition_point(|&l| l < from);
+            let hi = self.labels.partition_point(|&l| l < before);
+            &self.labels[lo..hi.max(lo)]
+        };
+        let writes = self.writes.get(var).map_or(&[][..], |writes| {
+            let lo = writes.partition_point(|&(start, _)| start < from);
+            let hi = writes.partition_point(|&(start, _)| start < before);
+            &writes[lo..hi.max(lo)]
+        });
+        let declarations = self.declarations.get(var).map_or(&[][..], |starts| {
+            let lo = starts.partition_point(|&p| p < from);
+            let hi = starts.partition_point(|&p| p < before);
+            &starts[lo..hi.max(lo)]
+        });
+        BearingChildren {
+            parent: *parent,
+            labels,
+            writes,
+            declarations,
         }
     }
 
@@ -1148,6 +1210,55 @@ impl WriteIndex {
         writes
             .get(first)
             .is_some_and(|&(start, end)| start < node.end_byte() && end <= node.end_byte())
+    }
+}
+
+/// [`WriteIndex::children_bearing_on`]: the positions left to read, each
+/// list ascending, read from its end.
+struct BearingChildren<'s, 'a> {
+    parent: Node<'a>,
+    labels: &'s [usize],
+    writes: &'s [(usize, usize)],
+    declarations: &'s [usize],
+}
+
+impl<'a> Iterator for BearingChildren<'_, 'a> {
+    type Item = Node<'a>;
+
+    fn next(&mut self) -> Option<Node<'a>> {
+        loop {
+            let position = [
+                self.labels.last().copied(),
+                self.writes.last().map(|&(start, _)| start),
+                self.declarations.last().copied(),
+            ]
+            .into_iter()
+            .flatten()
+            .max()?;
+            // One byte, not an empty range: a node ending at `position`
+            // would otherwise be found in place of the one starting there.
+            let child = self
+                .parent
+                .descendant_for_byte_range(position, position + 1)
+                .and_then(|mut node| loop {
+                    match node.parent() {
+                        Some(up) if up.id() == self.parent.id() => break Some(node),
+                        Some(up) => node = up,
+                        None => break None,
+                    }
+                })
+                .filter(|child| child.is_named());
+            // Every position from the child's start on is in it, or in an
+            // unnamed token: none is read again.
+            let past = child.map_or(position, |c| c.start_byte().min(position));
+            self.labels = &self.labels[..self.labels.partition_point(|&l| l < past)];
+            self.writes = &self.writes[..self.writes.partition_point(|&(start, _)| start < past)];
+            self.declarations =
+                &self.declarations[..self.declarations.partition_point(|&p| p < past)];
+            if let Some(child) = child {
+                return Some(child);
+            }
+        }
     }
 }
 
