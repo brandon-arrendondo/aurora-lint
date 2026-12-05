@@ -2251,7 +2251,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 139;
+const PRESCAN_CACHE_FORMAT: u32 = 146;
 
 /// One function's parameters declared pointer to const
 /// ([`ProjectContext::const_pointee_params`]), and whether the project

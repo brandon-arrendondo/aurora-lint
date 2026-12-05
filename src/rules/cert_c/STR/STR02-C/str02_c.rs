@@ -104,10 +104,11 @@ use crate::analyze::context::ScopedTable;
 use crate::analyze::function_summary::FunctionSummary;
 use crate::manifest::Severity;
 use crate::utility::cert_c::ast_utils::{
-    declares_static, get_node_text, get_sanitized_node_text, is_function_parameter,
-    static_macro_names_in_scope,
+    declares_static, get_node_text, get_sanitized_node_text, static_macro_names_in_scope,
+    tree_root, IdentifierBinding, ScopeDeclarations,
 };
 use crate::utility::cert_c::node_children::NodeChildren;
+use crate::utility::cert_c::thread_api;
 use lang_parsing_substrate::query;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -168,6 +169,15 @@ const QUERY_SINKS: &[(&str, usize, Interpreter)] = &[
     ("mysql_query", 1, Interpreter::Sql),
     ("mysql_real_query", 1, Interpreter::Sql),
     ("PQexec", 1, Interpreter::Sql),
+    // libpq's calls that run or prepare a statement from its text: the
+    // parameters these take are bound, the statement text is not.
+    ("PQexecParams", 1, Interpreter::Sql),
+    ("PQprepare", 2, Interpreter::Sql),
+    ("PQsendQuery", 1, Interpreter::Sql),
+    ("PQsendQueryParams", 1, Interpreter::Sql),
+    ("PQsendPrepare", 2, Interpreter::Sql),
+    ("mysql_send_query", 1, Interpreter::Sql),
+    ("mysql_stmt_prepare", 1, Interpreter::Sql),
     ("ldap_search", 3, Interpreter::Ldap),
     ("ldap_search_s", 3, Interpreter::Ldap),
     ("ldap_search_st", 3, Interpreter::Ldap),
@@ -210,6 +220,76 @@ fn accused_callee(name: &str) -> bool {
         || name.starts_with("_exec")
 }
 
+/// Where an SQLite formatting call puts its text.
+enum SqliteFormatDest {
+    Returned,
+    Argument(usize),
+}
+
+/// The index of an SQLite formatting call's format argument, and where its
+/// text goes.
+fn sqlite_format_call(name: &str) -> Option<(usize, SqliteFormatDest)> {
+    match name {
+        "sqlite3_mprintf" => Some((0, SqliteFormatDest::Returned)),
+        "sqlite3_snprintf" => Some((2, SqliteFormatDest::Argument(1))),
+        _ => None,
+    }
+}
+
+/// For a literal SQLite format string, one entry per argument it consumes,
+/// in order: whether that argument's text goes into the statement as it
+/// is (`%s`, `%z`, `%c`). `%q`, `%Q` and `%w` escape it, and a numeric
+/// conversion, or a `*` width or precision, writes only digits. `None`
+/// when the format is not a literal.
+fn sqlite_format_conversions(format: &Node, source: &str) -> Option<Vec<bool>> {
+    if format.kind() != "string_literal" && format.kind() != "concatenated_string" {
+        return None;
+    }
+    let text = get_node_text(format, source);
+    let mut conversions = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        // Flags, width, precision and length, then the conversion.
+        loop {
+            match chars.next() {
+                Some('%') | None => break,
+                Some('*') => conversions.push(false),
+                // SQLite's flags, width, precision and its one length
+                // modifier; `z` is its `%z` conversion, not a length.
+                Some(c) if "-+ #0!,.123456789l".contains(c) => {}
+                Some(c) => {
+                    conversions.push(matches!(c, 's' | 'z' | 'c'));
+                    break;
+                }
+            }
+        }
+    }
+    Some(conversions)
+}
+
+/// Whether the `assignment_expression` is a plain `=`, not a compound
+/// assignment.
+fn is_plain_assignment(assignment: &Node) -> bool {
+    assignment
+        .child_by_field_name("operator")
+        .is_some_and(|op| op.kind() == "=")
+}
+
+/// Whether `name` is a library function this rule reports a call to: a
+/// command processor, a query sink, or an `exec*` call.
+fn is_sink_name(name: &str) -> bool {
+    matches!(name, "system" | "popen") || query_sink(name).is_some() || EXEC_SINKS.contains(&name)
+}
+
+/// The `exec*` calls [`Str02C::check_exec_family_call`] reads.
+const EXEC_SINKS: &[&str] = &[
+    "execl", "execle", "execlp", "execv", "execvp", "execve", "_execl", "_execle", "_execlp",
+    "_execv", "_execvp", "_execve",
+];
+
 /// The subset of `TAINT_PROPAGATORS` that *overwrite* dest from scratch
 /// (as opposed to `strcat`/`wcscat`-style append, which layers onto
 /// dest's existing content and so can't launder prior taint). When one of
@@ -233,6 +313,183 @@ const TAINT_OVERWRITE_PROPAGATORS: &[&str] = &[
     "swprintf",
     "_snwprintf",
 ];
+
+/// A tainted object: the declaration an occurrence of it resolves to, with
+/// the name it declares there (ADR-0006), so a block's own `argv` is not the
+/// `argv` parameter it shadows; or the bare name, for an occurrence that
+/// resolves to no declaration in the file.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TaintKey {
+    Declared(usize, String),
+    Unresolved(String),
+}
+
+/// The tainted objects of one function, and what resolves their
+/// occurrences.
+struct Taint<'s, 'a> {
+    keys: HashSet<TaintKey>,
+    /// The tainted objects whose taint traces to a taint-source call, not
+    /// only to a parameter presumed tainted. Only these pass their taint on
+    /// through a plain copy: a parameter's presumption reaches a sink
+    /// directly or through the copying calls, as it always has.
+    from_input: HashSet<TaintKey>,
+    /// Each pointer the function points at an object with `p = &x`, and
+    /// that object: `*p` reads and writes `x`.
+    aliases: HashMap<TaintKey, TaintKey>,
+    root: Node<'a>,
+    scope: &'s ScopeDeclarations<'a>,
+}
+
+impl<'a> Taint<'_, 'a> {
+    /// The object the identifier occurrence `ident` names.
+    fn key(&self, ident: &Node<'a>, source: &str) -> TaintKey {
+        let name = get_node_text(ident, source);
+        match self
+            .scope
+            .resolve_identifier_declarator_in(&self.root, ident, name, source)
+        {
+            Some((decl, _)) => TaintKey::Declared(decl.id(), name.to_string()),
+            None => TaintKey::Unresolved(name.to_string()),
+        }
+    }
+
+    /// The object an operand (`buf`, `&buf[1]`, `(char *)p`, `p->name`)
+    /// reads or writes, by its base identifier ([`base_identifier`]).
+    fn operand_key(&self, operand: &Node<'a>, source: &str) -> Option<TaintKey> {
+        if let Some(pointer) = dereferenced_identifier(*operand) {
+            let key = self.key(&pointer, source);
+            if let Some(target) = self.aliases.get(&key) {
+                return Some(target.clone());
+            }
+        }
+        base_identifier(*operand).map(|ident| self.key(&ident, source))
+    }
+
+    /// The key of the object `name`, declared by the `init_declarator`
+    /// `init`: by the declaration holding it, as an occurrence resolves.
+    fn declared_key(init: &Node, name: String) -> TaintKey {
+        match init.parent() {
+            Some(declaration) if !name.is_empty() => TaintKey::Declared(declaration.id(), name),
+            _ => TaintKey::Unresolved(name),
+        }
+    }
+
+    /// Taint `key`; `from_input` when the taint traces to a source call.
+    fn taint_key(&mut self, key: TaintKey, from_input: bool) {
+        if from_input {
+            self.from_input.insert(key.clone());
+        }
+        self.keys.insert(key);
+    }
+
+    fn taint(&mut self, operand: &Node<'a>, source: &str, from_input: bool) {
+        if let Some(key) = self.operand_key(operand, source) {
+            self.taint_key(key, from_input);
+        }
+    }
+
+    fn clear(&mut self, operand: &Node<'a>, source: &str) {
+        if let Some(key) = self.operand_key(operand, source) {
+            self.keys.remove(&key);
+            self.from_input.remove(&key);
+        }
+    }
+
+    fn is_tainted(&self, operand: &Node<'a>, source: &str) -> bool {
+        self.operand_key(operand, source)
+            .is_some_and(|key| self.keys.contains(&key))
+    }
+
+    fn is_from_input(&self, operand: &Node<'a>, source: &str) -> bool {
+        self.operand_key(operand, source)
+            .is_some_and(|key| self.from_input.contains(&key))
+    }
+
+    /// Whether the operand's base identifier is a parameter of the function
+    /// it occurs in, not a local or global of the same name.
+    fn is_parameter(&self, operand: &Node<'a>, source: &str) -> bool {
+        base_identifier(*operand).is_some_and(|ident| {
+            let name = get_node_text(&ident, source);
+            matches!(
+                self.scope
+                    .resolve_identifier_binding_in(&self.root, &ident, name, source),
+                Some(IdentifierBinding::Parameter(_))
+            )
+        })
+    }
+
+    /// How much is tainted, for the fixpoint to see a change.
+    fn size(&self) -> usize {
+        self.keys.len() + self.from_input.len()
+    }
+}
+
+/// The pointer `p` an operand `*p` dereferences, through parentheses and
+/// casts, when `p` is a plain name.
+fn dereferenced_identifier(node: Node) -> Option<Node> {
+    let mut node = node;
+    loop {
+        node = match node.kind() {
+            "cast_expression" => node.child_by_field_name("value")?,
+            "parenthesized_expression" => node
+                .child_nodes()
+                .find(|c| c.is_named() && c.kind() != "comment")?,
+            "pointer_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "*") =>
+            {
+                let argument = node.child_by_field_name("argument")?;
+                return (argument.kind() == "identifier").then_some(argument);
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The object `&x` takes the address of, through parentheses and casts.
+fn address_of_identifier(node: Node) -> Option<Node> {
+    let mut node = node;
+    loop {
+        node = match node.kind() {
+            "cast_expression" => node.child_by_field_name("value")?,
+            "parenthesized_expression" => node
+                .child_nodes()
+                .find(|c| c.is_named() && c.kind() != "comment")?,
+            "pointer_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "&") =>
+            {
+                return base_identifier(node.child_by_field_name("argument")?);
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The identifier an operand is based on, as [`extract_base_var`] reads its
+/// text: through `&`/`*`, casts, parentheses, subscripts, member access,
+/// `++`/`--` and the left operand of an arithmetic or assignment
+/// expression. `None` for anything else (a call, a literal).
+fn base_identifier(node: Node) -> Option<Node> {
+    let mut node = node;
+    loop {
+        node = match node.kind() {
+            "identifier" => return Some(node),
+            "pointer_expression"
+            | "subscript_expression"
+            | "field_expression"
+            | "update_expression" => node.child_by_field_name("argument")?,
+            "cast_expression" => node.child_by_field_name("value")?,
+            "binary_expression" | "assignment_expression" => node.child_by_field_name("left")?,
+            "parenthesized_expression" => node
+                .child_nodes()
+                .find(|c| c.is_named() && c.kind() != "comment")?,
+            _ => return None,
+        };
+    }
+}
 
 pub struct Str02C {
     /// Macros any scanned file defines as `static`
@@ -281,6 +538,18 @@ impl Str02C {
         }
     }
 
+    /// Whether `call` reaches the library function `target` this rule names
+    /// as a sink, rather than a function or macro of that name the project
+    /// defines itself (ADR-0006).
+    fn reaches_library(&self, call: &Node, target: &str, source: &str) -> bool {
+        thread_api::reaches_library_function(
+            call,
+            target,
+            source,
+            Some(&*self.function_summaries.borrow()),
+        )
+    }
+
     /// Walk all nodes: for function bodies use taint tracking,
     /// for bare code (no function) fall back to non-literal detection.
     ///
@@ -326,7 +595,15 @@ impl Str02C {
         source: &str,
         violations: &mut Vec<RuleViolation>,
     ) {
-        let mut tainted: HashSet<String> = HashSet::new();
+        let root = tree_root(func_node);
+        let scope = ScopeDeclarations::within(root, *func_node);
+        let mut tainted = Taint {
+            keys: HashSet::new(),
+            from_input: HashSet::new(),
+            aliases: HashMap::new(),
+            root,
+            scope: &scope,
+        };
 
         // Function parameters are tainted by default (external input)
         self.collect_param_names(func_node, source, &mut tainted);
@@ -345,7 +622,7 @@ impl Str02C {
     /// always called with a literal table name). Looked up from
     /// `literal_only_params`, populated per-file by
     /// `collect_literal_only_static_params`.
-    fn collect_param_names(&self, func_node: &Node, source: &str, tainted: &mut HashSet<String>) {
+    fn collect_param_names(&self, func_node: &Node, source: &str, tainted: &mut Taint) {
         let literal_only = cfg::get_function_name(func_node, source)
             .and_then(|name| self.literal_only_params.borrow().get(name).cloned());
         if let Some(declarator) = func_node.child_by_field_name("declarator") {
@@ -357,15 +634,15 @@ impl Str02C {
         &self,
         node: &Node,
         source: &str,
-        tainted: &mut HashSet<String>,
+        tainted: &mut Taint,
         literal_only: Option<&HashSet<usize>>,
     ) {
-        for (idx, node) in query::find_descendants_of_kind(*node, "parameter_declaration")
+        for (idx, param) in query::find_descendants_of_kind(*node, "parameter_declaration")
             .into_iter()
             .enumerate()
         {
             // Get the declarator child which has the parameter name
-            if let Some(decl) = node.child_by_field_name("declarator") {
+            if let Some(decl) = param.child_by_field_name("declarator") {
                 let name = get_node_text(&decl, source);
                 let base = extract_base_var(&name);
                 if base.is_empty() {
@@ -374,7 +651,8 @@ impl Str02C {
                 if literal_only.is_some_and(|idxs| idxs.contains(&idx)) {
                     continue;
                 }
-                tainted.insert(base);
+                // Keyed as an occurrence of the parameter resolves.
+                tainted.keys.insert(TaintKey::Declared(param.id(), base));
             }
         }
     }
@@ -456,14 +734,115 @@ impl Str02C {
     }
 
     /// Walk a function body to find variables tainted by external input.
-    fn collect_tainted_vars(&self, node: &Node, source: &str, tainted: &mut HashSet<String>) {
-        for n in query::find_descendants_of_kind(*node, "call_expression") {
-            self.check_taint_from_call(&n, source, tainted);
+    ///
+    /// Besides the calls that read input or copy it, a plain copy (`x = y`,
+    /// `T x = y`) of a value read from input passes its taint on, a store through a pointer set with
+    /// `p = &x` taints `x` and a read through it reads `x`, and a member
+    /// stored and loaded taints and reads its whole object. The steps are
+    /// taken in source order, again until nothing more is tainted (at most
+    /// four passes, which bounds the cost on long copy chains), so a copy made before the input is read into its
+    /// source still follows it as the function's loop or later code may.
+    fn collect_tainted_vars<'a>(&self, node: &Node<'a>, source: &str, tainted: &mut Taint<'_, 'a>) {
+        let steps = query::find_descendants_of_kinds(
+            *node,
+            &[
+                "call_expression",
+                "init_declarator",
+                "assignment_expression",
+            ],
+        );
+        for step in &steps {
+            self.record_alias(step, source, tainted);
+        }
+        for _ in 0..4 {
+            let before = tainted.size();
+            for step in &steps {
+                match step.kind() {
+                    "call_expression" => self.check_taint_from_call(step, source, tainted),
+                    _ => self.check_taint_from_copy(step, source, tainted),
+                }
+            }
+            if tainted.size() == before {
+                break;
+            }
+        }
+    }
+
+    /// Record `p = &x` or `T *p = &x`: `*p` names `x` from then on.
+    fn record_alias<'a>(&self, step: &Node<'a>, source: &str, tainted: &mut Taint<'_, 'a>) {
+        let (pointer, value) = match step.kind() {
+            "init_declarator" => {
+                let Some(value) = step.child_by_field_name("value") else {
+                    return;
+                };
+                let Some(declarator) = step.child_by_field_name("declarator") else {
+                    return;
+                };
+                let name = extract_base_var(get_node_text(&declarator, source));
+                (Taint::declared_key(step, name), value)
+            }
+            "assignment_expression" if is_plain_assignment(step) => {
+                let (Some(left), Some(right)) = (
+                    step.child_by_field_name("left"),
+                    step.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                if left.kind() != "identifier" {
+                    return;
+                }
+                (tainted.key(&left, source), right)
+            }
+            _ => return,
+        };
+        if let Some(target) = address_of_identifier(value) {
+            let target = tainted.key(&target, source);
+            tainted.aliases.insert(pointer, target);
+        }
+    }
+
+    /// A plain copy of a tainted value taints what it is copied into.
+    fn check_taint_from_copy<'a>(
+        &self,
+        step: &Node<'a>,
+        source: &str,
+        tainted: &mut Taint<'_, 'a>,
+    ) {
+        match step.kind() {
+            "init_declarator" => {
+                let (Some(declarator), Some(value)) = (
+                    step.child_by_field_name("declarator"),
+                    step.child_by_field_name("value"),
+                ) else {
+                    return;
+                };
+                if tainted.is_from_input(&value, source) {
+                    let name = extract_base_var(get_node_text(&declarator, source));
+                    tainted.taint_key(Taint::declared_key(step, name), true);
+                }
+            }
+            "assignment_expression" if is_plain_assignment(step) => {
+                let (Some(left), Some(right)) = (
+                    step.child_by_field_name("left"),
+                    step.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                if tainted.is_from_input(&right, source) {
+                    tainted.taint(&left, source, true);
+                }
+            }
+            _ => {}
         }
     }
 
     /// Check if a call expression introduces taint into a variable.
-    fn check_taint_from_call(&self, call_node: &Node, source: &str, tainted: &mut HashSet<String>) {
+    fn check_taint_from_call<'a>(
+        &self,
+        call_node: &Node<'a>,
+        source: &str,
+        tainted: &mut Taint<'_, 'a>,
+    ) {
         let func_name = match call_node.child_by_field_name("function") {
             Some(f) => {
                 let name = get_node_text(&f, source);
@@ -477,54 +856,96 @@ impl Str02C {
             None => return,
         };
 
-        let args = self.collect_arguments(&args_node, source);
+        let args = self.collect_argument_nodes(&args_node);
 
         // Direct taint sources: the function returns or writes tainted data
         if TAINT_SOURCES.contains(&func_name.as_str()) {
             match func_name.as_str() {
                 // recv(sock, buf, ...) — buf (arg 1) is tainted
                 "recv" | "recvfrom" | "recvmsg" | "read" | "fread" => {
-                    if let Some(buf_name) = args.get(1) {
-                        tainted.insert(extract_base_var(buf_name));
+                    if let Some(buf) = args.get(1) {
+                        tainted.taint(buf, source, true);
                     }
                 }
                 // fgets(buf, size, stream) — buf (arg 0) is tainted
                 "fgets" | "fgetws" | "fgets_s" | "gets" | "gets_s" => {
-                    if let Some(buf_name) = args.first() {
-                        tainted.insert(extract_base_var(buf_name));
+                    if let Some(buf) = args.first() {
+                        tainted.taint(buf, source, true);
                     }
                 }
                 // scanf("%s", &var) — all args after format are tainted
                 "scanf" | "fscanf" | "sscanf" | "wscanf" | "fwscanf" | "swscanf" => {
                     for arg in args.iter().skip(1) {
-                        tainted.insert(extract_base_var(arg));
+                        tainted.taint(arg, source, true);
                     }
                 }
                 // getenv() — return value is tainted (check assignment)
                 "getenv" => {
-                    self.taint_assignment_target(call_node, source, tainted);
+                    self.taint_assignment_target(call_node, source, tainted, true);
                 }
                 _ => {
                     // Generic: taint the assignment target if any
-                    self.taint_assignment_target(call_node, source, tainted);
+                    self.taint_assignment_target(call_node, source, tainted, true);
+                }
+            }
+        }
+
+        // SQLite's own formatting: `%q`, `%Q` and `%w` escape the value for
+        // an SQL string literal or identifier, and a numeric conversion
+        // writes digits, so only a value substituted as text (`%s`, `%z`,
+        // `%c`) carries its taint into the statement. `sqlite3_mprintf`
+        // returns the text; `sqlite3_snprintf` writes it into its second
+        // argument. A clean statement does not clear an earlier taint: the
+        // taint set is the function's final state, so a clear would also
+        // hide a sink that ran before the clean write.
+        if let Some((format_index, dest)) = sqlite_format_call(&func_name) {
+            // The arguments substituted as text, and whether any is tainted
+            // and any from input.
+            let raw: Vec<Node> = args.get(format_index).map_or_else(Vec::new, |format| {
+                let substituted = &args[format_index + 1..];
+                match sqlite_format_conversions(format, source) {
+                    Some(conversions) => conversions
+                        .iter()
+                        .zip(substituted)
+                        .filter(|(&raw, _)| raw)
+                        .map(|(_, arg)| *arg)
+                        .collect(),
+                    None => substituted.to_vec(),
+                }
+            });
+            let carries = raw.iter().any(|arg| tainted.is_tainted(arg, source));
+            let from_input = raw.iter().any(|arg| tainted.is_from_input(arg, source));
+            if carries {
+                match dest {
+                    SqliteFormatDest::Returned => {
+                        self.taint_assignment_target(call_node, source, tainted, from_input)
+                    }
+                    SqliteFormatDest::Argument(i) => {
+                        if let Some(buffer) = args.get(i) {
+                            tainted.taint(buffer, source, from_input);
+                        }
+                    }
                 }
             }
         }
 
         // Taint propagation: strcpy(dest, src) — if src is tainted, dest becomes tainted
         if TAINT_PROPAGATORS.contains(&func_name.as_str()) {
-            let has_tainted_source = args.iter().skip(1).any(|arg| {
-                let base = extract_base_var(arg);
-                tainted.contains(&base)
-            });
+            let has_tainted_source = args
+                .iter()
+                .skip(1)
+                .any(|arg| tainted.is_tainted(arg, source));
+            let from_input = args
+                .iter()
+                .skip(1)
+                .any(|arg| tainted.is_from_input(arg, source));
             if let Some(dest) = args.first() {
-                let dest_base = extract_base_var(dest);
                 if has_tainted_source {
-                    tainted.insert(dest_base);
+                    tainted.taint(dest, source, from_input);
                 } else if TAINT_OVERWRITE_PROPAGATORS.contains(&func_name.as_str()) {
-                    // Clean overwrite: whatever taint `dest_base` carried
+                    // Clean overwrite: whatever taint `dest` carried
                     // from an earlier, unrelated write no longer applies.
-                    tainted.remove(&dest_base);
+                    tainted.clear(dest, source);
                 }
             }
         }
@@ -532,22 +953,24 @@ impl Str02C {
 
     /// If a call is used in an assignment (e.g., `data = getenv("HOME")`),
     /// taint the assigned variable.
-    fn taint_assignment_target(
+    fn taint_assignment_target<'a>(
         &self,
-        call_node: &Node,
+        call_node: &Node<'a>,
         source: &str,
-        tainted: &mut HashSet<String>,
+        tainted: &mut Taint<'_, 'a>,
+        from_input: bool,
     ) {
         if let Some(parent) = call_node.parent() {
             match parent.kind() {
                 "assignment_expression" => {
                     if let Some(left) = parent.child_by_field_name("left") {
-                        tainted.insert(extract_base_var(&get_node_text(&left, source)));
+                        tainted.taint(&left, source, from_input);
                     }
                 }
                 "init_declarator" => {
                     if let Some(decl) = parent.child_by_field_name("declarator") {
-                        tainted.insert(extract_base_var(&get_node_text(&decl, source)));
+                        let name = extract_base_var(get_node_text(&decl, source));
+                        tainted.taint_key(Taint::declared_key(&parent, name), from_input);
                     }
                 }
                 _ => {}
@@ -567,11 +990,11 @@ impl Str02C {
     }
 
     /// Check system()/popen()/exec*() calls for tainted arguments.
-    fn check_sinks(
+    fn check_sinks<'a>(
         &self,
-        node: &Node,
+        node: &Node<'a>,
         source: &str,
-        tainted: &HashSet<String>,
+        tainted: &Taint<'_, 'a>,
         func_scope: &Node,
         violations: &mut Vec<RuleViolation>,
     ) {
@@ -581,11 +1004,11 @@ impl Str02C {
     }
 
     /// Check for calls to dangerous functions with potentially unsanitized arguments
-    fn check_dangerous_function_call(
+    fn check_dangerous_function_call<'a>(
         &self,
-        node: &Node,
+        node: &Node<'a>,
         source: &str,
-        tainted: &HashSet<String>,
+        tainted: &Taint<'_, 'a>,
         func_scope: &Node,
         violations: &mut Vec<RuleViolation>,
     ) {
@@ -596,6 +1019,9 @@ impl Str02C {
         if let Some(function_node) = node.child_by_field_name("function") {
             let func_name = get_node_text(&function_node, source);
             let resolved = self.resolve_name(&func_name);
+            if is_sink_name(&resolved) && !self.reaches_library(node, &resolved, source) {
+                return;
+            }
 
             match resolved.as_str() {
                 "system" | "popen" => {
@@ -632,14 +1058,14 @@ impl Str02C {
     /// suppression, since these are the same "tainted string reaches a
     /// complex-subsystem interpreter" shape STR02-C already models for
     /// system()/popen().
-    fn check_sql_injection_risk(
+    fn check_sql_injection_risk<'a>(
         &self,
-        node: &Node,
+        node: &Node<'a>,
         source: &str,
         display_name: &str,
         resolved_name: &str,
         (arg_index, interpreter): (usize, Interpreter),
-        tainted: &HashSet<String>,
+        tainted: &Taint<'_, 'a>,
         func_scope: &Node,
         violations: &mut Vec<RuleViolation>,
     ) {
@@ -657,16 +1083,16 @@ impl Str02C {
         }
 
         let arg_text = get_node_text(&query_arg, source);
-        let base_var = extract_base_var(&arg_text);
+        let base_var = extract_base_var(arg_text);
 
         // Only flag if the argument is tainted by external input
-        if !tainted.contains(&base_var) {
+        if !tainted.is_tainted(&query_arg, source) {
             return;
         }
 
         // Cross-function suppression (Juliet helper-sink pattern): see
         // check_command_injection_risk's identical comment.
-        if is_function_parameter(func_scope, &base_var, source)
+        if tainted.is_parameter(&query_arg, source)
             && !self.scope_has_taint_source(func_scope, source)
             && self.callers_are_all_clean(func_scope, source)
         {
@@ -930,13 +1356,13 @@ impl Str02C {
 
     /// Check system() and popen() calls for command injection risk.
     /// Only flags when the argument is tainted by external input.
-    fn check_command_injection_risk(
+    fn check_command_injection_risk<'a>(
         &self,
-        node: &Node,
+        node: &Node<'a>,
         source: &str,
         display_name: &str,
         resolved_name: &str,
-        tainted: &HashSet<String>,
+        tainted: &Taint<'_, 'a>,
         func_scope: &Node,
         violations: &mut Vec<RuleViolation>,
     ) {
@@ -948,10 +1374,9 @@ impl Str02C {
                 }
 
                 let arg_text = get_node_text(&first_arg, source);
-                let base_var = extract_base_var(&arg_text);
 
                 // Only flag if the argument is tainted by external input
-                if !tainted.contains(&base_var) {
+                if !tainted.is_tainted(&first_arg, source) {
                     return;
                 }
 
@@ -961,7 +1386,7 @@ impl Str02C {
                 // only taint path is through the caller. If every transitive
                 // caller's prescan summary is clean (no taint source, no
                 // returns_tainted), suppress.
-                if is_function_parameter(func_scope, &base_var, source)
+                if tainted.is_parameter(&first_arg, source)
                     && !self.scope_has_taint_source(func_scope, source)
                     && self.callers_are_all_clean(func_scope, source)
                 {
@@ -1010,6 +1435,9 @@ impl Str02C {
         if let Some(function_node) = node.child_by_field_name("function") {
             let func_name = get_node_text(&function_node, source);
             let resolved = self.resolve_name(&func_name);
+            if is_sink_name(&resolved) && !self.reaches_library(node, &resolved, source) {
+                return;
+            }
 
             match resolved.as_str() {
                 "system" | "popen" => {

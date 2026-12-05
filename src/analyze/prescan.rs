@@ -484,8 +484,12 @@ fn process_file(
             &result.function_macros,
         );
         let real = crate::analyze::compile_commands::real_path(file_path);
+        let in_header = file_path.extension().is_some_and(|e| e == "h");
         for summary in result.function_summaries.values_mut() {
             summary.effects.files.insert(real.clone());
+            for definition in &mut summary.definitions {
+                definition.in_header = in_header;
+            }
         }
 
         collect_call_graph(&root, &source, &mut result.call_graph);
@@ -1767,6 +1771,16 @@ fn prescan_file_list(
     // A declared closed program closes every external function's caller set
     // too (`closed_program`), before the address-escape half withdraws it
     // from the ones whose address is taken.
+    // A macro some scanned file sets by a directive is not a build flag: a
+    // definition under `#ifdef USE_SHIM` is not shown left out of any build
+    // when a config header defines `USE_SHIM`.
+    for summary in function_summaries.values_mut() {
+        for definition in &mut summary.definitions {
+            definition.exclusions.retain(|(name, _)| {
+                !defined_macro_names.contains(name) && !undefined_macro_names.contains(name)
+            });
+        }
+    }
     if crate::settings::closure::declared() {
         function_summary::close_declared_caller_sets(&mut function_summaries);
     }
@@ -9602,7 +9616,7 @@ fn harvest_header_macros(
     let header_string_macros = const_eval::collect_string_literal_macros(root, hsource);
     let header_function_macros =
         crate::analyze::macro_expand::collect_function_macros(root, hsource);
-    let file_summaries = function_summary::compute_summaries(
+    let mut file_summaries = function_summary::compute_summaries(
         root,
         hsource,
         &header_macros,
@@ -9611,6 +9625,18 @@ fn harvest_header_macros(
         &header_string_macros,
         &header_function_macros,
     );
+    // A header's definition is compiled only where something includes it,
+    // and a macro some scanned file sets is no build flag (as for the
+    // scanned files' own definitions).
+    for summary in file_summaries.values_mut() {
+        for definition in &mut summary.definitions {
+            definition.in_header = true;
+            definition.exclusions.retain(|(name, _)| {
+                !context.defined_macro_names.contains(name)
+                    && !context.undefined_macro_names.contains(name)
+            });
+        }
+    }
     let header_original =
         original_for_wrapper_macros(&header_function_macros, Path::new(header_path));
     fold_header_summaries(

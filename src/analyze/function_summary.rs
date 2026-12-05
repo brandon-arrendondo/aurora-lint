@@ -141,6 +141,36 @@ pub struct DefinitionFacts {
     /// The definition is `static`: only its own file can call it.
     #[serde(default)]
     pub internal_linkage: bool,
+    /// The conditions of the groups enclosing the definition that no term
+    /// of [`Self::arms`] expresses ([`crate::analyze::dead_regions::enclosing_arms`]):
+    /// a first arm's condition text, or
+    /// [`crate::analyze::dead_regions::UNREAD_CONDITION`] for a later arm.
+    /// Empty with `arms` empty is a definition no conditional constrains;
+    /// with this non-empty, `arms` alone does not say which builds compile it
+    /// (`#if SHELL_LEVEL > 2`).
+    #[serde(default)]
+    pub unread_conditions: Vec<String>,
+    /// The definition's own file compiles it in every build: each `#if`
+    /// around it is the only arm of its group the file leaves live
+    /// (`#define USE_SHIM 1` before `#ifdef USE_SHIM`, `#if 1`), so a call
+    /// in another file links it whatever that call's own arms are.
+    #[serde(default)]
+    pub every_build: bool,
+    /// The file proves the definition never compiled (`#if 0`).
+    #[serde(default)]
+    pub never_built: bool,
+    /// The build flags that, each set against the way the definition's arms
+    /// need it, leave it out: each `(name, defined)` an arm requires
+    /// ([`crate::analyze::dead_regions::EnclosingArm::required`]), less an
+    /// arm its file proves the only live one and less a macro some scanned
+    /// file sets by a directive, which no build flag decides. Empty is a
+    /// definition no build is shown to leave out.
+    #[serde(default)]
+    pub exclusions: Vec<(String, bool)>,
+    /// The definition is in a header, compiled only where something
+    /// includes it.
+    #[serde(default)]
+    pub in_header: bool,
     /// This definition's share of [`FunctionSummary::frees_params`], as its
     /// own body establishes it.
     pub frees: HashSet<usize>,
@@ -1819,6 +1849,7 @@ fn analyze_function(
         );
         credit_out_param_facts(func_node, source, &params, is_void_return, &mut summary);
         let arms = crate::analyze::dead_regions::arm_assumptions(func_node, source);
+        let unread_conditions = crate::analyze::dead_regions::unread_conditions(func_node, source);
         for &idx in &summary.frees_params {
             summary.free_arms.entry(idx).or_default().push(arms.clone());
         }
@@ -1884,7 +1915,14 @@ fn analyze_function(
             &declarations,
             &mut summary,
         );
-        summary.definitions = vec![DefinitionFacts::own(&summary, arms)];
+        let builds = crate::utility::cert_c::thread_api::definition_builds(func_node, source);
+        summary.definitions = vec![DefinitionFacts {
+            unread_conditions,
+            every_build: builds.every_build,
+            never_built: builds.never_built,
+            exclusions: builds.exclusions,
+            ..DefinitionFacts::own(&summary, arms)
+        }];
 
         // Compute return value range for integer-returning functions (only when VRA is needed)
         if compute_return_ranges && !is_void_return && !is_pointer_return {

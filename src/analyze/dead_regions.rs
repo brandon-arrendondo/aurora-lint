@@ -296,6 +296,137 @@ pub fn arm_assumptions(node: &Node, source: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// One preprocessor conditional group enclosing a node ([`enclosing_arms`]).
+#[derive(Debug, Clone)]
+pub struct EnclosingArm<'t> {
+    /// The `preproc_if`/`preproc_ifdef` opening the group.
+    pub group: Node<'t>,
+    /// The arm of the group holding the node: the group itself for its
+    /// first arm, else the `#elif`/`#else` whose own items hold it.
+    pub arm: Node<'t>,
+    /// The `(name, defined)` terms the arm fixes, as [`arm_assumptions`]
+    /// reads them (an `#else`/`#elif` adds the negation of a single-term
+    /// condition before it), or `None` when the arm asserts something they
+    /// cannot express (`#if X > 2`, an `||`, the else of a conjunction).
+    pub terms: Option<Vec<(String, bool)>>,
+    /// The terms that hold wherever the arm is compiled, read even from a
+    /// condition [`Self::terms`] gives up on: each `defined(X)` /
+    /// `!defined(X)` conjunct of an `&&` (`defined(A) && LEVEL > 2` still
+    /// needs `A`), and for an `#elif`/`#else` the negation of each
+    /// single-term condition before it. A subset of what the arm asserts,
+    /// never more, so a build that breaks one of them cannot compile the arm.
+    pub required: Vec<(String, bool)>,
+    /// For a first arm whose condition no term expresses, its condition
+    /// text, whitespace collapsed: two groups spelling the same `#if`
+    /// condition are taken together, whether or not a term can say what it
+    /// fixes. Matched by text alone, also across files: two files spelling
+    /// `#if LEVEL > 2` are read as one condition even if each sets `LEVEL`
+    /// differently, which only a file defining the macro itself can do.
+    pub condition: Option<String>,
+}
+
+/// The conditional groups enclosing `node`, innermost first, each with the
+/// arm holding `node` ([`EnclosingArm`]). A file include guard is not a
+/// configuration and is skipped, as in [`arm_assumptions`], whose terms are
+/// these arms' terms together.
+///
+/// For asking whether a definition is compiled in every build that compiles
+/// a call: a group holding both in one arm cannot split those builds, an arm
+/// whose terms the call's own arms already fix cannot either, and a group
+/// whose condition nothing reads can split them unless the call sits under
+/// the same condition.
+pub fn enclosing_arms<'t>(node: &Node<'t>, source: &str) -> Vec<EnclosingArm<'t>> {
+    let mut out = Vec::new();
+    let mut arm: Option<Node<'t>> = None;
+    let mut terms: Option<Vec<(String, bool)>> = Some(Vec::new());
+    let mut required: Vec<(String, bool)> = Vec::new();
+    let mut child = *node;
+    while let Some(parent) = child.parent() {
+        let kind = parent.kind();
+        let opens_group = matches!(kind, "preproc_ifdef" | "preproc_if");
+        if !matches!(
+            kind,
+            "preproc_ifdef" | "preproc_if" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+        ) || (opens_group
+            && crate::utility::cert_c::ast_utils::is_include_guard(&parent, source))
+        {
+            child = parent;
+            continue;
+        }
+        let in_alternative = parent
+            .child_by_field_name("alternative")
+            .is_some_and(|a| a.id() == child.id());
+        if arm.is_none() && !in_alternative {
+            arm = Some(parent);
+        }
+        if kind != "preproc_else" {
+            if in_alternative {
+                if let Some([(name, defined)]) = condition_terms(&parent, source).as_deref() {
+                    required.push((name.clone(), !defined));
+                }
+            } else {
+                required.extend(required_terms(&parent, source));
+            }
+            let fixed = match (in_alternative, condition_terms(&parent, source)) {
+                (false, Some(fixed)) => Some(fixed),
+                (true, Some(fixed)) if fixed.len() == 1 => {
+                    let (name, defined) = fixed.into_iter().next().unwrap();
+                    Some(vec![(name, !defined)])
+                }
+                _ => None,
+            };
+            terms = match (terms, fixed) {
+                (Some(mut terms), Some(fixed)) => {
+                    terms.extend(fixed);
+                    Some(terms)
+                }
+                _ => None,
+            };
+        }
+        if opens_group {
+            let arm = arm.take().unwrap_or(parent);
+            let condition = (terms.is_none() && arm.id() == parent.id())
+                .then(|| parent.child_by_field_name("condition"))
+                .flatten()
+                .map(|c| {
+                    c.utf8_text(source.as_bytes())
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+            required.sort();
+            required.dedup();
+            out.push(EnclosingArm {
+                group: parent,
+                arm,
+                terms: terms.take(),
+                required: std::mem::take(&mut required),
+                condition,
+            });
+            terms = Some(Vec::new());
+        }
+        child = parent;
+    }
+    out
+}
+
+/// The conditions of the groups enclosing `node` that no term expresses
+/// ([`EnclosingArm`]): a first arm's condition text, or [`UNREAD_CONDITION`]
+/// for an `#elif`/`#else` arm, whose builds depend on the arms before it.
+/// Empty when [`arm_assumptions`] says everything the arms fix.
+pub fn unread_conditions(node: &Node, source: &str) -> Vec<String> {
+    enclosing_arms(node, source)
+        .into_iter()
+        .filter(|level| level.terms.is_none())
+        .map(|level| {
+            level
+                .condition
+                .unwrap_or_else(|| UNREAD_CONDITION.to_string())
+        })
+        .collect()
+}
+
 /// The term [`marked_arm_assumptions`] adds for a condition nothing reads.
 /// No identifier is spelled this way, so no build flag matches it.
 pub const UNREAD_CONDITION: &str = "#unread";
@@ -443,6 +574,51 @@ fn condition_terms(cond_node: &Node, source: &str) -> Option<Vec<(String, bool)>
         &mut terms,
     )?;
     Some(terms)
+}
+
+/// The `(name, defined)` conjuncts of a conditional's own condition that
+/// hold whenever its then-arm is taken, skipping a conjunct they cannot
+/// express rather than giving up on the whole condition: `defined(A) &&
+/// LEVEL > 2` gives `A` defined. Nothing from an `||` or any other operator.
+fn required_terms(cond_node: &Node, source: &str) -> Vec<(String, bool)> {
+    if let Some(terms) = condition_terms(cond_node, source) {
+        return terms;
+    }
+    let mut out = Vec::new();
+    if let Some(condition) = cond_node.child_by_field_name("condition") {
+        readable_conjuncts(condition, source, &mut out);
+    }
+    out
+}
+
+/// [`conjunction_terms`] that keeps the conjuncts it can read and skips the
+/// rest.
+fn readable_conjuncts(expr: Node, source: &str, out: &mut Vec<(String, bool)>) {
+    let text = |n: Node| n.utf8_text(source.as_bytes()).unwrap_or("").to_string();
+    match expr.kind() {
+        "parenthesized_expression" => {
+            if let Some(inner) = expr.named_child(0) {
+                readable_conjuncts(inner, source, out);
+            }
+        }
+        "binary_expression"
+            if expr
+                .child_by_field_name("operator")
+                .is_some_and(|o| text(o) == "&&") =>
+        {
+            for side in ["left", "right"] {
+                if let Some(operand) = expr.child_by_field_name(side) {
+                    readable_conjuncts(operand, source, out);
+                }
+            }
+        }
+        _ => {
+            let mut term = Vec::new();
+            if conjunction_terms(expr, source, &mut term).is_some() {
+                out.extend(term);
+            }
+        }
+    }
 }
 
 fn conjunction_terms(expr: Node, source: &str, out: &mut Vec<(String, bool)>) -> Option<()> {

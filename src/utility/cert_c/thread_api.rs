@@ -32,8 +32,9 @@
 
 use crate::analyze::check_macros::collect_conditional_macro_names;
 use crate::analyze::context::ScopedTable;
-use crate::analyze::dead_regions::DeadRegions;
-use crate::analyze::function_summary::FunctionSummary;
+use crate::analyze::dead_regions::{enclosing_arms, DeadRegions, EnclosingArm};
+use crate::analyze::function_summary::{DefinitionFacts, FunctionSummary};
+use crate::analyze::init_state::file_proven_dead_lines;
 use crate::analyze::points_to::{lvalue_of, LValue};
 use crate::analyze::source_identity::SourceIdentity;
 use crate::settings::threads::{
@@ -41,7 +42,8 @@ use crate::settings::threads::{
 };
 use crate::settings::AllocatorContract;
 use crate::utility::cert_c::ast_utils::{
-    get_node_text, resolve_identifier_binding, resolve_identifier_declarator, IdentifierBinding,
+    get_node_text, is_include_guard, resolve_identifier_binding, resolve_identifier_declarator,
+    IdentifierBinding,
 };
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::pp_tokens;
@@ -739,9 +741,7 @@ pub fn thread_op<'a>(
         return None;
     }
     let name = get_node_text(&callee, source);
-    let (family, op) = op_named(name, || {
-        file_defines(call, name, source) || project.is_some_and(|p| defined_elsewhere(p, name))
-    })?;
+    let (family, op) = op_named(name, || project_may_supply(call, name, source, project))?;
     if !names_a_function(&callee, name, source) {
         return None;
     }
@@ -776,11 +776,11 @@ pub fn thread_op_of_kind<'a>(
 
 /// The library function `call` (a `call_expression`) calls: its callee's
 /// name, when that is a plain name that resolves to a function (not an
-/// object holding a pointer, ADR-0006) and neither this file nor another
-/// scanned file defines a function of that name for this call to reach.
-/// `None` when the project supplies the function itself. The same test the
-/// thread-API contracts take, for a rule that asks what a standard function
-/// does (blocks, for instance).
+/// object holding a pointer, ADR-0006) and the project does not supply a
+/// function of that name for this call to reach ([`project_may_supply`]).
+/// `None` when the project may supply the function itself. The same test
+/// the thread-API contracts take, for a rule that asks what a standard
+/// function does (blocks, for instance).
 pub fn library_call<'a>(
     call: &Node,
     source: &'a str,
@@ -791,19 +791,304 @@ pub fn library_call<'a>(
         return None;
     }
     let name = get_node_text(&callee, source);
-    let shadowed =
-        file_defines(call, name, source) || project.is_some_and(|p| defined_elsewhere(p, name));
-    (!shadowed && names_a_function(&callee, name, source)).then_some(name)
+    (!project_may_supply(call, name, source, project) && names_a_function(&callee, name, source))
+        .then_some(name)
 }
 
-/// Whether another scanned file defines `name` with external linkage, so a
-/// call from this file can reach it. Another file's `static` definition is
-/// that file's alone: a call here still reaches the library (ADR-0006). This
-/// file's own definitions are [`file_defines`]'.
-fn defined_elsewhere(project: &ProjectFunctions, name: &str) -> bool {
-    project
-        .get(name)
-        .is_some_and(|summary| !summary.has_internal_linkage)
+/// Whether the project may supply `name` to `call` itself, so that a
+/// contract of the library's function cannot be read into the call: a
+/// macro of that name in force at the call, or any definition of it the
+/// call could link against, unless some build is shown to compile the call
+/// without every one of them ([`some_build_lacks`]). A definition this file
+/// or another one has under `#ifdef TESTING`, where `TESTING` is a build
+/// flag no scanned directive sets, leaves the build without it calling the
+/// library (ADR-0010); one under a condition nothing reads, or in every
+/// build of its own file, may be the one every build links, and the call
+/// is left to it, as when any definition hid the library.
+fn project_may_supply(
+    call: &Node,
+    name: &str,
+    source: &str,
+    project: Option<&ProjectFunctions>,
+) -> bool {
+    let root = root_of(call);
+    let file = FileDefinitions::of(&root, source);
+    if file.macro_replaces(&root, call, name, source) {
+        return true;
+    }
+    let summary = project.and_then(|p| p.get(name));
+    // The build flags the prescan found no directive setting, across the
+    // project, among the terms of this name's definitions.
+    let free: Option<HashSet<&str>> = summary.map(|s| {
+        s.definitions
+            .iter()
+            .flat_map(|d| d.exclusions.iter().map(|(n, _)| n.as_str()))
+            .collect()
+    });
+    let mut found = false;
+    let mut definitions: Vec<Vec<(String, bool)>> = Vec::new();
+    for site in file.sites.get(name).into_iter().flatten() {
+        found = true;
+        if let Some(mut terms) = file.exclusions(&root, site, source) {
+            if let Some(free) = &free {
+                terms.retain(|(n, _)| free.contains(n.as_str()));
+            }
+            definitions.push(terms);
+        }
+    }
+    if let Some(summary) = summary {
+        if summary.definitions.is_empty() && !summary.has_internal_linkage {
+            found = true;
+            definitions.push(Vec::new());
+        }
+        for d in summary.definitions.iter().filter(|d| !d.internal_linkage) {
+            found = true;
+            if !d.never_built {
+                definitions.push(d.exclusions.clone());
+            }
+        }
+    }
+    let at = CallArms::of(call, source);
+    // A build the search chooses compiles the call only where the call's
+    // arms are terms through and through: under `#if defined(A) ||
+    // defined(B)`, or the `#else` of `#if defined(A) && defined(B)`, the
+    // terms the arm requires leave room for a build without the call.
+    found && (!at.expressed || !some_build_lacks(&definitions, &at.fixed))
+}
+
+/// Whether some build compiles a call whose arms fix `fixed` without any
+/// of `definitions`, each given by the build flags that, set the other
+/// way, leave it out ([`DefinitionFacts::exclusions`]): one choice of those
+/// flags, consistent with `fixed`, that leaves every definition out. A
+/// definition with no such flag is in every build the call is, as far as
+/// anything here can show. The search gives up, answering `false`, after
+/// [`EXCLUSION_STEPS`] choices.
+fn some_build_lacks(definitions: &[Vec<(String, bool)>], fixed: &HashSet<(String, bool)>) -> bool {
+    let mut flags: HashMap<&str, bool> = HashMap::new();
+    for (name, defined) in fixed {
+        if flags.insert(name.as_str(), *defined) == Some(!defined) {
+            return false;
+        }
+    }
+    let mut order: Vec<&[(String, bool)]> = definitions.iter().map(Vec::as_slice).collect();
+    order.sort_by_key(|d| d.len());
+    let mut steps = EXCLUSION_STEPS;
+    leave_out(&order, &mut flags, &mut steps)
+}
+
+/// Choices [`some_build_lacks`] tries before it gives up.
+const EXCLUSION_STEPS: usize = 4096;
+
+fn leave_out<'d>(
+    definitions: &[&'d [(String, bool)]],
+    flags: &mut HashMap<&'d str, bool>,
+    steps: &mut usize,
+) -> bool {
+    let Some((first, rest)) = definitions.split_first() else {
+        return true;
+    };
+    if first
+        .iter()
+        .any(|(name, defined)| flags.get(name.as_str()) == Some(&!defined))
+    {
+        return leave_out(rest, flags, steps);
+    }
+    for (name, defined) in first.iter() {
+        if *steps == 0 {
+            return false;
+        }
+        *steps -= 1;
+        if flags.contains_key(name.as_str()) {
+            continue;
+        }
+        flags.insert(name.as_str(), !defined);
+        if leave_out(rest, flags, steps) {
+            return true;
+        }
+        flags.remove(name.as_str());
+    }
+    false
+}
+
+/// Which builds of its own file compile a file-scope definition
+/// ([`definition_builds`]).
+pub struct DefinitionBuilds {
+    /// [`DefinitionFacts::every_build`].
+    pub every_build: bool,
+    /// [`DefinitionFacts::never_built`].
+    pub never_built: bool,
+    /// [`DefinitionFacts::exclusions`], before the prescan drops the macros
+    /// other files set.
+    pub exclusions: Vec<(String, bool)>,
+}
+
+/// Which builds of its own file compile `definition`, a file-scope item of
+/// `source`, as the prescan records them for a call in another file
+/// ([`DefinitionFacts`]).
+pub fn definition_builds(definition: &Node, source: &str) -> DefinitionBuilds {
+    let root = root_of(definition);
+    let file = FileDefinitions::of(&root, source);
+    let site = DefinitionSite {
+        line: definition.start_position().row + 1,
+        levels: enclosing_arms(definition, source)
+            .into_iter()
+            .map(DefinitionArm::of)
+            .collect(),
+    };
+    let exclusions = file.exclusions(&root, &site, source);
+    DefinitionBuilds {
+        every_build: file.every_build(&root, &site, source),
+        never_built: exclusions.is_none(),
+        exclusions: exclusions.unwrap_or_default(),
+    }
+}
+
+/// The root of the tree holding `node`.
+fn root_of<'t>(node: &Node<'t>) -> Node<'t> {
+    let mut root = *node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    root
+}
+
+/// Whether `call` (a `call_expression` whose callee is a plain name) reaches
+/// the library function `target`: [`library_call`] when the callee is
+/// spelled `target`, and for a callee a macro alias resolves to `target`
+/// (`#define SYSTEM system`), the same test of `target` at the call, with
+/// the callee spelled through the alias. A function the file or another
+/// scanned file defines under `target`, or a macro of that name in force
+/// at the call, is the project's own (ADR-0006).
+pub fn reaches_library_function(
+    call: &Node,
+    target: &str,
+    source: &str,
+    project: Option<&ProjectFunctions>,
+) -> bool {
+    let Some(callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if callee.kind() != "identifier" {
+        return false;
+    }
+    let spelled = get_node_text(&callee, source);
+    let shadowed = file_defines(call, target, source)
+        || project.is_some_and(|p| defined_elsewhere(p, target, call, source));
+    !shadowed && names_a_function(&callee, spelled, source)
+}
+
+/// Whether a scanned file defines `name` with external linkage where
+/// `call` is compiled, so the call reaches it. Another file's `static`
+/// definition is that file's alone: a call here still reaches the library
+/// (ADR-0006). This file's own definitions are also [`file_defines`]'.
+///
+/// The definition must be in every build that compiles the call (ADR-0010):
+/// one its own file compiles in every build
+/// ([`DefinitionFacts::every_build`]), one whose arms the call's own arms
+/// already fix (none, for a definition no `#if` constrains;
+/// `CONFIG_OWN_SIGNAL` defined, for a call under the same `#ifdef`), or a
+/// pair of definitions in the two arms of one `#ifdef`. A definition only
+/// where some macro is defined (a test double under `#ifdef TESTING`) leaves
+/// the library's function in every other build, and one under a condition
+/// no term expresses (`#if LEVEL > 2`) covers only a call under the same
+/// condition. A definition in a header is compiled only where something
+/// includes it, perhaps only under `#ifdef TESTING`, so it covers nothing
+/// here.
+fn defined_elsewhere(project: &ProjectFunctions, name: &str, call: &Node, source: &str) -> bool {
+    let Some(summary) = project.get(name) else {
+        return false;
+    };
+    if summary.definitions.is_empty() {
+        return !summary.has_internal_linkage;
+    }
+    let at = CallArms::of(call, source);
+    let linked: Vec<&DefinitionFacts> = summary
+        .definitions
+        .iter()
+        .filter(|d| !d.internal_linkage && !d.in_header)
+        .collect();
+    if linked.iter().any(|d| d.every_build) {
+        return true;
+    }
+    let usable: Vec<&[(String, bool)]> = linked
+        .iter()
+        .filter(|d| {
+            d.unread_conditions
+                .iter()
+                .all(|c| at.conditions.contains(c.as_str()))
+        })
+        .map(|d| d.arms.as_slice())
+        .collect();
+    usable.iter().any(|arms| at.fixes(arms))
+        || usable
+            .iter()
+            .any(|a| usable.iter().any(|b| complementary(a, b, &at)))
+}
+
+/// Whether the arm sets `a` and `b` differ only in one macro, defined in one
+/// and undefined in the other, with every term they share fixed at the call:
+/// the two arms of one `#ifdef`, between them in every build the call is.
+fn complementary(a: &[(String, bool)], b: &[(String, bool)], at: &CallArms) -> bool {
+    let only_a: Vec<&(String, bool)> = a.iter().filter(|t| !b.contains(t)).collect();
+    let only_b: Vec<&(String, bool)> = b.iter().filter(|t| !a.contains(t)).collect();
+    let split = matches!(
+        (only_a.as_slice(), only_b.as_slice()),
+        ([(m, d)], [(n, e)]) if m == n && d != e
+    );
+    split
+        && at.fixes(
+            &a.iter()
+                .filter(|t| b.contains(t))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+}
+
+/// The preprocessor arms a call sits in ([`enclosing_arms`]), as a
+/// definition's arms are judged against them.
+struct CallArms {
+    /// The byte range of each arm holding the call.
+    arms: HashSet<(usize, usize)>,
+    /// The terms every build compiling the call has
+    /// ([`EnclosingArm::required`]).
+    fixed: HashSet<(String, bool)>,
+    /// The condition texts of first arms holding the call that no term
+    /// expresses.
+    conditions: HashSet<String>,
+    /// Whether the terms of every arm holding the call express it whole
+    /// ([`EnclosingArm::terms`]), so that `fixed` holds in a build exactly
+    /// when the call is compiled.
+    expressed: bool,
+}
+
+impl CallArms {
+    fn of(call: &Node, source: &str) -> Self {
+        let mut at = CallArms {
+            arms: HashSet::new(),
+            fixed: HashSet::new(),
+            conditions: HashSet::new(),
+            expressed: true,
+        };
+        for level in enclosing_arms(call, source) {
+            match &level.terms {
+                Some(terms) => at.fixed.extend(terms.iter().cloned()),
+                None => at.expressed = false,
+            }
+            at.arms.insert(byte_range(&level.arm));
+            at.fixed.extend(level.required);
+            at.conditions.extend(level.condition);
+        }
+        at
+    }
+
+    /// Whether every build compiling the call has the macro states `terms`.
+    fn fixes(&self, terms: &[(String, bool)]) -> bool {
+        terms.iter().all(|t| self.fixed.contains(t))
+    }
+}
+
+fn byte_range(node: &Node) -> (usize, usize) {
+    (node.start_byte(), node.end_byte())
 }
 
 /// Whether the file holding `node` defines the function `name` itself: a
@@ -816,12 +1101,385 @@ fn defined_elsewhere(project: &ProjectFunctions, name: &str) -> bool {
 /// What the file defines is read once per text ([`FileDefinitions`]); a
 /// call asks a table, not the tree.
 fn file_defines(node: &Node, name: &str, source: &str) -> bool {
-    let mut root = *node;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
+    let root = root_of(node);
     let file = FileDefinitions::of(&root, source);
-    file.macro_replaces(&root, node, name, source) || file.functions.contains(name)
+    file.macro_replaces(&root, node, name, source)
+        || file.functions.contains(name)
+        || file.covers(&root, node, name, source)
+}
+
+/// The functions `root`'s file defines, or declares `static`, at file scope in
+/// every build (ADR-0010): outside any conditional group, under an include
+/// guard, or in every live arm of a group. One defined only in some arms (a
+/// test double under `#ifdef TESTING`) leaves the other arms' calls to the
+/// library function. An arm is dead only where the file itself proves it
+/// ([`ProvenDead`]): `#if 0`, or `#ifdef X` after `#undef X`. A platform
+/// macro is no proof (ADR-0010 Decisions 2 and 3), so `#ifndef _WIN32`
+/// leaves a Windows build calling the library.
+fn functions_in_every_build(root: &Node, source: &str, dead: &ProvenDead) -> HashSet<String> {
+    region_functions(root, source, dead)
+}
+
+/// The lines (1-based, inclusive ranges) of `source` the file itself proves
+/// are never compiled ([`file_proven_dead_lines`]), with the macro names
+/// the file sets by a directive: a condition on any other name is a build
+/// flag the file cannot decide, so asking the scanner about it is skipped.
+struct ProvenDead {
+    lines: Vec<(usize, usize)>,
+    set: HashSet<String>,
+    /// For each probe the file needs ([`Probe`]), by where it goes, whether
+    /// the file proves it dead: all of them asked of the scanner at once,
+    /// in one copy of the text, on the first question.
+    probes: OnceCell<HashMap<(usize, Probe), bool>>,
+}
+
+/// What [`ProvenDead::probe`] puts at a byte of the text: an item alone (in an
+/// arm with none), or an `#else` and an item (before an `#endif` with no
+/// `#else` before it).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Probe {
+    Item,
+    Else,
+}
+
+impl ProvenDead {
+    fn of(source: &str) -> Self {
+        let mut set = HashSet::new();
+        crate::utility::cert_c::ast_utils::collect_defined_macro_names(source, &mut set);
+        crate::utility::cert_c::ast_utils::collect_undefined_macro_names(source, &mut set);
+        ProvenDead {
+            lines: file_proven_dead_lines(source),
+            set,
+            probes: OnceCell::new(),
+        }
+    }
+
+    /// Whether the file proves the probe `probe` at byte `at` dead, for a
+    /// node of the tree rooted at `root`. Every probe of the file is put
+    /// into one copy of the text and the scanner asked once
+    /// ([`all_probes`]): each only adds an arm or an item, which decides
+    /// no other condition, so the answers are those of one probe at a time
+    /// without a scan per group.
+    fn probe(&self, root: &Node, source: &str, at: usize, probe: Probe) -> bool {
+        let probes = self.probes.get_or_init(|| {
+            let mut wanted = Vec::new();
+            all_probes(root, source, self, &mut wanted);
+            probes_dead(source, wanted)
+        });
+        match probes.get(&(at, probe)) {
+            Some(&dead) => dead,
+            None => probes_dead(source, vec![(at, probe)])[&(at, probe)],
+        }
+    }
+
+    fn contains_line(&self, line: usize) -> bool {
+        self.lines.iter().any(|&(s, e)| line >= s && line <= e)
+    }
+
+    fn contains_node(&self, node: &Node) -> bool {
+        self.contains_line(node.start_position().row + 1)
+    }
+
+    /// Whether the file could decide some condition of the group opened by
+    /// `group`: one naming a macro the file sets, or one with a number in
+    /// it (`#if 1`; not the digits of a name such as `CFG_2`). Only then can the scanner prove an arm of it dead that
+    /// has nothing in it to look up.
+    fn may_decide(&self, group: &Node, source: &str) -> bool {
+        let mut arm = Some(*group);
+        while let Some(current) = arm {
+            let condition = current
+                .child_by_field_name("condition")
+                .or_else(|| current.child_by_field_name("name"))
+                .map_or("", |c| get_node_text(&c, source));
+            if condition
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| {
+                    word.starts_with(|c: char| c.is_ascii_digit()) || self.set.contains(word)
+                })
+            {
+                return true;
+            }
+            arm = current.child_by_field_name("alternative");
+        }
+        false
+    }
+}
+
+/// [`functions_in_every_build`] of the items directly in `region`: a file, an
+/// include guard, or one arm of a conditional group.
+fn region_functions(region: &Node, source: &str, dead: &ProvenDead) -> HashSet<String> {
+    let mut functions = HashSet::new();
+    for child in region.child_nodes() {
+        match child.kind() {
+            "function_definition" => {
+                if let Some(declarator) = child.child_by_field_name("declarator") {
+                    functions.extend(
+                        function_names(&declarator, source)
+                            .into_iter()
+                            .map(String::from),
+                    );
+                }
+            }
+            "declaration"
+                if child.child_nodes().any(|c| {
+                    c.kind() == "storage_class_specifier"
+                        && get_node_text(&c, source).trim() == "static"
+                }) =>
+            {
+                functions.extend(function_names(&child, source).into_iter().map(String::from));
+            }
+            "preproc_if" | "preproc_ifdef" if is_include_guard(&child, source) => {
+                functions.extend(region_functions(&child, source, dead));
+            }
+            "preproc_if" | "preproc_ifdef" => {
+                functions.extend(group_functions(&child, source, dead));
+            }
+            _ => {}
+        }
+    }
+    functions
+}
+
+/// The functions every live arm of the conditional group opened by `group`
+/// defines. A group without `#else` has an empty arm, where the condition is
+/// false.
+fn group_functions(group: &Node, source: &str, dead: &ProvenDead) -> HashSet<String> {
+    let mut common: Option<HashSet<String>> = None;
+    let mut arm = Some(*group);
+    let mut has_else = false;
+    while let Some(current) = arm {
+        has_else |= current.kind() == "preproc_else";
+        if !arm_is_dead(group, &current, source, dead) {
+            let defined = region_functions(&current, source, dead);
+            common = Some(match common {
+                Some(common) => common.intersection(&defined).cloned().collect(),
+                None => defined,
+            });
+        }
+        arm = current.child_by_field_name("alternative");
+    }
+    let common = common.unwrap_or_default();
+    if common.is_empty() || has_else || missing_else_is_dead(group, source, dead) {
+        return common;
+    }
+    HashSet::new()
+}
+
+/// One conditional group around a file-scope definition
+/// ([`EnclosingArm`]), by byte range, so a table kept per text answers for
+/// any tree of it.
+#[derive(Clone)]
+struct DefinitionArm {
+    group: (usize, usize),
+    arm: (usize, usize),
+    terms: Option<Vec<(String, bool)>>,
+    required: Vec<(String, bool)>,
+    condition: Option<String>,
+}
+
+/// One file-scope item defining, or declaring `static`, a function: its
+/// first line, and the arms around it ([`DefinitionArm`]), innermost first.
+#[derive(Clone)]
+struct DefinitionSite {
+    line: usize,
+    levels: Vec<DefinitionArm>,
+}
+
+impl DefinitionArm {
+    fn of(level: EnclosingArm) -> Self {
+        DefinitionArm {
+            group: byte_range(&level.group),
+            arm: byte_range(&level.arm),
+            terms: level.terms,
+            required: level.required,
+            condition: level.condition,
+        }
+    }
+}
+
+/// For each name `root`'s file defines, or declares `static`, as a function
+/// at file scope, through preprocessor groups: the arms around each item.
+fn definition_sites(root: &Node, source: &str) -> HashMap<String, Vec<DefinitionSite>> {
+    let mut sites: HashMap<String, Vec<DefinitionSite>> = HashMap::new();
+    let mut stack = vec![*root];
+    while let Some(scope) = stack.pop() {
+        for child in scope.child_nodes() {
+            let names = match child.kind() {
+                "function_definition" => child
+                    .child_by_field_name("declarator")
+                    .map(|d| function_names(&d, source))
+                    .unwrap_or_default(),
+                "declaration"
+                    if child.child_nodes().any(|c| {
+                        c.kind() == "storage_class_specifier"
+                            && get_node_text(&c, source).trim() == "static"
+                    }) =>
+                {
+                    function_names(&child, source)
+                }
+                kind if kind.starts_with("preproc_") => {
+                    stack.push(child);
+                    continue;
+                }
+                _ => continue,
+            };
+            if names.is_empty() {
+                continue;
+            }
+            let site = DefinitionSite {
+                line: child.start_position().row + 1,
+                levels: enclosing_arms(&child, source)
+                    .into_iter()
+                    .map(DefinitionArm::of)
+                    .collect(),
+            };
+            for name in names {
+                sites
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(site.clone());
+            }
+        }
+    }
+    sites
+}
+
+/// The `preproc_if`/`preproc_ifdef` of `root`'s tree spanning `range`.
+fn group_at<'t>(root: &Node<'t>, range: (usize, usize)) -> Option<Node<'t>> {
+    let mut node = root.descendant_for_byte_range(range.0, range.1)?;
+    loop {
+        if byte_range(&node) == range && matches!(node.kind(), "preproc_if" | "preproc_ifdef") {
+            return Some(node);
+        }
+        node = node.parent()?;
+    }
+}
+
+/// Whether the file proves the `#else` that `group` lacks dead: its
+/// condition holds in every build the file allows (`#define USE_SHIM 1`
+/// before `#ifdef USE_SHIM`, `#if 1`). Asked of the scanner with an `#else`
+/// and one item put before the group's `#endif`, when the file could decide
+/// the condition at all ([`ProvenDead::may_decide`]).
+fn missing_else_is_dead(group: &Node, source: &str, dead: &ProvenDead) -> bool {
+    if !dead.may_decide(group, source) {
+        return false;
+    }
+    let Some(at) = else_probe_at(group, source) else {
+        return false;
+    };
+    dead.probe(&root_of(group), source, at, Probe::Else)
+}
+
+/// Where an `#else` goes in the group opened by `group`, which has none:
+/// the start of its `#endif`'s line, so the `#else` is a directive of its
+/// own.
+fn else_probe_at(group: &Node, source: &str) -> Option<usize> {
+    let endif = group.child_nodes().find(|c| c.kind() == "#endif")?;
+    Some(
+        source[..endif.start_byte()]
+            .rfind('\n')
+            .map_or(0, |n| n + 1),
+    )
+}
+
+/// Where an item goes in the arm `arm`, which has none: the start of the
+/// line after its directive.
+fn item_probe_at(arm: &Node, source: &str) -> Option<usize> {
+    let directive_end = arm
+        .child_by_field_name("condition")
+        .or_else(|| arm.child_by_field_name("name"))
+        .map_or(arm.start_byte(), |c| c.end_byte());
+    let newline = source[directive_end..].find('\n')?;
+    Some(directive_end + newline + 1)
+}
+
+/// The items of the arm `arm` (not its directive, condition, comments or
+/// the arms after it).
+fn arm_items<'t>(arm: &Node<'t>) -> Vec<Node<'t>> {
+    let alternative = arm.child_by_field_name("alternative");
+    let mut cursor = arm.walk();
+    arm.named_children(&mut cursor)
+        .filter(|c| {
+            Some(*c) != alternative
+                && Some(*c) != arm.child_by_field_name("condition")
+                && Some(*c) != arm.child_by_field_name("name")
+                && c.kind() != "comment"
+        })
+        .collect()
+}
+
+/// Every probe [`missing_else_is_dead`] and [`arm_is_dead`] may ask about
+/// under `node`: in each group the file could decide
+/// ([`ProvenDead::may_decide`]), an item in each empty arm, and an `#else`
+/// where it has none.
+fn all_probes(node: &Node, source: &str, dead: &ProvenDead, wanted: &mut Vec<(usize, Probe)>) {
+    for child in node.child_nodes() {
+        if matches!(child.kind(), "preproc_if" | "preproc_ifdef") && dead.may_decide(&child, source)
+        {
+            let mut arm = Some(child);
+            let mut has_else = false;
+            while let Some(current) = arm {
+                has_else |= current.kind() == "preproc_else";
+                if arm_items(&current).is_empty() {
+                    wanted.extend(item_probe_at(&current, source).map(|at| (at, Probe::Item)));
+                }
+                arm = current.child_by_field_name("alternative");
+            }
+            if !has_else {
+                wanted.extend(else_probe_at(&child, source).map(|at| (at, Probe::Else)));
+            }
+        }
+        all_probes(&child, source, dead, wanted);
+    }
+}
+
+/// Whether the file proves each probe in `wanted` dead, all put into one
+/// copy of `source` ([`file_proven_dead_lines`]).
+fn probes_dead(source: &str, mut wanted: Vec<(usize, Probe)>) -> HashMap<(usize, Probe), bool> {
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut probed = String::with_capacity(source.len() + wanted.len() * 24);
+    let mut lines = Vec::with_capacity(wanted.len());
+    let mut copied = 0;
+    let mut line = 1;
+    for &(at, probe) in &wanted {
+        line += source[copied..at].matches('\n').count();
+        probed.push_str(&source[copied..at]);
+        copied = at;
+        if probe == Probe::Else {
+            probed.push_str("#else\n");
+            line += 1;
+        }
+        probed.push_str("int probe;\n");
+        lines.push(line);
+        line += 1;
+    }
+    probed.push_str(&source[copied..]);
+    let dead = file_proven_dead_lines(&probed);
+    wanted
+        .into_iter()
+        .zip(lines)
+        .map(|(key, line)| (key, dead.iter().any(|&(s, e)| line >= s && line <= e)))
+        .collect()
+}
+
+/// Whether every item of the arm `arm` of the group opened by `group` (not
+/// its directive, condition or the arms after it) sits in a region the file
+/// proves dead ([`ProvenDead`]). An arm with no item is asked of the
+/// scanner with one item put at its start (`#if 0` right before `#else`),
+/// when the file could decide the group's conditions at all.
+fn arm_is_dead(group: &Node, arm: &Node, source: &str, dead: &ProvenDead) -> bool {
+    let items = arm_items(arm);
+    if items.is_empty() {
+        if !dead.may_decide(group, source) {
+            return false;
+        }
+        let Some(at) = item_probe_at(arm, source) else {
+            return false;
+        };
+        return dead.probe(&root_of(group), source, at, Probe::Item);
+    }
+    items.iter().all(|item| dead.contains_node(item))
 }
 
 /// The definitions of one file that [`file_defines`] asks about: the
@@ -831,8 +1489,19 @@ fn file_defines(node: &Node, name: &str, source: &str) -> bool {
 struct FileDefinitions {
     /// Each name a file-scope `function_definition`'s declarator, or a
     /// file-scope `static` declaration, declares as a function
-    /// ([`declares_function`]), through preprocessor groups.
+    /// ([`declares_function`]) in every build of the file
+    /// ([`functions_in_every_build`]).
     functions: HashSet<String>,
+    /// For each name the file defines or declares `static` as a function
+    /// at file scope, each such item and the conditional arms around it
+    /// ([`DefinitionSite`]), for [`FileDefinitions::covers`] and
+    /// [`FileDefinitions::exclusions`].
+    sites: HashMap<String, Vec<DefinitionSite>>,
+    /// Whether each arm (by byte range) is the only live arm of its group,
+    /// asked on the first call that needs it.
+    only_live: RefCell<HashMap<(usize, usize), bool>>,
+    /// What the file proves dead ([`ProvenDead`]).
+    dead: ProvenDead,
     /// Whether the text names each name asked about right after a
     /// `define` ([`named_after_define`]).
     named: RefCell<HashMap<String, bool>>,
@@ -901,39 +1570,109 @@ impl FileDefinitions {
     fn build(root: &Node, source: &str) -> FileDefinitions {
         #[cfg(test)]
         DEFINITION_BUILDS.with(|n| n.set((n.get().0 + 1, n.get().1)));
-        let mut functions = HashSet::new();
-        let mut stack = vec![*root];
-        while let Some(scope) = stack.pop() {
-            for child in scope.child_nodes() {
-                match child.kind() {
-                    "function_definition" => {
-                        if let Some(declarator) = child.child_by_field_name("declarator") {
-                            functions.extend(
-                                function_names(&declarator, source)
-                                    .into_iter()
-                                    .map(String::from),
-                            );
-                        }
-                    }
-                    "declaration"
-                        if child.child_nodes().any(|c| {
-                            c.kind() == "storage_class_specifier"
-                                && get_node_text(&c, source).trim() == "static"
-                        }) =>
-                    {
-                        functions
-                            .extend(function_names(&child, source).into_iter().map(String::from));
-                    }
-                    kind if kind.starts_with("preproc_") => stack.push(child),
-                    _ => {}
-                }
-            }
-        }
+        let dead = ProvenDead::of(source);
+        let functions = functions_in_every_build(root, source, &dead);
         FileDefinitions {
             functions,
+            sites: definition_sites(root, source),
+            only_live: RefCell::new(HashMap::new()),
+            dead,
             named: RefCell::new(HashMap::new()),
             directives: OnceCell::new(),
         }
+    }
+
+    /// Whether a definition of `name` in this file is compiled in every
+    /// build that compiles `call` (ADR-0010): each conditional around it
+    /// holds the call in the same arm (a whole file wrapped in
+    /// `#ifdef CONFIG_X`), has an arm whose terms the call's own arms
+    /// already fix, or spells the same unread condition as one around the
+    /// call, or the file proves its arm the only live one (`#define X 1`
+    /// before `#ifdef X`).
+    fn covers(&self, root: &Node, call: &Node, name: &str, source: &str) -> bool {
+        let Some(sites) = self.sites.get(name) else {
+            return false;
+        };
+        let at = CallArms::of(call, source);
+        sites.iter().any(|site| {
+            !self.dead.contains_line(site.line)
+                && site.levels.iter().all(|level| {
+                    at.arms.contains(&level.arm)
+                        || level.terms.as_deref().is_some_and(|t| at.fixes(t))
+                        || level
+                            .condition
+                            .as_ref()
+                            .is_some_and(|c| at.conditions.contains(c))
+                        || self.only_live_arm(root, level, source)
+                })
+        })
+    }
+
+    /// The build flags that, each set against the way `site`'s arms need
+    /// it, leave the item out of the file's build
+    /// ([`DefinitionFacts::exclusions`]), or `None` when the file proves the
+    /// item never compiled. An arm the file proves the only live one of its
+    /// group gives none, nor does a macro the file itself sets: the file,
+    /// not the build, decides it.
+    fn exclusions(
+        &self,
+        root: &Node,
+        site: &DefinitionSite,
+        source: &str,
+    ) -> Option<Vec<(String, bool)>> {
+        if self.dead.contains_line(site.line) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for level in &site.levels {
+            if self.only_live_arm(root, level, source) {
+                continue;
+            }
+            out.extend(
+                level
+                    .required
+                    .iter()
+                    .filter(|(name, _)| !self.dead.set.contains(name))
+                    .cloned(),
+            );
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
+    /// Whether the file compiles `site`'s item in every build: each arm
+    /// around it is the only live one of its group.
+    fn every_build(&self, root: &Node, site: &DefinitionSite, source: &str) -> bool {
+        !self.dead.contains_line(site.line)
+            && site
+                .levels
+                .iter()
+                .all(|level| self.only_live_arm(root, level, source))
+    }
+
+    /// Whether `level`'s arm is the only arm of its group the file leaves
+    /// live: every other arm, and a missing `#else`, is dead.
+    fn only_live_arm(&self, root: &Node, level: &DefinitionArm, source: &str) -> bool {
+        if let Some(&known) = self.only_live.borrow().get(&level.arm) {
+            return known;
+        }
+        let dead = &self.dead;
+        let only = group_at(root, level.group).is_some_and(|group| {
+            let mut arm = Some(group);
+            let mut has_else = false;
+            let mut others_dead = true;
+            while let Some(current) = arm {
+                has_else |= current.kind() == "preproc_else";
+                if byte_range(&current) != level.arm {
+                    others_dead &= arm_is_dead(&group, &current, source, dead);
+                }
+                arm = current.child_by_field_name("alternative");
+            }
+            others_dead && (has_else || missing_else_is_dead(&group, source, dead))
+        });
+        self.only_live.borrow_mut().insert(level.arm, only);
+        only
     }
 
     /// [`macro_replaces`], from this file's tables.
@@ -1484,35 +2223,9 @@ mod tests {
         while let Some(parent) = root.parent() {
             root = parent;
         }
-        if macro_replaces(&root, node, name, source) {
-            return true;
-        }
-        let mut stack = vec![root];
-        while let Some(scope) = stack.pop() {
-            for child in scope.child_nodes() {
-                match child.kind() {
-                    "function_definition"
-                        if child
-                            .child_by_field_name("declarator")
-                            .is_some_and(|d| declares_function(&d, name, source)) =>
-                    {
-                        return true;
-                    }
-                    "declaration"
-                        if declares_function(&child, name, source)
-                            && child.child_nodes().any(|c| {
-                                c.kind() == "storage_class_specifier"
-                                    && get_node_text(&c, source).trim() == "static"
-                            }) =>
-                    {
-                        return true;
-                    }
-                    kind if kind.starts_with("preproc_") => stack.push(child),
-                    _ => {}
-                }
-            }
-        }
-        false
+        macro_replaces(&root, node, name, source)
+            || functions_in_every_build(&root, source, &ProvenDead::of(source)).contains(name)
+            || FileDefinitions::build(&root, source).covers(&root, node, name, source)
     }
 
     /// For every call of `source` and every identifier, the tables answer
@@ -1582,7 +2295,8 @@ void last(void) { spaced(1); take(2); }\n";
             ("never", false),
             ("own", true),
             ("proto", false),
-            ("shim", true),
+            // Defined only where HAVE_IT is: the other build calls the library.
+            ("shim", false),
             ("later", false),
             ("take", false),
             ("later", true),

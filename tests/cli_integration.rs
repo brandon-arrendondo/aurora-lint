@@ -6350,6 +6350,192 @@ fn scan_project(files: &[(&str, &str)], rules: &str) -> Vec<String> {
         .collect()
 }
 
+/// A function another file defines under a sink's name hides the library's
+/// only in every build that compiles the call: under the same `#ifdef`, or
+/// the same `#if` condition, as the call, it does; under a condition the
+/// call's build need not meet, it does not.
+#[test]
+fn another_files_definition_of_a_sink_hides_it_only_where_the_call_is_built() {
+    let own = |guard: &str| {
+        format!(
+            "#include <stdio.h>\n{guard}\nint system(const char *c) {{ return puts(c); }}\n#endif\n"
+        )
+    };
+    let user = |guard: &str| {
+        let (open, close) = if guard.is_empty() {
+            ("", "")
+        } else {
+            (guard, "#endif")
+        };
+        format!(
+            "#include <stdio.h>\n#include <stdlib.h>\n{open}\n\
+             void run(void) {{ char b[100]; if (!fgets(b, sizeof b, stdin)) return; system(b); }}\n\
+             {close}\n"
+        )
+    };
+    let reported = |defined: &str, called: &str| {
+        !scan_project(
+            &[("own.c", &own(defined)), ("user.c", &user(called))],
+            "STR02-C",
+        )
+        .is_empty()
+    };
+    // Every build compiling the call compiles the definition.
+    assert!(!reported("#ifdef OWN_SHELL", "#ifdef OWN_SHELL"));
+    assert!(!reported("#ifndef OMIT_SHELL", "#ifndef OMIT_SHELL"));
+    assert!(!reported("#if SHELL_LEVEL > 2", "#if SHELL_LEVEL > 2"));
+    // A build without the definition calls the C library's system.
+    assert!(reported("#ifdef OWN_SHELL", ""));
+    assert!(reported("#if SHELL_LEVEL > 2", ""));
+    assert!(reported("#ifdef OWN_SHELL", "#ifdef OTHER"));
+}
+
+/// CON37-C reads the project's own `signal` the same way: one another file
+/// defines under the `#ifdef` the call sits in is the one the call runs.
+#[test]
+fn another_files_signal_under_the_calls_own_ifdef_is_the_projects() {
+    let own = "#ifdef CONFIG_OWN_SIGNAL\n\
+               typedef void (*sh_t)(int);\n\
+               sh_t signal(int s, sh_t h) { (void)s; return h; }\n\
+               #endif\n";
+    let user = |guard: &str| {
+        format!(
+            "#include <pthread.h>\n#include <signal.h>\n{guard}\n\
+             static void on_term(int sig) {{ (void)sig; }}\n\
+             static void *poller(void *arg) {{ return arg; }}\n\
+             int start(void) {{ pthread_t t; signal(SIGTERM, on_term); pthread_create(&t, 0, poller, 0); return pthread_join(t, 0); }}\n\
+             #endif\n"
+        )
+    };
+    let found = scan_project(
+        &[
+            ("own.c", own),
+            ("user.c", &user("#ifdef CONFIG_OWN_SIGNAL")),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    let found = scan_project(
+        &[("own.c", own), ("user.c", &user("#ifdef CONFIG_THREADS"))],
+        "CON37-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn another_files_signal_is_reported_only_where_a_build_lacks_it() {
+    // A thread-API contract is read into the call only where some build is
+    // shown to compile it without every one of the project's definitions.
+    let user = "#include <pthread.h>\n#include <signal.h>\n\
+                static void on_term(int sig) { (void)sig; }\n\
+                static void *poller(void *arg) { return arg; }\n\
+                int start(void) { pthread_t t; signal(SIGTERM, on_term); pthread_create(&t, 0, poller, 0); return pthread_join(t, 0); }\n";
+    let own = |body: &str| format!("#include <signal.h>\ntypedef void (*sh_t)(int);\n{body}");
+    let def = "sh_t signal(int s, sh_t h) { (void)s; return h; }\n";
+    // Its own file compiles it in every build: `#define` before `#ifdef`.
+    let found = scan_project(
+        &[
+            (
+                "own.c",
+                &own(&format!(
+                    "#define USE_SHIM 1\n#ifdef USE_SHIM\n{def}#endif\n"
+                )),
+            ),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // Both arms of a condition nothing reads define it.
+    let found = scan_project(
+        &[
+            (
+                "own.c",
+                &own(&format!("#if LEVEL > 2\n{def}#else\n{def}#endif\n")),
+            ),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // Only a condition nothing reads guards it: no build is shown to lack it.
+    let found = scan_project(
+        &[
+            ("own.c", &own(&format!("#if LEVEL > 2\n{def}#endif\n"))),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // A build without the flag USE_SHIM lacks it, whatever LEVEL is.
+    let found = scan_project(
+        &[
+            (
+                "own.c",
+                &own(&format!(
+                    "#if defined(USE_SHIM) && LEVEL > 2\n{def}#endif\n"
+                )),
+            ),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    // A config header sets USE_SHIM, so it is no build flag.
+    let found = scan_project(
+        &[
+            ("config.h", "#define USE_SHIM 1\n"),
+            (
+                "own.c",
+                &own(&format!(
+                    "#include \"config.h\"\n#ifdef USE_SHIM\n{def}#endif\n"
+                )),
+            ),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn another_files_signals_under_each_flag_cover_a_call_under_either() {
+    // a.c defines signal() under A, b.c under B, and the call is compiled
+    // only under defined(A) || defined(B): a build with neither flag lacks
+    // both definitions but does not compile the call, so no build calls
+    // the library's.
+    let own = |flag: &str| {
+        format!(
+            "#include <signal.h>\ntypedef void (*sh_t)(int);\n#ifdef {flag}\n\
+             sh_t signal(int s, sh_t h) {{ (void)s; return h; }}\n#endif\n"
+        )
+    };
+    let user = "#include <pthread.h>\n#include <signal.h>\n\
+                static void on_term(int sig) { (void)sig; }\n\
+                static void *poller(void *arg) { return arg; }\n\
+                #if defined(A) || defined(B)\n\
+                int start(void) { pthread_t t; signal(SIGTERM, on_term); pthread_create(&t, 0, poller, 0); return pthread_join(t, 0); }\n\
+                #endif\n";
+    let found = scan_project(
+        &[("a.c", &own("A")), ("b.c", &own("B")), ("user.c", user)],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // A call under B alone, with only a.c's definition (under A), is
+    // compiled by a build with B and not A, which calls the library's.
+    let found = scan_project(
+        &[
+            ("a.c", &own("A")),
+            (
+                "user.c",
+                &user.replace("defined(A) || defined(B)", "defined(B)"),
+            ),
+        ],
+        "CON37-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
 #[test]
 fn a_literal_origin_found_with_depth_to_spare_reaches_a_later_write() {
     // The writes through p1 and p2 ask first whether v may hold F's literal.
