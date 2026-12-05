@@ -27,6 +27,88 @@ thread_local! {
     /// parameters it depends on.
     static LOCAL_COPIES: RefCell<HashMap<(usize, String, usize, bool), LocalCopy>> =
         RefCell::new(HashMap::new());
+    /// Per function body (by its node id): where each identifier in it
+    /// occurs, by name, and where each `return` and `goto` is, read in one
+    /// walk ([`BodyIndex`]). The questions asked of a body per call or per
+    /// local (where a name is set, whether a `return` comes before a call)
+    /// read these rather than walking the body again, which was quadratic
+    /// in the length of a function with many locals or calls. Reset per
+    /// function with `LOCAL_COPIES`.
+    static BODY_INDEXES: RefCell<HashMap<usize, std::rc::Rc<BodyIndex>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// What [`BODY_INDEXES`] holds for one body: byte ranges, in document order.
+#[derive(Default)]
+struct BodyIndex {
+    identifiers: HashMap<String, Vec<(usize, usize)>>,
+    jumps: HashMap<&'static str, Vec<(usize, usize)>>,
+}
+
+/// The [`BodyIndex`] of `body`, built on first use.
+fn body_index(body: &Node, source: &str) -> std::rc::Rc<BodyIndex> {
+    if let Some(known) = BODY_INDEXES.with(|c| c.borrow().get(&body.id()).cloned()) {
+        return known;
+    }
+    let mut index = BodyIndex::default();
+    let mut cursor = body.walk();
+    let mut stack = vec![*body];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" => index
+                .identifiers
+                .entry(node.utf8_text(source.as_bytes()).unwrap_or("").to_string())
+                .or_default()
+                .push((node.start_byte(), node.end_byte())),
+            "return_statement" => index
+                .jumps
+                .entry("return_statement")
+                .or_default()
+                .push((node.start_byte(), node.end_byte())),
+            "goto_statement" => index
+                .jumps
+                .entry("goto_statement")
+                .or_default()
+                .push((node.start_byte(), node.end_byte())),
+            _ => {}
+        }
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    let index = std::rc::Rc::new(index);
+    BODY_INDEXES.with(|c| c.borrow_mut().insert(body.id(), std::rc::Rc::clone(&index)));
+    index
+}
+
+/// The node of `kind` in `body` spanning exactly `range`, as [`body_index`]
+/// recorded it.
+fn node_at<'a>(body: &Node<'a>, range: (usize, usize), kind: &str) -> Option<Node<'a>> {
+    let mut node = body.descendant_for_byte_range(range.0, range.1)?;
+    loop {
+        if node.kind() == kind && node.start_byte() == range.0 && node.end_byte() == range.1 {
+            return Some(node);
+        }
+        if node.id() == body.id() {
+            return None;
+        }
+        node = node.parent()?;
+    }
+}
+
+/// The identifiers named `name` in `body`, in document order: what
+/// `find_descendants_of_kind(body, "identifier")` filtered by name gives,
+/// read from the body's index.
+fn identifiers_named<'a>(body: &Node<'a>, source: &str, name: &str) -> Vec<Node<'a>> {
+    body_index(body, source)
+        .identifiers
+        .get(name)
+        .map(|ranges| {
+            ranges
+                .iter()
+                .filter_map(|&range| node_at(body, range, "identifier"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// [`local_copy`]'s answer: the start of a local's one set and the
@@ -1568,6 +1650,7 @@ fn analyze_function(
     registry: &RegistryFileFacts,
 ) -> FunctionSummary {
     LOCAL_COPIES.with(|c| c.borrow_mut().clear());
+    BODY_INDEXES.with(|c| c.borrow_mut().clear());
     // Each block's declarations, read once for every identifier this
     // function's facts resolve: a long body's resolutions otherwise read its
     // statements again each time.
@@ -3887,10 +3970,15 @@ fn exits_before(
         }
         false
     };
+    let index = body_index(body, source);
     jumps.iter().any(|kind| {
-        lang_parsing_substrate::query::find_descendants_of_kind(*body, kind)
-            .into_iter()
-            .any(|ret| ret.end_byte() <= node.start_byte() && !on_null_branch(&ret))
+        index.jumps.get(kind).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .filter(|&&(_, end)| end <= node.start_byte())
+                .filter_map(|&range| node_at(body, range, kind))
+                .any(|ret| !on_null_branch(&ret))
+        })
     })
 }
 
@@ -6866,8 +6954,8 @@ fn local_copy<'a>(
             sets.push((init, init.child_by_field_name("value")?));
         }
     }
-    for ident in query::find_descendants_of_kind(*body, "identifier") {
-        if text(&ident) != name || !binds_to_decl(&ident) {
+    for ident in identifiers_named(body, source, name) {
+        if !binds_to_decl(&ident) {
             continue;
         }
         let Some(parent) = ident.parent() else {
@@ -6916,7 +7004,6 @@ fn param_at_offset(
     allow_offset: bool,
 ) -> Option<usize> {
     use crate::utility::cert_c::ast_utils;
-    use lang_parsing_substrate::query;
     let text = |n: &Node| n.utf8_text(source.as_bytes()).unwrap_or("").to_string();
     let value = init_state::strip_arg_casts(value);
     let base = match value.kind() {
@@ -6944,9 +7031,8 @@ fn param_at_offset(
     }
 
     // The parameter itself still holds what the caller passed.
-    let param_written = query::find_descendants_of_kind(*body, "identifier")
+    let param_written = identifiers_named(body, source, &param)
         .into_iter()
-        .filter(|n| text(n) == param)
         .filter(|n| {
             matches!(
                 ast_utils::resolve_identifier_binding(n, &param, source),
@@ -8055,11 +8141,7 @@ fn credit_unconditional_field_free(
     ) {
         return;
     }
-    let uses: Vec<Node> =
-        lang_parsing_substrate::query::find_descendants_of_kind(*body, "identifier")
-            .into_iter()
-            .filter(|ident| ident.utf8_text(source.as_bytes()).ok() == Some(root.as_str()))
-            .collect();
+    let uses: Vec<Node> = identifiers_named(body, source, root);
     // A parameter rebound before the free (`c = c->next`) frees another
     // object's field, not the caller's.
     if uses
