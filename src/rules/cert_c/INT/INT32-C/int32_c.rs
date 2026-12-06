@@ -42,6 +42,29 @@ const WIDE_ARITH_BITS: u32 = 64;
 /// INT30-C's cap for its own sibling walk.
 const OPERAND_TYPE_MAX_DEPTH: u32 = 8;
 
+/// The most named nodes a signed addition may hold for its operands'
+/// bounds to be asked whether it stays in its type
+/// ([`Int32C::addition_stays_in_its_type`]). An expression of a real file
+/// that the bounds settle holds a handful; a longer one is reported as it
+/// was before that check.
+const BOUNDED_ADDITION_NODES: usize = 64;
+
+/// Whether `node`'s subtree holds at most `limit` named nodes, `node`
+/// included. Stops counting at the limit, so it costs at most `limit`
+/// steps whatever the subtree's size.
+fn holds_at_most(node: &Node, limit: usize) -> bool {
+    let mut stack = vec![*node];
+    let mut seen = 0;
+    while let Some(n) = stack.pop() {
+        seen += 1;
+        if seen > limit {
+            return false;
+        }
+        stack.extend(n.named_children(&mut n.walk()));
+    }
+    true
+}
+
 /// `node` with any enclosing parentheses peeled, so a located subexpression
 /// can be compared against the argument it was found in.
 fn strip_outer_parens<'a>(node: &Node<'a>) -> Node<'a> {
@@ -815,15 +838,19 @@ impl Int32C {
         }
     }
 
-    /// True if `node`'s left or right operand is float-typed, making this a
-    /// floating-point operation rather than the integer arithmetic INT32-C
-    /// covers. Shared by [`check_binary_operation`] and
-    /// [`check_assignment_operation`], both of which have `left`/`right`
-    /// fields.
     /// Whether the signed addition `node` provably stays in the range of the
     /// type it is done in, from its operands' bounds
     /// ([`const_eval::operation_stays_in_its_type`]).
+    ///
+    /// Only an addition of at most [`BOUNDED_ADDITION_NODES`] named nodes is
+    /// bounded. Bounding types every operand again at every level beneath
+    /// it, and every `+` of a chain is checked, so a long sum would cost
+    /// the cube of its length; a larger addition is reported as it was
+    /// before this check existed.
     fn addition_stays_in_its_type(&self, node: &Node, source: &str, type_map: &FileTypes) -> bool {
+        if !holds_at_most(node, BOUNDED_ADDITION_NODES) {
+            return false;
+        }
         let macros = self.current_macros.borrow();
         let vra_ranges = self.vra_var_ranges_at(node, source);
         const_eval::operation_stays_in_its_type(
@@ -837,6 +864,11 @@ impl Int32C {
         ) == Some(true)
     }
 
+    /// True if `node`'s left or right operand is float-typed, making this a
+    /// floating-point operation rather than the integer arithmetic INT32-C
+    /// covers. Shared by [`check_binary_operation`] and
+    /// [`check_assignment_operation`], both of which have `left`/`right`
+    /// fields.
     fn operands_are_floating(&self, node: &Node, source: &str, env: &TypeEnv) -> bool {
         ["left", "right"].iter().any(|f| {
             node.child_by_field_name(f).is_some_and(|n| {

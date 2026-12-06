@@ -204,6 +204,13 @@ findings:
   past its time limit; hand-written operands nest a few levels, so 32 leaves
   ample room.
 
+INT32-C `BOUNDED_ADDITION_NODES` = 64 is sound. It caps the size of a
+signed addition whose operands' bounds are asked whether it stays in its
+type. A larger addition is not proven, so it is reported. Each `+` of a sum
+is checked and its bounds type every operand beneath it again, so a
+machine-generated sum a thousand terms long ran the rule past its time limit
+without the cap.
+
 INT31-C `MAX_CONFIGURATION_RUNS` = 16 is reported, not silent: it checks a
 function once per build of each type name whose `#define`s differ in the
 sign they give it (ADR-0010 D1), and a function with more builds than that
