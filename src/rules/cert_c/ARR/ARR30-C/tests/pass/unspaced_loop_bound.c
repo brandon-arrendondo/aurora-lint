@@ -7,6 +7,8 @@
  * condition ("i <"), so this reported while the byte-for-byte identical
  * `i < n` did not -- the verdict depended on the project's spacing style
  * rather than on the code. mosquitto writes every event loop this way.
+ * The bound here is one the tool proves within the array, as any loop
+ * bound must be: the count the poll returns, kept to the array's size.
  */
 
 struct ev { int x; };
@@ -17,6 +19,8 @@ int unspaced_bound(void)
     struct ev events[64];
     int n = poll_n();
     int total = 0;
+    if (n > 64)
+        n = 64;
     for (int i = 0; i<n; i++) { total += events[i].x; }
     return total;
 }

@@ -2699,6 +2699,9 @@ fn try_evaluate_expr_uncached(
             try_evaluate_expr_with(&inner, source, macros, memo)
         }
         "binary_expression" => {
+            if let Some(count) = element_count_quotient(node, source, macros) {
+                return Some(count);
+            }
             let left = node.child_by_field_name("left")?;
             let right = node.child_by_field_name("right")?;
             let op = node.child_by_field_name("operator").or_else(|| {
@@ -2812,7 +2815,162 @@ fn try_evaluate_expr_uncached(
 
 /// Resolve a sizeof_expression AST node to a constant value.
 fn resolve_sizeof_node(node: &Node, source: &str, macros: &dyn ConstantLookup) -> Option<i64> {
-    resolve_sizeof_type(sizeof_node_type(node, source)?, macros)
+    sizeof_node_type(node, source)
+        .and_then(|t| resolve_sizeof_type(t, macros))
+        .or_else(|| char_array_sizeof(node, source, macros))
+}
+
+/// `sizeof` of an object declared as a one-dimensional array of a character
+/// type with a constant size (`char name[256]; ... sizeof(name)`,
+/// `sizeof name`): that size, since each element is one byte on every
+/// implementation. The operand is resolved to its declaration (ADR-0006);
+/// a parameter declared as an array is a pointer, and any other operand,
+/// type or declaration is `None`.
+fn char_array_sizeof(node: &Node, source: &str, macros: &dyn ConstantLookup) -> Option<i64> {
+    let mut operand = node
+        .child_by_field_name("value")
+        .or_else(|| node.child_by_field_name("type"))?;
+    loop {
+        operand = match operand.kind() {
+            "parenthesized_expression" | "type_descriptor" if operand.named_child_count() == 1 => {
+                operand.named_child(0)?
+            }
+            _ => break,
+        };
+    }
+    declared_array_len(
+        &operand,
+        Some(&["char", "signed char", "unsigned char"]),
+        source,
+        macros,
+    )
+}
+
+/// The range of `strlen(a)` for `a` an array of `N` characters with a
+/// constant size, or of `wcslen(a)` for one of `N` `wchar_t`: `[0, N - 1]`.
+fn strlen_of_char_array(
+    call: &Node,
+    callee: &str,
+    source: &str,
+    macros: &MacroConstantMap,
+) -> Option<ValueRange> {
+    let elements: &[&str] = match callee {
+        "strlen" => &["char", "signed char", "unsigned char"],
+        "wcslen" => &["wchar_t"],
+        _ => return None,
+    };
+    let arguments = call.child_by_field_name("arguments")?;
+    if arguments.named_child_count() != 1 {
+        return None;
+    }
+    let mut operand = arguments.named_child(0)?;
+    while operand.kind() == "parenthesized_expression" {
+        operand = operand.named_child(0)?;
+    }
+    let size = declared_array_len(&operand, Some(elements), source, macros)?;
+    Some(ValueRange::new(0, size - 1))
+}
+
+/// The size of the one-dimensional array with a constant size, of one of
+/// the element types `elements` spells, that the identifier `operand`
+/// names, resolved to its declaration (ADR-0006); `None` for a parameter
+/// (a pointer), another type, or a size that does not fold.
+fn declared_array_len(
+    operand: &Node,
+    elements: Option<&[&str]>,
+    source: &str,
+    macros: &dyn ConstantLookup,
+) -> Option<i64> {
+    use crate::utility::cert_c::ast_utils::resolve_identifier_declarator;
+    if !matches!(operand.kind(), "identifier" | "type_identifier") {
+        return None;
+    }
+    let name = operand.utf8_text(source.as_bytes()).ok()?;
+    let (declaration, mut declarator) = resolve_identifier_declarator(operand, name, source)?;
+    if declaration.kind() != "declaration" {
+        return None;
+    }
+    let element = declaration
+        .child_by_field_name("type")?
+        .utf8_text(source.as_bytes())
+        .ok()?;
+    let element = element.split_whitespace().collect::<Vec<_>>().join(" ");
+    if elements.is_some_and(|elements| !elements.contains(&element.as_str())) {
+        return None;
+    }
+    if declarator.kind() == "init_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    if declarator.kind() != "array_declarator"
+        || declarator
+            .child_by_field_name("declarator")
+            .is_none_or(|inner| inner.kind() != "identifier")
+    {
+        return None;
+    }
+    let size = declarator.child_by_field_name("size")?;
+    try_evaluate_expr(&size, source, macros).filter(|&n| n > 0)
+}
+
+/// The element-count idiom `sizeof(X) / sizeof(X[0])` (or `sizeof *X`
+/// for the element), parentheses aside, for `X` an object declared as a
+/// one-dimensional array with a constant size, the same object on both
+/// sides by declaration (ADR-0006): its element count, whatever the
+/// element type, on every implementation. `None` for any other quotient.
+fn element_count_quotient(node: &Node, source: &str, macros: &dyn ConstantLookup) -> Option<i64> {
+    use crate::utility::cert_c::ast_utils::resolve_identifier_declarator;
+    fn strip(mut n: Node<'_>) -> Option<Node<'_>> {
+        while n.kind() == "parenthesized_expression" && n.named_child_count() == 1 {
+            n = n.named_child(0)?;
+        }
+        Some(n)
+    }
+    let node = strip(*node)?;
+    if node.kind() != "binary_expression" || node.child_by_field_name("operator")?.kind() != "/" {
+        return None;
+    }
+    let operand = |side: &str| {
+        let size = strip(node.child_by_field_name(side)?)?;
+        if size.kind() != "sizeof_expression" {
+            return None;
+        }
+        let mut operand = size
+            .child_by_field_name("value")
+            .or_else(|| size.child_by_field_name("type"))?;
+        while matches!(
+            operand.kind(),
+            "parenthesized_expression" | "type_descriptor"
+        ) && operand.named_child_count() == 1
+        {
+            operand = operand.named_child(0)?;
+        }
+        Some(operand)
+    };
+    let counted = operand("left")?;
+    let element = operand("right")?;
+    let first = match element.kind() {
+        "subscript_expression" => element
+            .child_by_field_name("index")
+            .filter(|i| integer_literal_value(i, source) == Some(0))
+            .and(element.child_by_field_name("argument")),
+        "pointer_expression" if element.child_by_field_name("operator")?.kind() == "*" => {
+            element.child_by_field_name("argument")
+        }
+        _ => None,
+    }
+    .and_then(strip)?;
+    if first.kind() != "identifier" || !matches!(counted.kind(), "identifier" | "type_identifier") {
+        return None;
+    }
+    let name = counted.utf8_text(source.as_bytes()).ok()?;
+    if first.utf8_text(source.as_bytes()).ok()? != name {
+        return None;
+    }
+    let declared = |n: &Node| resolve_identifier_declarator(n, name, source).map(|(_, d)| d.id());
+    if declared(&counted).is_none() || declared(&counted) != declared(&first) {
+        return None;
+    }
+    declared_array_len(&counted, None, source, macros)
 }
 
 /// The type a sizeof_expression names: its type_descriptor, or a
@@ -3160,6 +3318,68 @@ pub fn try_evaluate_range_expanding(
     )
 }
 
+/// The range of a value whose one exact reading
+/// ([`try_evaluate_expr_with`]) holds only on some implementations, as
+/// every implementation may give it; `None` for any other node, which the
+/// caller evaluates as before.
+///
+/// - A floating constant that is no integer (`3.5`) has no integer value;
+///   arithmetic on it is not integer arithmetic, so it is unknown here
+///   ([`loop_bound_upper`] reads a bound's ceiling itself).
+/// - A plain character constant past 127 (`'\xff'`) is the `char` it
+///   names converted to `int`: negative where plain `char` is signed
+///   (C11 6.4.4.4p10).
+/// - A conversion to a character type of a value it may not represent
+///   (`(signed char)200`) gives a value the implementation defines for a
+///   signed type, at least `CHAR_BIT` bits wide (C11 6.3.1.3p3): any the
+///   type holds, or the value itself where the type is wider. To
+///   `unsigned char`, the value modulo a power of two that is not fixed,
+///   so unknown.
+fn implementation_range(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    fmacros: Option<&HashMap<String, FunctionMacro>>,
+    memo: Option<&ConstMemo>,
+) -> Option<Option<ValueRange>> {
+    match node.kind() {
+        "number_literal" => non_integer_float(node, source).map(|_| None),
+        "char_literal" => {
+            let text = node.utf8_text(source.as_bytes()).ok()?.trim();
+            let value = i64::from(parse_char_literal(text)?);
+            (text.starts_with('\'') && value > 127)
+                .then(|| Some(ValueRange::new(value - 256, value)))
+        }
+        "cast_expression" => {
+            let spelled = node
+                .child_by_field_name("type")?
+                .utf8_text(source.as_bytes())
+                .ok()?;
+            let spelled = spelled.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (low, high) = match spelled.as_str() {
+                "char" => (0, 127),
+                "signed char" => (-127, 127),
+                "unsigned char" => (0, 255),
+                _ => return None,
+            };
+            let value = node.child_by_field_name("value")?;
+            let inner = try_evaluate_range_inner(&value, source, macros, var_ranges, fmacros, memo);
+            Some(match inner {
+                Some(r) if r.min >= low && r.max <= high => Some(r),
+                Some(r) if spelled == "char" => {
+                    Some(ValueRange::new(r.min.min(-128), r.max.max(255)))
+                }
+                Some(r) if spelled == "signed char" => {
+                    Some(ValueRange::new(r.min.min(-128), r.max.max(127)))
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The range of `left op right` for a relational, equality or logical
 /// operator: the int 0 or 1 (C11 6.5.8p6, 6.5.9p3, 6.5.13p3, 6.5.14p3),
 /// whatever the operands are. Its value is known only where both are integer
@@ -3266,6 +3486,11 @@ fn try_evaluate_range_uncached(
 ) -> Option<ValueRange> {
     #[cfg(test)]
     RANGE_EVALUATIONS.with(|n| n.set(n.get() + 1));
+    // A value the implementation decides has a range, not the one value
+    // exact evaluation reads it as.
+    if let Some(range) = implementation_range(node, source, macros, var_ranges, fmacros, memo) {
+        return range;
+    }
     // First try exact evaluation
     if let Some(val) = try_evaluate_expr_with(node, source, macros, memo) {
         return Some(ValueRange::exact(val));
@@ -3287,6 +3512,9 @@ fn try_evaluate_range_uncached(
             try_evaluate_range_inner(&inner, source, macros, var_ranges, fmacros, memo)
         }
         "binary_expression" => {
+            if let Some(count) = element_count_quotient(node, source, macros) {
+                return Some(ValueRange::exact(count));
+            }
             let left = node.child_by_field_name("left")?;
             let right = node.child_by_field_name("right")?;
             let op = node.child_by_field_name("operator").or_else(|| {
@@ -3431,7 +3659,12 @@ fn try_evaluate_range_uncached(
                 if callee.kind() != "identifier" {
                     return None;
                 }
-                contract_return_range(callee.utf8_text(source.as_bytes()).ok()?)
+                let name = callee.utf8_text(source.as_bytes()).ok()?;
+                // `strlen` of an array of `N` characters stops at the
+                // terminator inside it, so is below `N`; a string with none
+                // is the call's own over-read.
+                strlen_of_char_array(node, name, source, macros)
+                    .or_else(|| contract_return_range(name))
             }),
         // Struct member access, `obj.field` or `obj->field`: bounded by the
         // narrow type the member is declared with.
@@ -4141,6 +4374,45 @@ fn loop_var_ranges_from<'a>(
     ranges
 }
 
+/// [`try_evaluate_expr`], except that a node whose value the
+/// implementation decides, or a floating constant that is no integer
+/// ([`implementation_range`]), has no one value: `None` where that range
+/// holds more than one.
+pub fn try_evaluate_expr_portable(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+) -> Option<i64> {
+    match implementation_range(node, source, macros, &VarRangeMap::new(), None, None) {
+        Some(range) => range.filter(|r| r.min == r.max).map(|r| r.min),
+        None => try_evaluate_expr(node, source, macros),
+    }
+}
+
+/// The value of a floating constant that is no integer (`3.5`), finite.
+fn non_integer_float(node: &Node, source: &str) -> Option<f64> {
+    if node.kind() != "number_literal" || integer_literal_value(node, source).is_some() {
+        return None;
+    }
+    let text = node.utf8_text(source.as_bytes()).ok()?.trim();
+    let value: f64 = text.trim_end_matches(['f', 'F', 'l', 'L']).parse().ok()?;
+    (value.is_finite() && value.fract() != 0.0).then_some(value)
+}
+
+/// The largest value a loop bound may have: its value, the integer above a
+/// floating constant that is no integer, so that `i < 3.5` lets `i` reach
+/// 3, or, where the implementation leaves it a range
+/// ([`implementation_range`]), the top of that range.
+fn loop_bound_upper(bound: &Node, source: &str, macros: &MacroConstantMap) -> Option<i64> {
+    if let Some(value) = non_integer_float(bound, source) {
+        return Some(value.ceil() as i64);
+    }
+    match implementation_range(bound, source, macros, &VarRangeMap::new(), None, None) {
+        Some(range) => range.map(|r| r.max),
+        None => try_evaluate_expr(bound, source, macros),
+    }
+}
+
 /// Extract variable bounds from a loop condition expression.
 /// Handles: `var < expr`, `var <= expr`, `expr > var`, `expr >= var`.
 /// Also handles compound `&&` conditions by extracting bounds from each sub-expression.
@@ -4187,7 +4459,7 @@ fn extract_bound_from_condition(
         "<"
             // var < BOUND → var in [0, BOUND-1] (assuming non-negative loop counter)
             if left.kind() == "identifier" => {
-                if let Some(bound) = try_evaluate_expr(&right, source, macros) {
+                if let Some(bound) = loop_bound_upper(&right, source, macros) {
                     let var_name = left.utf8_text(source.as_bytes()).unwrap_or("");
                     if !var_name.is_empty() {
                         let entry = ranges
@@ -4202,7 +4474,7 @@ fn extract_bound_from_condition(
             }
         "<="
             if left.kind() == "identifier" => {
-                if let Some(bound) = try_evaluate_expr(&right, source, macros) {
+                if let Some(bound) = loop_bound_upper(&right, source, macros) {
                     let var_name = left.utf8_text(source.as_bytes()).unwrap_or("");
                     if !var_name.is_empty() {
                         let entry = ranges
@@ -4217,7 +4489,7 @@ fn extract_bound_from_condition(
         ">"
             // BOUND > var → same as var < BOUND
             if right.kind() == "identifier" => {
-                if let Some(bound) = try_evaluate_expr(&left, source, macros) {
+                if let Some(bound) = loop_bound_upper(&left, source, macros) {
                     let var_name = right.utf8_text(source.as_bytes()).unwrap_or("");
                     if !var_name.is_empty() {
                         let entry = ranges
@@ -4231,7 +4503,7 @@ fn extract_bound_from_condition(
             }
         ">="
             if right.kind() == "identifier" => {
-                if let Some(bound) = try_evaluate_expr(&left, source, macros) {
+                if let Some(bound) = loop_bound_upper(&left, source, macros) {
                     let var_name = right.utf8_text(source.as_bytes()).unwrap_or("");
                     if !var_name.is_empty() {
                         let entry = ranges

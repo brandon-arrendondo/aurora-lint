@@ -350,6 +350,19 @@ impl AddressTakenLocals {
         out
     }
 
+    /// Whether a store through the pointer `base` may write a local this
+    /// function cannot name: `base` may hold a value from somewhere it cannot
+    /// see (a parameter, a file-scope object, a value read through memory, a
+    /// call's result), which may point into any local whose address a callee
+    /// was handed and kept.
+    pub fn store_reaches_unknown(&self, base: &Node, source: &str) -> bool {
+        self.sources(base, source).into_iter().any(|s| match s {
+            Source::Name(local) => self.opaque.contains(&local),
+            Source::Opaque => true,
+            Source::AddrOf(_) => false,
+        })
+    }
+
     /// The one local a store through `base` writes whenever it runs, read
     /// from the source rather than from the may-point-to facts, which keep
     /// only locals: `base` is a local pointer `p` the body declares, not

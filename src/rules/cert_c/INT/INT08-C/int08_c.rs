@@ -558,14 +558,31 @@ impl Int08C {
         source: &str,
         macros: &MacroConstantMap,
     ) -> Option<ValueRange> {
+        // An explicit cast at the top of the stored value is the narrowing
+        // conversion this rule judges, written out (`char c = (char)data;`):
+        // the value it converts is what must fit. Range evaluation gives a
+        // cast the range of its type, which would hide the truncation.
+        let mut converted = *value;
+        while matches!(
+            converted.kind(),
+            "cast_expression" | "parenthesized_expression"
+        ) {
+            let inner = if converted.kind() == "cast_expression" {
+                converted.child_by_field_name("value")
+            } else {
+                converted.named_child(0)
+            };
+            let Some(inner) = inner else { break };
+            converted = inner;
+        }
         let var_ranges = vra_access::var_ranges_replay_at(
             &self.function_cfgs.borrow(),
             &self.vra_results.borrow(),
-            value,
+            &converted,
             source,
             macros,
         )?;
-        const_eval::try_evaluate_range(value, source, macros, &var_ranges)
+        const_eval::try_evaluate_range(&converted, source, macros, &var_ranges)
     }
 
     /// Does no value in `range` fit a `width`-bit integer of this signedness?

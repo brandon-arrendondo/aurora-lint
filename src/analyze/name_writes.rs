@@ -103,30 +103,28 @@ type MacroBody = Option<(Vec<String>, String)>;
 /// The names one translation unit declares, and the project's when a scan
 /// supplies them.
 pub(crate) struct NameScope<'a> {
+    file: std::rc::Rc<FileNames>,
+    project: Option<&'a ProjectNameTables>,
+}
+
+/// The names one translation unit declares: its functions, macros,
+/// enumerators and typedefs. Read once per file; a rule that asks a
+/// [`NameScope`] about many sites in one file may keep them
+/// ([`NameScope::with_file_names`]).
+#[derive(Default)]
+pub(crate) struct FileNames {
     functions: HashSet<String>,
     macros: HashMap<String, Vec<MacroBody>>,
     enumerators: HashSet<String>,
     typedefs: HashSet<String>,
-    project: Option<&'a ProjectNameTables>,
 }
 
-impl<'a> NameScope<'a> {
-    /// The scope of the translation unit `root`, with the project's names
-    /// when there are any.
-    pub(crate) fn of_file(
-        root: &Node,
-        source: &str,
-        project: Option<&'a ProjectNameTables>,
-    ) -> Self {
-        let mut scope = NameScope {
-            functions: HashSet::new(),
-            macros: HashMap::new(),
-            enumerators: HashSet::new(),
-            typedefs: HashSet::new(),
-            project,
-        };
-        scope.collect(root, source);
-        scope
+impl FileNames {
+    /// The names the translation unit `root` declares.
+    pub(crate) fn of(root: &Node, source: &str) -> std::rc::Rc<Self> {
+        let mut names = FileNames::default();
+        names.collect(root, source);
+        std::rc::Rc::new(names)
     }
 
     fn collect(&mut self, node: &Node, source: &str) {
@@ -191,23 +189,48 @@ impl<'a> NameScope<'a> {
             self.collect(&child, source);
         }
     }
+}
+
+impl<'a> NameScope<'a> {
+    /// The scope of the translation unit `root`, with the project's names
+    /// when there are any.
+    pub(crate) fn of_file(
+        root: &Node,
+        source: &str,
+        project: Option<&'a ProjectNameTables>,
+    ) -> Self {
+        NameScope {
+            file: FileNames::of(root, source),
+            project,
+        }
+    }
+
+    /// The scope of a translation unit whose names `file` holds, with the
+    /// project's when there are any.
+    pub(crate) fn with_file_names(
+        file: std::rc::Rc<FileNames>,
+        project: Option<&'a ProjectNameTables>,
+    ) -> Self {
+        NameScope { file, project }
+    }
 
     /// Whether `name` is a function a call passes arguments to by value: one
     /// this file or the scan declares, or a standard one, and not a macro.
     pub(crate) fn is_plain_function(&self, name: &str) -> bool {
         !self.is_macro(name)
-            && (self.functions.contains(name)
+            && (self.file.functions.contains(name)
                 || self.project.is_some_and(|p| p.functions.contains(name))
                 || library_effects::library_call_effect(name).is_some())
     }
 
     fn is_macro(&self, name: &str) -> bool {
-        self.macros.contains_key(name) || self.project.is_some_and(|p| p.macros.contains_key(name))
+        self.file.macros.contains_key(name)
+            || self.project.is_some_and(|p| p.macros.contains_key(name))
     }
 
     /// Every definition of the macro `name` this scope knows.
     fn definitions(&self, name: &str) -> Vec<MacroBody> {
-        let mut defs = self.macros.get(name).cloned().unwrap_or_default();
+        let mut defs = self.file.macros.get(name).cloned().unwrap_or_default();
         if let Some(project) = self.project {
             for def in project.macros.get(name).into_iter().flatten() {
                 defs.push(match def {
@@ -368,7 +391,7 @@ impl<'a> NameScope<'a> {
     /// typedef this file or the scan declares, or an ISO C/POSIX `_t` name
     /// (POSIX reserves the suffix for types).
     fn names_a_type(&self, name: &str) -> bool {
-        self.typedefs.contains(name)
+        self.file.typedefs.contains(name)
             || self.project.is_some_and(|p| p.names_a_typedef(name))
             || name.ends_with("_t")
     }
@@ -377,7 +400,7 @@ impl<'a> NameScope<'a> {
     /// appears: nothing it names can expand to a write.
     fn names_no_macro(&self, name: &str) -> bool {
         self.is_plain_function(name)
-            || self.enumerators.contains(name)
+            || self.file.enumerators.contains(name)
             || self.project.is_some_and(|p| p.objects.contains(name))
             || library_effects::standard_object_name(name).is_some()
     }

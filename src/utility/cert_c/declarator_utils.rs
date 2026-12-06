@@ -3,6 +3,7 @@
 
 use crate::analyze::source_identity::SourceIdentity;
 use crate::utility::cert_c::node_children::NodeChildren;
+use std::collections::HashMap;
 use tree_sitter::Node;
 
 // ============================================================================
@@ -253,12 +254,17 @@ pub fn declares_pointer_to_atomic(decl: &Node, declarator: &Node, source: &str) 
 /// (`static struct { int n; } g;`), the definitions of its tag that are
 /// visible at `decl` ([`record_definitions_in_scope`]), or those of the
 /// typedef in scope that the type names, followed to its own specifiers.
+/// A file-scope typedef of a tag defined only after it
+/// (`typedef struct S T;` then `struct S {...}`) names the file-scope
+/// definition visible at `decl`.
 /// The declarator's derivations are not read: a caller that needs the
 /// element type of an array, or rules out a pointer, checks them itself.
 /// Empty when no definition is in this file, as for a type a header
 /// defines.
 pub fn record_definitions_of<'a>(decl: &Node<'a>, source: &str) -> Vec<Node<'a>> {
+    let origin = *decl;
     let mut decl = *decl;
+    let mut through_typedef = false;
     for _ in 0..8 {
         let Some(ty) = decl.child_by_field_name("type") else {
             return Vec::new();
@@ -271,14 +277,14 @@ pub fn record_definitions_of<'a>(decl: &Node<'a>, source: &str) -> Vec<Node<'a>>
                 let Some(tag) = ty.child_by_field_name("name") else {
                     return Vec::new();
                 };
-                return record_definitions_in_scope(
-                    &ty,
-                    ty.kind(),
-                    &source[tag.byte_range()],
-                    source,
-                );
+                let tag = &source[tag.byte_range()];
+                if !through_typedef || in_a_block(&ty) {
+                    return record_definitions_in_scope(&ty, ty.kind(), tag, source);
+                }
+                return file_scope_typedef_definitions(&ty, &origin, tag, source);
             }
             "type_identifier" => {
+                through_typedef = true;
                 let name = &source[ty.byte_range()];
                 let Some(typedef) = crate::utility::cert_c::ast_utils::typedef_definition_in_scope(
                     &ty, name, source,
@@ -291,6 +297,90 @@ pub fn record_definitions_of<'a>(decl: &Node<'a>, source: &str) -> Vec<Node<'a>>
         }
     }
     Vec::new()
+}
+
+/// The definitions a file-scope typedef of the tag-only specifier `ty`
+/// (`typedef struct S T;`) names, read at `origin`: those visible at the
+/// typedef, or, where there are none, the file-scope definitions visible at
+/// `origin`, since a later definition completes the same type (C11
+/// 6.7.2.3p4) and so is the one a use after it reads. Every site in one
+/// function sees the same file-scope definitions, so the answer is kept per
+/// thread for the typedef and the function `origin` is in
+/// ([`TYPEDEF_DEFINITIONS`]).
+fn file_scope_typedef_definitions<'a>(
+    ty: &Node<'a>,
+    origin: &Node<'a>,
+    tag: &str,
+    source: &str,
+) -> Vec<Node<'a>> {
+    let scope = std::iter::successors(Some(*origin), Node::parent)
+        .find(|n| n.kind() == "function_definition")
+        .map_or(origin.start_byte(), |f| f.start_byte());
+    let key = (ty.start_byte(), scope);
+    let kept = TYPEDEF_DEFINITIONS.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .filter(|(text, _)| text.is(source))
+            .and_then(|(_, found)| found.get(&key).cloned())
+    });
+    let ranges = kept.unwrap_or_else(|| {
+        let mut found = record_definitions_in_scope(ty, ty.kind(), tag, source);
+        if found.is_empty() {
+            found = record_definitions_in_scope(origin, ty.kind(), tag, source)
+                .into_iter()
+                .filter(|definition| !in_a_block(definition))
+                .collect();
+        }
+        let ranges: Vec<(usize, usize)> = found
+            .iter()
+            .map(|d| (d.start_byte(), d.end_byte()))
+            .collect();
+        TYPEDEF_DEFINITIONS.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if !memo.as_ref().is_some_and(|(text, _)| text.is(source)) {
+                *memo = Some((SourceIdentity::of(source), HashMap::new()));
+            }
+            if let Some((_, found)) = memo.as_mut() {
+                found.insert(key, ranges.clone());
+            }
+        });
+        ranges
+    });
+    let mut root = *ty;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    ranges
+        .into_iter()
+        .filter_map(|(start, end)| {
+            std::iter::successors(root.descendant_for_byte_range(start, end), Node::parent)
+                .find(|n| n.kind() == ty.kind() && n.start_byte() == start && n.end_byte() == end)
+        })
+        .collect()
+}
+
+/// The answers of [`file_scope_typedef_definitions`] for the text read last
+/// on this thread, by the typedef's specifier and the function asked from,
+/// as the byte ranges of the definitions.
+type TypedefDefinitionsMemo =
+    Option<(SourceIdentity, HashMap<(usize, usize), Vec<(usize, usize)>>)>;
+
+thread_local! {
+    static TYPEDEF_DEFINITIONS: std::cell::RefCell<TypedefDefinitionsMemo> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `node` is inside a function body or other block, not at file
+/// scope.
+fn in_a_block(node: &Node) -> bool {
+    let mut n = node.parent();
+    while let Some(current) = n {
+        if matches!(current.kind(), "compound_statement" | "function_definition") {
+            return true;
+        }
+        n = current.parent();
+    }
+    false
 }
 
 /// The definitions, with a body, of the `kind` (`struct_specifier` or
@@ -784,7 +874,7 @@ pub fn field_expression_members<'a>(
 /// The `field_identifier` a member declarator declares, through pointer,
 /// array, parenthesized and attributed declarators. `None` for a bit-field
 /// without a name and for a shape this does not read.
-fn member_name<'a>(declarator: &Node<'a>) -> Option<Node<'a>> {
+pub fn member_name<'a>(declarator: &Node<'a>) -> Option<Node<'a>> {
     let mut d = *declarator;
     for _ in 0..16 {
         if d.kind() == "field_identifier" {

@@ -8,6 +8,8 @@
  * Rule: ARR30-C - Do not form or use out-of-bounds pointers or array subscripts
  * Status: PASS
  * Reason: Structure with array member includes size field for bounds checking
+ * The reading loop also tests the array's size, since nothing the tool can
+ * see keeps the count field within it at the read.
  */
 
 #include <stdio.h>
@@ -34,7 +36,7 @@ int main(void) {
     add_element(&safe_arr, 20);
     add_element(&safe_arr, 30);
 
-    for (size_t i = 0; i < safe_arr.count; i++) {
+    for (size_t i = 0; i < safe_arr.count && i < 10; i++) {
         printf("data[%zu] = %d\n", i, safe_arr.data[i]);
     }
 

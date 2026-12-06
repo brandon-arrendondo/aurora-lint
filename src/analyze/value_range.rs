@@ -1455,13 +1455,17 @@ fn process_call_arg_widening_range(
 /// library function may write any of them, and once the address of one is
 /// taken anywhere in the file, any call and any store or step through a
 /// pointer may write it. Kept per function, with the keys of the function's
-/// own locals that are plain names, which are no file-scope object's.
+/// own locals that are plain names, which are no file-scope object's. A
+/// `static` local outlives each call as a file-scope object does, so a call
+/// of the function itself may write it too.
 #[derive(Debug, Default)]
 pub(crate) struct FileScopeWrites {
     /// The file's facts, read the first time a state holds a file-scope
     /// key: a function that never names one never asks.
     facts: std::sync::OnceLock<Arc<FileScopeFacts>>,
     local_keys: HashSet<String>,
+    /// The keys of the function's `static` locals.
+    static_keys: HashSet<String>,
     /// The function's start byte, for [`FileScopeFacts::may_write_by_name`].
     func_start: usize,
     /// The function's name, for telling a call of itself.
@@ -1470,13 +1474,19 @@ pub(crate) struct FileScopeWrites {
 
 impl FileScopeWrites {
     fn of_function(func: &Node, source: &str, names: &ShadowedNames) -> Self {
-        let local_keys = function_locals(func, source)
-            .into_iter()
-            .map(|(id, name)| names.key_of_local(id, &name).into_owned())
-            .collect();
+        let mut local_keys = HashSet::new();
+        let mut static_keys = HashSet::new();
+        for (id, name) in function_locals(func, source) {
+            let key = names.key_of_local(id, &name).into_owned();
+            if declared_static_at(func, id, source) {
+                static_keys.insert(key.clone());
+            }
+            local_keys.insert(key);
+        }
         FileScopeWrites {
             facts: std::sync::OnceLock::new(),
             local_keys,
+            static_keys,
             func_start: func.start_byte(),
             func_name: lang_parsing_substrate::calls::get_function_name(*func, source),
         }
@@ -1495,13 +1505,25 @@ impl FileScopeWrites {
     /// its type's range, before the statement's own effect. A `const`
     /// object is left alone.
     fn widen_written(&self, node: &Node, source: &str, state: &mut RangeMap) {
-        if !state.keys().any(|k| self.file_scope(k)) {
+        let holds_static = state.keys().any(|k| self.static_keys.contains(k));
+        if !holds_static && !state.keys().any(|k| self.file_scope(k)) {
             return;
         }
         let facts = self
             .facts
             .get_or_init(|| nonzero_facts::file_scope_facts(node, source));
         let writes = facts.writes_under(node, source, self.func_name.as_deref());
+        if holds_static && writes.recursive {
+            let written: Vec<String> = state
+                .keys()
+                .filter(|k| self.static_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in written {
+                let var_type = state.get(&key).and_then(|c| c.var_type.clone());
+                widen_to_type(state, &key, var_type);
+            }
+        }
         if !writes.by_name && !writes.through_pointer {
             return;
         }
@@ -1521,6 +1543,25 @@ impl FileScopeWrites {
             widen_to_type(state, &key, var_type);
         }
     }
+}
+
+/// Whether the local of `func` whose declared identifier starts at byte `id`
+/// is declared with the `static` storage class.
+fn declared_static_at(func: &Node, id: usize, source: &str) -> bool {
+    let mut node = func.descendant_for_byte_range(id, id);
+    while let Some(n) = node {
+        if n.kind() == "declaration" {
+            return n.children(&mut n.walk()).any(|c| {
+                c.kind() == "storage_class_specifier"
+                    && c.utf8_text(source.as_bytes()).is_ok_and(|t| t == "static")
+            });
+        }
+        if matches!(n.kind(), "parameter_declaration" | "function_definition") {
+            return false;
+        }
+        node = n.parent();
+    }
+    false
 }
 
 /// Whether `lvalue` is `*p` (under any parentheses): a store to the whole
