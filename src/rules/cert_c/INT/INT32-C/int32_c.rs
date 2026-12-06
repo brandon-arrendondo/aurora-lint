@@ -149,6 +149,13 @@ pub struct Int32C {
     /// Where `abs`, `labs` and `llabs` name the library's function in the
     /// current file ([`absolute_value::LibraryNames`]).
     library_absolute_value: RefCell<absolute_value::LibraryNames>,
+    /// The left shifts the general check reported in this walk, by node id,
+    /// and the allocation size reports whose whole argument is one of
+    /// those shifts (index into the walk's violations, shift's node id).
+    /// One operation is reported once: the size report gives way to the
+    /// shift's own ([`Int32C::check_node`]).
+    reported_shifts: RefCell<HashSet<usize>>,
+    size_shift_reports: RefCell<Vec<(usize, usize)>>,
     /// The path of the file being checked, for its include closure.
     file_path: RefCell<Option<std::path::PathBuf>>,
     /// The settings the rule runs under, for the noreturn set they trust.
@@ -188,6 +195,8 @@ impl Int32C {
             data_model: Cell::new(IntFacts::default()),
             project_library_macros: RefCell::default(),
             library_absolute_value: RefCell::default(),
+            reported_shifts: RefCell::default(),
+            size_shift_reports: RefCell::default(),
             file_path: RefCell::default(),
             settings: RefCell::default(),
             noreturn_functions: RefCell::default(),
@@ -583,6 +592,8 @@ impl Int32C {
         type_map: &HashMap<String, String>,
         env: &TypeEnv,
     ) {
+        self.reported_shifts.borrow_mut().clear();
+        self.size_shift_reports.borrow_mut().clear();
         // Each candidate's enclosing function and whether it sits in a
         // compile-time context are carried down the walk, not climbed to
         // per candidate.
@@ -676,6 +687,23 @@ impl Int32C {
             }
         }
         self.memo.leave();
+        // An allocation size that is one signed left shift is that shift's
+        // finding, which the general check made: report the operation once.
+        let reported = self.reported_shifts.borrow();
+        let repeated: HashSet<usize> = self
+            .size_shift_reports
+            .borrow()
+            .iter()
+            .filter(|(_, shift)| reported.contains(shift))
+            .map(|(index, _)| *index)
+            .collect();
+        if !repeated.is_empty() {
+            let mut index = 0;
+            violations.retain(|_| {
+                index += 1;
+                !repeated.contains(&(index - 1))
+            });
+        }
     }
 
     /// For compound assignments (`x op= y`), check if `x op y` provably fits
@@ -1363,6 +1391,7 @@ impl Int32C {
                 }
 
                 if !self.has_shift_overflow_check(node, source) {
+                    self.reported_shifts.borrow_mut().insert(node.id());
                     let start_point = node.start_position();
                     let expr_text = get_node_text(node, source);
 
@@ -2025,6 +2054,16 @@ impl Int32C {
                                     arg_text
                                 )
                             };
+                            let operation = strip_outer_parens(check_node);
+                            if operation.kind() == "binary_expression"
+                                && operation
+                                    .child_by_field_name("operator")
+                                    .is_some_and(|op| op.kind() == "<<")
+                            {
+                                self.size_shift_reports
+                                    .borrow_mut()
+                                    .push((violations.len(), operation.id()));
+                            }
                             violations.push(RuleViolation {
                                 rule_id: self.rule_id().to_string(),
                                 severity: Severity::High,

@@ -206,7 +206,8 @@ findings:
 
 INT32-C `BOUNDED_ADDITION_NODES` = 64 is sound. It caps the size of a
 signed addition whose operands' bounds are asked whether it stays in its
-type. A larger addition is not proven, so it is reported. Each `+` of a sum
+type. A larger addition is not proven in range, so it is reported as it was
+before this check: every earlier skip still applies to it. Each `+` of a sum
 is checked and its bounds type every operand beneath it again, so a
 machine-generated sum a thousand terms long ran the rule past its time limit
 without the cap.

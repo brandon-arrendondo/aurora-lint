@@ -131,6 +131,10 @@ impl ValueRange {
     /// range or the result would overflow. Negative shift amounts are
     /// clamped to 0 (a negative shift is UB in C, so unreachable in
     /// correct code).
+    ///
+    /// Each corner is `x * 2^k`, computed wide and refused when it leaves
+    /// `i64`: a shift of an `i64` drops the bits it moves out, so the open
+    /// top of an unbounded range (`i64::MAX << 1`) would read as `-2`.
     pub fn shl(&self, other: &ValueRange) -> Option<Self> {
         if other.max > 63 || other.max < 0 {
             return None;
@@ -139,11 +143,12 @@ impl ValueRange {
         // so in correct code only the non-negative range is reachable.
         let shift_min = other.min.max(0);
         let other = ValueRange::new(shift_min, other.max);
+        let shifted = |value: i64, amount: i64| i64::try_from(i128::from(value) << amount).ok();
         let corners = [
-            self.min.checked_shl(other.min as u32)?,
-            self.min.checked_shl(other.max as u32)?,
-            self.max.checked_shl(other.min as u32)?,
-            self.max.checked_shl(other.max as u32)?,
+            shifted(self.min, other.min)?,
+            shifted(self.min, other.max)?,
+            shifted(self.max, other.min)?,
+            shifted(self.max, other.max)?,
         ];
         Some(Self {
             min: *corners.iter().min().unwrap(),
@@ -7159,6 +7164,15 @@ int f(unsigned long s) { return LINEBITS(s); }
         let a = ValueRange::exact(1);
         let b = ValueRange::new(0, 100); // max > 63
         assert!(a.shl(&b).is_none());
+    }
+
+    #[test]
+    fn test_value_range_shl_refuses_bits_shifted_out() {
+        let shift = ValueRange::exact(1);
+        assert!(ValueRange::new(0, i64::MAX).shl(&shift).is_none());
+        assert!(ValueRange::new(i64::MIN, 0).shl(&shift).is_none());
+        let top = ValueRange::new(0, i64::MAX / 2).shl(&shift).unwrap();
+        assert_eq!(top.max, i64::MAX - 1);
     }
 
     #[test]

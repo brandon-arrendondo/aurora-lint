@@ -557,8 +557,14 @@ pub fn value_bounds(
 /// negative (undefined too, C11 6.5.7p4).
 ///
 /// A left shift of a non-negative value is `x * 2^k` while it stays in
-/// range, and the caller holds the result to its type. A right shift of a
-/// non-negative value is `x / 2^k` (6.5.7p5). Of a negative value it is
+/// range, and is computed as that product, so an open upper end
+/// ([`OPEN_ABOVE`]) overflows `i128` and leaves the shift unbounded, as it
+/// does a `*`, rather than losing its high bits. Past the type's range the
+/// caller (`value_bounds`' `within`) widens the result to the whole type,
+/// which is what keeps an overflowing shift from ever reading as in range.
+/// A right shift of a non-negative value is `x / 2^k` (6.5.7p5); an open
+/// upper end shifted right is a finite value past every type's guaranteed
+/// range, which `within` refuses under an open width. Of a negative value it is
 /// implementation-defined: the bounds cover both what an arithmetic shift
 /// gives (`floor(x / 2^k)`) and what a logical one does (the unsigned
 /// pattern shifted, at most `(2^N - 1) >> k`), which needs the type's exact
@@ -577,7 +583,7 @@ fn shift_bounds(
         if a < 0 {
             return None;
         }
-        return Some((a.checked_shl(s0)?, b.checked_shl(s1)?));
+        return Some((a.checked_mul(1i128 << s0)?, b.checked_mul(1i128 << s1)?));
     }
     let lo = if a >= 0 { a >> s1 } else { a >> s0 };
     let arithmetic_hi = if b >= 0 { b >> s0 } else { b >> s1 };
