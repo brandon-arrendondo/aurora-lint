@@ -26,6 +26,16 @@ The summary gains a ``Files scanned: N`` line above ``Total violations``, and th
 SARIF run's ``properties`` gain ``aurora-lint/filesScanned``. Neither replaces
 anything.
 
+A shell started by ``exec`` under pedantic
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Under the pedantic preset, ENV33-C now reports an ``exec*`` or
+``posix_spawn*`` call that starts a shell with a command to run, such as
+``execl("/bin/sh", "sh", "-c", cmd, NULL)`` or ``cmd.exe /c``. The default and
+strict presets do not change. A pedantic job that wants the old behaviour sets
+the new option ``env33_shell_exec_exempt``; a manifest that sets it is refused
+by 0.7.0, which does not know it.
+
 Guards through ``abs`` and ``sqrt``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

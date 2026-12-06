@@ -185,6 +185,14 @@ a rule outright.</p></li>
 <li><p>Basis: CERT ENV33-C: “Do not invoke a command processor via system() or equivalent functions”; its compliant solutions call execve() and CreateProcess(), which run a program the same way _exec* and _spawn* do.</p></li>
 </ul>
 </dd>
+<dt><code class="docutils literal notranslate"><span class="pre">env33_shell_exec_exempt</span></code></dt><dd><p>ENV33-C: a POSIX exec* or posix_spawn* call that starts a shell (sh, bash, dash, zsh, ksh, csh and the like, or cmd.exe) with -c (/c or /k) and a command is not reported: CERT’s text names system() and the functions that invoke a command processor. Off, it is reported like system(), since the shell runs the command string as system() does.</p>
+<ul class="simple">
+<li><p>Default preset: <code class="docutils literal notranslate"><span class="pre">true</span></code>; strict preset: <code class="docutils literal notranslate"><span class="pre">true</span></code>; pedantic preset: <code class="docutils literal notranslate"><span class="pre">false</span></code></p></li>
+<li><p>Scope: ENV33-C</p></li>
+<li><p>Oracle tag: <code class="docutils literal notranslate"><span class="pre">shell-exec-not-named</span></code></p></li>
+<li><p>Basis: CERT ENV33-C: “Do not invoke a command processor via system() or equivalent functions”; its compliant POSIX solution is an execve() of the program itself with no shell. An exec of a shell with -c is that command processor reached another way: a reading further into the rule, so pedantic only (ENV33-C/2026-10-07/3).</p></li>
+</ul>
+</dd>
 <dt><code class="docutils literal notranslate"><span class="pre">fio21_tmpfile_exempt_under_posix</span></code></dt><dd><p>FIO21-C: a call to tmpfile() is not reported where POSIX holds (posix_version, or the default preset’s assumption): POSIX removes the file it creates when the stream is closed or the process ends. Off, every call is reported as CERT’s page is written. tmpnam(), tempnam() and mktemp() are reported under either value.</p>
 <ul class="simple">
 <li><p>Default preset: <code class="docutils literal notranslate"><span class="pre">true</span></code>; strict preset: <code class="docutils literal notranslate"><span class="pre">false</span></code>; pedantic preset: <code class="docutils literal notranslate"><span class="pre">false</span></code></p></li>

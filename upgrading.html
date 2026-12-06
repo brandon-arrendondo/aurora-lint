@@ -55,6 +55,7 @@
 <li class="toctree-l2"><a class="reference internal" href="#from-0-7-0-to-the-next-release">From 0.7.0 to the next release</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#a-scan-that-selects-no-files">A scan that selects no files</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#text-and-sarif-output">Text and SARIF output</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#a-shell-started-by-exec-under-pedantic">A shell started by <code class="docutils literal notranslate"><span class="pre">exec</span></code> under pedantic</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#guards-through-abs-and-sqrt">Guards through <code class="docutils literal notranslate"><span class="pre">abs</span></code> and <code class="docutils literal notranslate"><span class="pre">sqrt</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#a-second-close-of-a-descriptor">A second <code class="docutils literal notranslate"><span class="pre">close()</span></code> of a descriptor</a></li>
 </ul>
@@ -136,6 +137,15 @@ where no C file changed still exits <code class="docutils literal notranslate"><
 <p>The summary gains a <code class="docutils literal notranslate"><span class="pre">Files</span> <span class="pre">scanned:</span> <span class="pre">N</span></code> line above <code class="docutils literal notranslate"><span class="pre">Total</span> <span class="pre">violations</span></code>, and the
 SARIF run’s <code class="docutils literal notranslate"><span class="pre">properties</span></code> gain <code class="docutils literal notranslate"><span class="pre">aurora-lint/filesScanned</span></code>. Neither replaces
 anything.</p>
+</section>
+<section id="a-shell-started-by-exec-under-pedantic">
+<h3>A shell started by <code class="docutils literal notranslate"><span class="pre">exec</span></code> under pedantic<a class="headerlink" href="#a-shell-started-by-exec-under-pedantic" title="Link to this heading"></a></h3>
+<p>Under the pedantic preset, ENV33-C now reports an <code class="docutils literal notranslate"><span class="pre">exec*</span></code> or
+<code class="docutils literal notranslate"><span class="pre">posix_spawn*</span></code> call that starts a shell with a command to run, such as
+<code class="docutils literal notranslate"><span class="pre">execl(&quot;/bin/sh&quot;,</span> <span class="pre">&quot;sh&quot;,</span> <span class="pre">&quot;-c&quot;,</span> <span class="pre">cmd,</span> <span class="pre">NULL)</span></code> or <code class="docutils literal notranslate"><span class="pre">cmd.exe</span> <span class="pre">/c</span></code>. The default and
+strict presets do not change. A pedantic job that wants the old behaviour sets
+the new option <code class="docutils literal notranslate"><span class="pre">env33_shell_exec_exempt</span></code>; a manifest that sets it is refused
+by 0.7.0, which does not know it.</p>
 </section>
 <section id="guards-through-abs-and-sqrt">
 <h3>Guards through <code class="docutils literal notranslate"><span class="pre">abs</span></code> and <code class="docutils literal notranslate"><span class="pre">sqrt</span></code><a class="headerlink" href="#guards-through-abs-and-sqrt" title="Link to this heading"></a></h3>

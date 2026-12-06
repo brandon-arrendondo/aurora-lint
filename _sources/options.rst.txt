@@ -89,6 +89,14 @@ Policy options
    - Oracle tag: ``exec-spawn-not-command-processor``
    - Basis: CERT ENV33-C: "Do not invoke a command processor via system() or equivalent functions"; its compliant solutions call execve() and CreateProcess(), which run a program the same way _exec* and _spawn* do.
 
+``env33_shell_exec_exempt``
+   ENV33-C: a POSIX exec* or posix_spawn* call that starts a shell (sh, bash, dash, zsh, ksh, csh and the like, or cmd.exe) with -c (/c or /k) and a command is not reported: CERT's text names system() and the functions that invoke a command processor. Off, it is reported like system(), since the shell runs the command string as system() does.
+
+   - Default preset: ``true``; strict preset: ``true``; pedantic preset: ``false``
+   - Scope: ENV33-C
+   - Oracle tag: ``shell-exec-not-named``
+   - Basis: CERT ENV33-C: "Do not invoke a command processor via system() or equivalent functions"; its compliant POSIX solution is an execve() of the program itself with no shell. An exec of a shell with -c is that command processor reached another way: a reading further into the rule, so pedantic only (ENV33-C/2026-10-07/3).
+
 ``fio21_tmpfile_exempt_under_posix``
    FIO21-C: a call to tmpfile() is not reported where POSIX holds (posix_version, or the default preset's assumption): POSIX removes the file it creates when the stream is closed or the process ends. Off, every call is reported as CERT's page is written. tmpnam(), tempnam() and mktemp() are reported under either value.
 
