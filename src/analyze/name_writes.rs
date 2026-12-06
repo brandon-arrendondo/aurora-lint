@@ -255,8 +255,27 @@ impl<'a> NameScope<'a> {
         is_var: &dyn Fn(&Node) -> bool,
         scan: Scan,
     ) -> bool {
+        let bound = |n: &Node| {
+            ast_utils::resolve_identifier_binding(n, get_node_text(n, source), source).is_some()
+        };
+        self.may_write_resolving(node, source, var, is_var, scan, &bound)
+    }
+
+    /// [`Self::may_write`], with `bound` answering whether an identifier
+    /// binds to a declaration, as `ast_utils::resolve_identifier_binding`
+    /// does: for a caller that resolves many names of one file through one
+    /// `ScopeDeclarations`, so a block is not scanned again for each.
+    pub(crate) fn may_write_resolving(
+        &self,
+        node: &Node,
+        source: &str,
+        var: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        scan: Scan,
+        bound: &dyn Fn(&Node) -> bool,
+    ) -> bool {
         let mut seen = HashSet::new();
-        self.may_write_under(node, node, source, var, is_var, scan, &mut seen)
+        self.may_write_under(node, node, source, var, is_var, scan, bound, &mut seen)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,6 +287,7 @@ impl<'a> NameScope<'a> {
         var: &str,
         is_var: &dyn Fn(&Node) -> bool,
         scan: Scan,
+        bound: &dyn Fn(&Node) -> bool,
         classified: &mut HashSet<String>,
     ) -> bool {
         let writes = matches!(scan, Scan::Writes { .. });
@@ -306,9 +326,7 @@ impl<'a> NameScope<'a> {
                         if self.macro_writes(name, var, &mut HashSet::new()) {
                             return true;
                         }
-                    } else if !self.names_no_macro(name)
-                        && ast_utils::resolve_identifier_binding(node, name, source).is_none()
-                    {
+                    } else if !self.names_no_macro(name) && !bound(node) {
                         return true;
                     }
                     // Only a verdict that holds wherever the name appears is
@@ -341,8 +359,9 @@ impl<'a> NameScope<'a> {
         if target.is_some_and(|t| is_var(&strip_parens(t))) {
             return true;
         }
-        node.child_nodes()
-            .any(|child| self.may_write_under(top, &child, source, var, is_var, scan, classified))
+        node.child_nodes().any(|child| {
+            self.may_write_under(top, &child, source, var, is_var, scan, bound, classified)
+        })
     }
 
     /// Whether `name`, in type position and not a macro, names a type: a

@@ -38,7 +38,7 @@ use crate::analyze::check_macros::MacroDefinition;
 use crate::analyze::macro_expand::{self, FunctionMacro};
 use crate::utility::cert_c::ast_utils::{
     ancestors_from_root, declaration_declarator_for, find_containing_function, get_node_text,
-    resolve_identifier_declarator, resolve_identifier_declarator_on_path,
+    resolve_identifier_declarator, resolve_identifier_declarator_on_path, ScopeDeclarations,
 };
 use crate::utility::cert_c::expr_type::{self, CType, Rank, Sign, TypeEnv};
 use lang_parsing_substrate::query;
@@ -878,6 +878,32 @@ fn binding_of<'a>(ident: &Node<'a>, name: &str, source: &str) -> Option<Node<'a>
         std::iter::successors(Some(*ident), |n| n.parent()).skip(1),
         || resolve_identifier_declarator(ident, name, source),
     )
+}
+
+/// The node id of the declaration the identifier `ident` binds to, `None`
+/// where nothing in reach declares it: what [`same_lvalue`] compares two
+/// identifiers of one spelling by.
+pub fn identifier_binding(ident: &Node, source: &str) -> Option<usize> {
+    binding_id(None, ident, get_node_text(ident, source), source)
+}
+
+/// [`identifier_binding`], resolving through `declarations`, which a caller
+/// holds for the file so that resolving many names of one block reads its
+/// declarations once. The same answer.
+pub fn identifier_binding_with<'a>(
+    ident: &Node<'a>,
+    source: &str,
+    declarations: &ScopeDeclarations<'a>,
+) -> Option<usize> {
+    let name = get_node_text(ident, source);
+    binding_from(
+        ident,
+        name,
+        source,
+        std::iter::successors(Some(*ident), |n| n.parent()).skip(1),
+        || declarations.resolve_identifier_declarator(ident, name, source),
+    )
+    .map(|d| d.id())
 }
 
 /// The node id of [`binding_of`]'s answer. With `tree`, an identifier of

@@ -13,9 +13,10 @@ use crate::analyze::vra_access;
 use crate::manifest::Severity;
 use crate::rules::cert_c::arr30_c::Arr30C;
 use crate::settings::IntFacts;
-use crate::utility::cert_c::ast_utils;
+use crate::utility::cert_c::ast_utils::{self, ScopeDeclarations};
 use crate::utility::cert_c::expr_type::{self, CType, Sign, TypeEnv};
 use crate::utility::cert_c::guard_dominance;
+use crate::utility::cert_c::result_checks;
 use crate::utility::cert_c::string_copy_guard;
 use crate::utility::cert_c::terminator_store::{self, TerminatorStore};
 use lang_parsing_substrate::query;
@@ -116,7 +117,30 @@ pub struct Str31C {
     /// The struct and typedef tables this file sees, for the declared type
     /// of a variable a terminator store's index is traced through.
     visible: RefCell<crate::analyze::context::VisibleTypes>,
+    /// The terminator-store trace's ranges, by expression, the point it is
+    /// read at, and the depth it was asked at, for the file being checked.
+    /// The trace asks about the same operand again from every guard that
+    /// mentions it, so unremembered it repeats each answer once per path
+    /// through the guards: a cost that grows exponentially with the guards
+    /// on a name. Keyed with the depth, a remembered answer is exactly the
+    /// one the trace would compute again. Cleared in `check()`.
+    value_ranges: RefCell<HashMap<(usize, usize, u32), Range>>,
+    /// The same for a name: every occurrence of one object, at one point
+    /// and depth, has one range, so a name the guards mention many times is
+    /// traced once. Keyed by what `same_lvalue` compares (spelling and
+    /// binding). Cleared in `check()`.
+    name_ranges: RefCell<HashMap<(NameKey, usize, u32), Range>>,
+    /// Each identifier's binding (see `result_checks::identifier_binding`)
+    /// by node id, resolved once for the file rather than once for every
+    /// guard that is read for it. Cleared in `check()`.
+    bindings: RefCell<HashMap<usize, Option<usize>>>,
 }
+
+/// A range the terminator-store trace found, if it found one.
+type Range = Option<(i64, i64)>;
+
+/// One object by what `same_lvalue` compares: its spelling and binding.
+type NameKey = (String, Option<usize>);
 
 /// ARR30-C's checker in its terminator-store mode, built by `Default` so
 /// the rule still is.
@@ -2473,14 +2497,21 @@ impl CertRule for Str31C {
             }
         }
         if !stores.is_empty() {
+            self.value_ranges.borrow_mut().clear();
+            self.name_ranges.borrow_mut().clear();
+            self.bindings.borrow_mut().clear();
             let tables = self.project_names.borrow();
             let scope = NameScope::of_file(node, source, tables.as_ref());
             let visible = self.visible.borrow();
             let env = TypeEnv::visible(&visible, self.data_model.get()).in_tree(*node);
+            let root = *node;
+            let declarations = ScopeDeclarations::indexed(root);
             let cx = TraceContext {
                 source,
                 scope: &scope,
                 env: &env,
+                root,
+                declarations: &declarations,
             };
             let mut undecided = Vec::new();
             for (assignment, store) in &stores {
@@ -2788,6 +2819,48 @@ struct TraceContext<'s> {
     source: &'s str,
     scope: &'s NameScope<'s>,
     env: &'s TypeEnv<'s>,
+    /// The file's tree, and its declarations held for the whole trace, so
+    /// resolving many names of one block reads the block's declarations
+    /// once rather than once per name.
+    root: Node<'s>,
+    declarations: &'s ScopeDeclarations<'s>,
+}
+
+impl<'s> TraceContext<'s> {
+    /// `node` as a node of the file's tree, found from its root by its
+    /// span: the same node, when it is one of the tree's identifiers.
+    fn in_tree(&self, node: &Node) -> Option<Node<'s>> {
+        self.root
+            .descendant_for_byte_range(node.start_byte(), node.end_byte())
+            .filter(|n| n.id() == node.id())
+    }
+
+    /// Whether the identifier `ident` binds to a declaration, as
+    /// `ast_utils::resolve_identifier_binding` answers.
+    fn bound(&self, ident: &Node) -> bool {
+        let name = ast_utils::get_node_text(ident, self.source);
+        match self.in_tree(ident) {
+            Some(n) => self
+                .declarations
+                .resolve_identifier_binding(&n, name, self.source)
+                .is_some(),
+            None => ast_utils::resolve_identifier_binding(ident, name, self.source).is_some(),
+        }
+    }
+
+    /// `NameScope::may_write`, resolving names through the held
+    /// declarations.
+    fn may_write(
+        &self,
+        node: &Node,
+        source: &str,
+        var: &str,
+        is_var: &dyn Fn(&Node) -> bool,
+        scan: Scan,
+    ) -> bool {
+        self.scope
+            .may_write_resolving(node, source, var, is_var, scan, &|n| self.bound(n))
+    }
 }
 
 /// The intersection of two inclusive ranges, each a sound bound on one
@@ -3039,6 +3112,36 @@ impl Str31C {
         if depth > VALUE_DEPTH {
             return None;
         }
+        let key = (expr.id(), at.id(), depth);
+        if let Some(known) = self.value_ranges.borrow().get(&key) {
+            return *known;
+        }
+        let range = self.computed_value_range(expr, at, cx, depth);
+        self.value_ranges.borrow_mut().insert(key, range);
+        range
+    }
+
+    /// The binding of the identifier `ident`, resolved once for the file.
+    fn binding(&self, ident: &Node, cx: &TraceContext) -> Option<usize> {
+        if let Some(&known) = self.bindings.borrow().get(&ident.id()) {
+            return known;
+        }
+        let found = match cx.in_tree(ident) {
+            Some(n) => result_checks::identifier_binding_with(&n, cx.source, cx.declarations),
+            None => result_checks::identifier_binding(ident, cx.source),
+        };
+        self.bindings.borrow_mut().insert(ident.id(), found);
+        found
+    }
+
+    /// [`Self::value_range`], computed.
+    fn computed_value_range(
+        &self,
+        expr: &Node,
+        at: &Node,
+        cx: &TraceContext,
+        depth: u32,
+    ) -> Option<(i64, i64)> {
         let source = cx.source;
         if let Some(v) = const_eval::try_evaluate_expr(expr, source, &*self.macros.borrow()) {
             return Some((v, v));
@@ -3119,8 +3222,21 @@ impl Str31C {
             "call_expression" => self.call_result_range(&e, at, cx, depth),
             "identifier" => {
                 let name = ast_utils::get_node_text(&e, source);
-                let is_var = guard_dominance::binds_as(&e, source);
-                self.name_range_before(name, &is_var, at, cx, depth)
+                let binding = self.binding(&e, cx);
+                let key = ((name.to_string(), binding), at.id(), depth);
+                if let Some(known) = self.name_ranges.borrow().get(&key) {
+                    return *known;
+                }
+                // `guard_dominance::binds_as`, with each binding resolved
+                // once for the file.
+                let is_var = |n: &Node| {
+                    n.kind() == "identifier"
+                        && ast_utils::get_node_text(n, source) == name
+                        && self.binding(n, cx) == binding
+                };
+                let range = self.name_range_before(name, &is_var, at, cx, depth);
+                self.name_ranges.borrow_mut().insert(key, range);
+                range
             }
             _ => None,
         }
@@ -3463,7 +3579,7 @@ impl Str31C {
         let source = cx.source;
         let writes = |n: &Node| {
             Self::declares(n, is_var)
-                || cx.scope.may_write(
+                || cx.may_write(
                     n,
                     source,
                     name,
@@ -3613,7 +3729,7 @@ impl Str31C {
                     .iter()
                     .filter_map(|field| stmt.child_by_field_name(field))
                     .any(|branch| {
-                        cx.scope.may_write(
+                        cx.may_write(
                             &branch,
                             cx.source,
                             name,
@@ -3651,7 +3767,7 @@ impl Str31C {
         }
         let condition = if_statement.child_by_field_name("condition")?;
         if Self::declares(&condition, is_var)
-            || cx.scope.may_write(
+            || cx.may_write(
                 &condition,
                 cx.source,
                 name,
@@ -3794,7 +3910,7 @@ impl Str31C {
         };
         if parts
             .iter()
-            .any(|p| cx.scope.may_write(p, source, name, &other, scan))
+            .any(|p| cx.may_write(p, source, name, &other, scan))
         {
             return None;
         }
@@ -3809,7 +3925,7 @@ impl Str31C {
                 let binds = guard_dominance::binds_as(id, source);
                 if parts
                     .iter()
-                    .any(|p| cx.scope.may_write(p, source, id_name, &binds, scan))
+                    .any(|p| cx.may_write(p, source, id_name, &binds, scan))
                 {
                     return None;
                 }
@@ -3821,7 +3937,7 @@ impl Str31C {
         // The value on entry: a `for` initializer's, else the one before.
         let entry = match loop_node
             .child_by_field_name("initializer")
-            .filter(|i| cx.scope.may_write(i, source, name, is_var, scan))
+            .filter(|i| cx.may_write(i, source, name, is_var, scan))
         {
             Some(init) => {
                 let init = Self::unwrap_parens(init);

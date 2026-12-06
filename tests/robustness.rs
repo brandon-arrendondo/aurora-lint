@@ -1969,12 +1969,15 @@ fn time_series(
 /// times its reading of each macro, functions of `sizeof`-sized array
 /// chains under MEM05-C time its reading of each array size, and one long
 /// condition beside an alias under MEM30-C times its reading of each
-/// identifier for a macro that may step the alias, and calls of an alias of
+/// identifier for a macro that may step the alias, calls of an alias of
 /// `system` after many `#ifdef` arms that each undefine it and define a
 /// mock under ENV33-C time that rule's reading of whether the file defines
-/// the callee itself, and of whether the callee is an object, and calls
+/// the callee itself, and of whether the callee is an object, calls
 /// between many `#ifdef` arms that each define an alias of `system` time
-/// its reading of which of the alias's definitions are in force at a call.
+/// its reading of which of the alias's definitions are in force at a call,
+/// and one function of guards against a name it never declares under
+/// STR31-C times that rule's tracing of a terminator store's index through
+/// the guards.
 /// Each series' time must grow no faster than [`SIZE_SERIES_MAX_SLOPE`]
 /// over its sizes, so a step that rescans the whole file per item fails
 /// here rather than as a watchdog hang on a large real file. Every series'
@@ -1984,7 +1987,7 @@ fn time_series(
 #[ignore = "size series: run in release with --ignored (CI robustness job)"]
 fn generated_size_series_scale_near_linearly() {
     let _runner = timed();
-    let series: [Series; 13] = [
+    let series: [Series; 14] = [
         (
             "one_line_functions",
             Some("MSC04-C"),
@@ -2058,6 +2061,12 @@ fn generated_size_series_scale_near_linearly() {
             alias_defined_in_arms_between_calls,
             500,
         ),
+        (
+            "guards_against_an_unresolved_name",
+            Some("STR31-C"),
+            guards_against_an_unresolved_name,
+            128,
+        ),
     ];
     assert_series_near_linear(&series);
 }
@@ -2111,6 +2120,25 @@ fn alias_defined_in_arms_between_calls(n: usize) -> Vec<u8> {
             "#ifdef A{k}\n#define run system\n#endif\nvoid call_{k}(void) {{ run(getenv(\"CMD\")); }}\n"
         ));
     }
+    out.into_bytes()
+}
+
+/// One function that tests a status `n` times against a name the file
+/// never declares (`if (ret == STATUS) return 1;`, a macro defined in a
+/// header the scan does not see), then stores a terminator at the index the
+/// status gives. STR31-C traces the index's range through every guard, and
+/// each guard names the other name, whose range is traced through every
+/// guard in turn: unremembered, the trace was exponential in the guards.
+fn guards_against_an_unresolved_name(n: usize) -> Vec<u8> {
+    let mut out = String::from(
+        "int next(char *, int);\nint f(void) {\n    char buf[64];\n    int ret, len;\n    ret = next(buf, 0);\n",
+    );
+    for k in 0..n {
+        out.push_str(&format!("    if (ret == STATUS) return {};\n", k + 1));
+    }
+    out.push_str(
+        "    if (ret <= 0) return -1;\n    len = ret;\n    buf[len] = '\\0';\n    return next(buf, len);\n}\n",
+    );
     out.into_bytes()
 }
 
