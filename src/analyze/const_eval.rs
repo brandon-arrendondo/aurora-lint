@@ -5775,6 +5775,330 @@ fn get_operator_text(node: &Node, source: &str) -> String {
     String::new()
 }
 
+/// A macro's replacement list under its outer parentheses and its casts to
+/// a type named by words: `'\0'` in `((char)'\0')`, `0` in `(unsigned
+/// char)0`. A comment in it is dropped.
+pub fn strip_replacement_parens_and_casts(body: &str) -> String {
+    let mut text = body.to_string();
+    if let Some(at) = text.find("//") {
+        text.truncate(at);
+    }
+    while let (Some(open), Some(close)) = (text.find("/*"), text.find("*/")) {
+        if close < open {
+            break;
+        }
+        text.replace_range(open..close + 2, " ");
+    }
+    let mut text = text.trim();
+    while let Some(inner) = text.strip_prefix('(') {
+        let mut depth = 1usize;
+        let Some(close) = inner.char_indices().find_map(|(at, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at)
+        }) else {
+            break;
+        };
+        let (within, rest) = (inner[..close].trim(), inner[close + 1..].trim());
+        if rest.is_empty() {
+            text = within;
+        } else if is_type_words(within) {
+            text = rest;
+        } else {
+            break;
+        }
+    }
+    text.to_string()
+}
+
+/// Whether `text` names a type by words alone, as a cast does: `char`,
+/// `unsigned char`, `uint8_t`.
+fn is_type_words(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .split_whitespace()
+            .all(|word| is_c_identifier(word) && !word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The value of a character constant with any encoding prefix (`'\0'`,
+/// `L'x'`, `u8'a'`).
+pub fn char_literal_value(text: &str) -> Option<i64> {
+    let text = text.strip_prefix("u8").unwrap_or(text);
+    parse_char_literal(text).map(i64::from)
+}
+
+/// The replacement lists of the object-like macros `source` defines, every
+/// `#if` arm's included, as written; a function-like definition of the name
+/// is `None`. What no build compiles does not count, and what a build may
+/// replace is not known:
+/// - a definition in an `#if 0` group (up to its `#elif`, `#else` or
+///   `#endif`) is left out;
+/// - an `#undef` outside every conditional group retires the definitions
+///   before it, so `#define N 'x'` / `#undef N` / `#define N '\0'` is only
+///   `'\0'`;
+/// - an `#undef` inside one adds `None`, since the definitions before it
+///   hold in the builds that skip it and those after it in the rest.
+pub fn raw_object_macro_bodies(source: &str) -> HashMap<String, Vec<Option<String>>> {
+    let events = ObjectMacroEvents::of(source);
+    events
+        .events
+        .keys()
+        .filter_map(|name| Some((name.clone(), events.bodies_before(name, usize::MAX)?)))
+        .collect()
+}
+
+/// One `#define` or `#undef` of an object-like macro name, at a byte offset
+/// of the file, inside some conditional group or outside every one.
+#[derive(Debug, Clone)]
+struct MacroEvent {
+    at: usize,
+    conditional: bool,
+    /// The replacement list a `#define` gives (`None` for a function-like
+    /// one), or `None` here for an `#undef`.
+    define: Option<Option<String>>,
+}
+
+/// The `#define`s and `#undef`s of each name of one file, in order, read as
+/// [`raw_object_macro_bodies`] reads them, so the definitions in force at
+/// any point of the file can be told apart from those after it.
+#[derive(Debug, Default, Clone)]
+pub struct ObjectMacroEvents {
+    events: HashMap<String, Vec<MacroEvent>>,
+}
+
+impl ObjectMacroEvents {
+    /// The events of `source`'s own lines.
+    pub fn of(source: &str) -> Self {
+        let mut events: HashMap<String, Vec<MacroEvent>> = HashMap::new();
+        // One entry per open conditional group: whether the arm being read
+        // is one no build compiles (`#if 0`).
+        let mut groups: Vec<bool> = Vec::new();
+        let mut offset = 0;
+        for raw in source.split_inclusive('\n') {
+            let at = offset;
+            offset += raw.len();
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let Some(directive) = line.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let directive = directive.trim_start();
+            let keyword_end = directive
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(directive.len());
+            let (keyword, rest) = directive.split_at(keyword_end);
+            match keyword {
+                "if" => groups.push(is_literal_zero_condition(rest)),
+                "ifdef" | "ifndef" => groups.push(false),
+                "elif" | "elifdef" | "elifndef" | "else" => {
+                    if let Some(dead) = groups.last_mut() {
+                        *dead = false;
+                    }
+                }
+                "endif" => {
+                    groups.pop();
+                }
+                _ if groups.iter().any(|&dead| dead) => {}
+                "undef" => {
+                    let name: String = rest
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    events.entry(name).or_default().push(MacroEvent {
+                        at,
+                        conditional: !groups.is_empty(),
+                        define: None,
+                    });
+                }
+                "define" => {
+                    let Some(captures) =
+                        crate::utility::cert_c::ast_utils::define_line_re().captures(line)
+                    else {
+                        continue;
+                    };
+                    let (Some(name), Some(rest)) = (captures.get(1), captures.get(2)) else {
+                        continue;
+                    };
+                    let rest = rest.as_str();
+                    let body = (!rest.starts_with('(')).then(|| rest.trim().to_string());
+                    events
+                        .entry(name.as_str().to_string())
+                        .or_default()
+                        .push(MacroEvent {
+                            at,
+                            conditional: !groups.is_empty(),
+                            define: Some(body),
+                        });
+                }
+                _ => {}
+            }
+        }
+        Self { events }
+    }
+
+    /// The replacement lists `name` may have at the byte offset `at`, by
+    /// the directives before it, read as [`raw_object_macro_bodies`] reads
+    /// them all: `None` when none before it defines the name, or an
+    /// `#undef` outside every conditional group retired them.
+    pub fn bodies_before(&self, name: &str, at: usize) -> Option<Vec<Option<String>>> {
+        let mut bodies: Option<Vec<Option<String>>> = None;
+        for event in self.events.get(name)?.iter().take_while(|e| e.at < at) {
+            match &event.define {
+                None if !event.conditional => bodies = None,
+                None => {
+                    let list = bodies.get_or_insert_with(Vec::new);
+                    if !list.contains(&None) {
+                        list.push(None);
+                    }
+                }
+                Some(body) => {
+                    let list = bodies.get_or_insert_with(Vec::new);
+                    if !list.contains(body) {
+                        list.push(body.clone());
+                    }
+                }
+            }
+        }
+        bodies
+    }
+}
+
+/// Whether an `#if` condition is the literal `0`, under parentheses and
+/// with any comment after it: the group no build compiles.
+fn is_literal_zero_condition(condition: &str) -> bool {
+    let condition = condition
+        .split("//")
+        .next()
+        .unwrap_or("")
+        .split("/*")
+        .next()
+        .unwrap_or("");
+    condition
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim()
+        == "0"
+}
+
+/// One definition of an object-like macro, as
+/// [`collect_char_macro_constants`] reads it: under its parentheses and
+/// casts, a character constant or an integer literal with its value, a name
+/// it stands for (`#define EOS_ALIAS EOS`), or anything else.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum CharMacroBody {
+    /// A character constant or an integer literal, with its value.
+    Value(i64),
+    /// Another name, which a definition elsewhere may give a value.
+    Alias(String),
+    /// Anything else: an expression, a call, a function-like definition.
+    Other,
+}
+
+/// What the project's files define one name as
+/// ([`collect_char_macro_constants`], [`merge_char_macro_constants`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CharMacro {
+    /// Every definition the files that define the name give it, each `#if`
+    /// arm's included, the same in every such file.
+    Defined(Vec<CharMacroBody>),
+    /// Two files define the name differently (an unrelated program in the
+    /// tree reusing `EOS`): which one a file sees is not known.
+    Conflict,
+}
+
+/// The object-like macros `source` defines as a character constant or an
+/// integer literal, under parentheses and casts (`#define EOS '\0'`,
+/// `#define NUL ((char)0)`), or as another name, with every definition the
+/// file gives each, `#if` arms included, in order and once each. A name no
+/// definition gives a value or another name is left out. Aliases are kept as
+/// names, not settled here: the name an alias stands for may be defined in
+/// another file. A project table: the constants [`collect_macro_constants`]
+/// reads leave out character constants and casts.
+pub fn collect_char_macro_constants(source: &str) -> HashMap<String, CharMacro> {
+    raw_object_macro_bodies(source)
+        .into_iter()
+        .filter_map(|(name, definitions)| {
+            let mut bodies: Vec<CharMacroBody> = definitions
+                .into_iter()
+                .map(|body| {
+                    let Some(body) = body else {
+                        return CharMacroBody::Other;
+                    };
+                    let text = strip_replacement_parens_and_casts(&body);
+                    match char_literal_value(&text).or_else(|| parse_integer_literal(&text)) {
+                        Some(value) => CharMacroBody::Value(value),
+                        None if is_c_identifier(&text) && text != name => {
+                            CharMacroBody::Alias(text)
+                        }
+                        None => CharMacroBody::Other,
+                    }
+                })
+                .collect();
+            bodies.sort();
+            bodies.dedup();
+            bodies
+                .iter()
+                .any(|body| *body != CharMacroBody::Other)
+                .then_some((name, CharMacro::Defined(bodies)))
+        })
+        .collect()
+}
+
+/// [`collect_char_macro_constants`] for the file at `root`, with the
+/// enumerators it gives a character constant or an integer literal
+/// (`enum { END = 'q' };`), which a header's constants do not hold either.
+pub fn collect_char_constants(root: &Node, source: &str) -> HashMap<String, CharMacro> {
+    let mut found = collect_char_macro_constants(source);
+    let mut enumerators: HashMap<String, CharMacro> = HashMap::new();
+    for enumerator in lang_parsing_substrate::query::find_descendants_of_kind(*root, "enumerator") {
+        let (Some(name), Some(value)) = (
+            enumerator.child_by_field_name("name"),
+            enumerator.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        let text =
+            strip_replacement_parens_and_casts(value.utf8_text(source.as_bytes()).unwrap_or(""));
+        let Some(value) = char_literal_value(&text).or_else(|| parse_integer_literal(&text)) else {
+            continue;
+        };
+        merge_char_macro_constants(
+            &mut enumerators,
+            HashMap::from([(
+                name.utf8_text(source.as_bytes()).unwrap_or("").to_string(),
+                CharMacro::Defined(vec![CharMacroBody::Value(value)]),
+            )]),
+        );
+    }
+    merge_char_macro_constants(&mut found, enumerators);
+    found
+}
+
+/// Fold one file's [`collect_char_macro_constants`] into the project's: a
+/// name two files define differently is a [`CharMacro::Conflict`].
+pub fn merge_char_macro_constants(
+    into: &mut HashMap<String, CharMacro>,
+    from: HashMap<String, CharMacro>,
+) {
+    for (name, value) in from {
+        into.entry(name)
+            .and_modify(|known| {
+                if *known != value {
+                    *known = CharMacro::Conflict;
+                }
+            })
+            .or_insert(value);
+    }
+}
+
 /// Parse a C char literal like `' '`, `'a'`, `'\n'`, `'\0'`, `'\x41'` into its integer value.
 fn parse_char_literal(text: &str) -> Option<u8> {
     // Expect surrounding single quotes, possibly with L/u/U prefix

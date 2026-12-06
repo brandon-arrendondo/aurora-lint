@@ -64,6 +64,8 @@ struct FilePrescanResult {
     storage_classes: HashMap<String, Option<&'static str>>,
     /// See `ProjectContext::config_dependent_constants`.
     config_dependent_constants: HashSet<String>,
+    /// See `ProjectContext::char_macro_constants`.
+    char_macro_constants: HashMap<String, const_eval::CharMacro>,
     /// Function-like `#define`s in this file the collector skipped or had
     /// to arbitrate, and the line of the definition it kept per name — the
     /// raw material for `--report-macro-gaps`.
@@ -246,6 +248,7 @@ impl FilePrescanResult {
             conditional_macro_names: HashSet::new(),
             storage_classes: HashMap::new(),
             config_dependent_constants: HashSet::new(),
+            char_macro_constants: HashMap::new(),
             macro_definition_audit: Default::default(),
             restrict_params: HashMap::new(),
             display_path: String::new(),
@@ -446,6 +449,7 @@ fn process_file(
         );
         result.config_dependent_constants =
             const_eval::config_dependent_constant_names(&root, &source);
+        result.char_macro_constants = const_eval::collect_char_constants(&root, &source);
         result.macro_definition_audit =
             crate::analyze::macro_gaps::audit_definitions(&source, &file_path.to_string_lossy());
         result.restrict_params = ast_utils::restrict_parameter_indices(&root, &source);
@@ -962,6 +966,7 @@ fn prescan_file_list(
     > = HashMap::new();
     let mut conditional_macro_names: HashSet<String> = HashSet::new();
     let mut config_dependent_constants: HashSet<String> = HashSet::new();
+    let mut char_macro_constants: HashMap<String, const_eval::CharMacro> = HashMap::new();
     // Which file's definition `function_macros` holds per name, so a later
     // file defining the same name differently is recorded as a conflict
     // rather than silently losing.
@@ -1340,6 +1345,7 @@ fn prescan_file_list(
         );
         conditional_macro_names.extend(r.conditional_macro_names);
         config_dependent_constants.extend(r.config_dependent_constants);
+        const_eval::merge_char_macro_constants(&mut char_macro_constants, r.char_macro_constants);
         for (name, indices) in r.restrict_params {
             restrict_params.entry(name).or_insert(indices);
         }
@@ -2037,6 +2043,7 @@ fn prescan_file_list(
         macros_defined_outside_project: Arc::default(),
         conditional_macro_names: Arc::new(conditional_macro_names),
         config_dependent_constants: Arc::new(config_dependent_constants),
+        char_macro_constants: Arc::new(char_macro_constants),
         abort_check_macros,
         struct_field_types: Arc::new(struct_field_types),
         struct_field_shapes: Arc::new(struct_field_shapes),
@@ -9649,6 +9656,10 @@ fn harvest_header_macros(
     Arc::make_mut(&mut context.conditional_macro_names).extend(header_conditional);
     Arc::make_mut(&mut context.config_dependent_constants)
         .extend(const_eval::config_dependent_constant_names(root, hsource));
+    const_eval::merge_char_macro_constants(
+        Arc::make_mut(&mut context.char_macro_constants),
+        const_eval::collect_char_constants(root, hsource),
+    );
 }
 
 /// Which `#define`d names come only from headers outside every project root

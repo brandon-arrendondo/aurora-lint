@@ -1385,6 +1385,13 @@ pub struct ProjectContext {
     /// out (D8).
     #[serde(default)]
     pub config_dependent_constants: Arc<HashSet<String>>,
+    /// The object-like macros every scanned file and header defines as a
+    /// character constant (`#define EOS '\0'`), an integer literal or another
+    /// name, with each definition, or a conflict where two files define a
+    /// name differently
+    /// ([`crate::analyze::const_eval::collect_char_macro_constants`]).
+    #[serde(default)]
+    pub char_macro_constants: Arc<HashMap<String, crate::analyze::const_eval::CharMacro>>,
     /// `macro name -> index of the parameter it checks`, for the assert-style
     /// macros no configuration compiles out (valkey's `serverAssert`), per
     /// [`crate::analyze::check_macros::abort_check_macros`], under each
@@ -2226,7 +2233,7 @@ pub const BUILT_UNDER_IMPLICIT: &[(&str, &str)] = &[
 /// to a serialized field of [`ProjectContext`] (or of a type it holds), or to
 /// what such a field means: the cache header carries it, so an old cache is
 /// refused instead of misread.
-const PRESCAN_CACHE_FORMAT: u32 = 133;
+const PRESCAN_CACHE_FORMAT: u32 = 135;
 
 /// The header a prescan cache file starts with: a magic, the layout version
 /// and the aurora-lint version that wrote it.

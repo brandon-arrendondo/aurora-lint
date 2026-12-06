@@ -175,6 +175,15 @@ pub struct VarInfo {
     /// states it passes through unchanged, copied only when a write changes
     /// it.
     pub members_written: Option<Arc<Vec<u32>>>,
+    /// The state a string read sees, when the last write was the store
+    /// after a copy loop of a value that may not be zero
+    /// ([`stores_after_a_copy_loop`]): the loop and the store wrote every
+    /// element up to the store, so the variable counts as written for a
+    /// read that takes a count of those elements (`memcmp(d, s, i + 1)`),
+    /// but a reader that stops only at a terminator (`strlen(d)`) runs on
+    /// past the store into elements nothing wrote. `None` once any other
+    /// write reaches the variable, as it may have written a terminator.
+    pub unterminated: Option<InitState>,
 }
 
 impl VarInfo {
@@ -192,6 +201,7 @@ impl VarInfo {
             elements_escaped: false,
             structure: None,
             members_written: None,
+            unterminated: None,
         }
     }
 
@@ -200,6 +210,7 @@ impl VarInfo {
     pub fn initialize(&mut self) {
         self.state = InitState::Initialized;
         self.members_written = None;
+        self.unterminated = None;
     }
 
     /// Whether `member` of this structure is one its writes so far leave
@@ -318,6 +329,22 @@ fn join_member_sets(a: &Option<Arc<Vec<u32>>>, b: &Option<Arc<Vec<u32>>>) -> Opt
     }
 }
 
+/// What a string read sees after two paths join into `state`: on a path
+/// that left the variable unterminated ([`VarInfo::unterminated`]) the
+/// read runs into unwritten elements, so the join keeps that path's state,
+/// joined with the other's when both did. Only an Initialized join holds
+/// one; any other state is reported for every read already.
+fn join_unterminated(a: &VarInfo, b: &VarInfo, state: InitState) -> Option<InitState> {
+    if state != InitState::Initialized {
+        return None;
+    }
+    match (a.unterminated, b.unterminated) {
+        (Some(x), Some(y)) => Some(x.join(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x.join(InitState::Initialized)),
+        (None, None) => None,
+    }
+}
+
 /// State map: variable name -> VarInfo.
 pub type InitStateMap = HashMap<String, VarInfo>;
 
@@ -343,6 +370,7 @@ fn join_states(a: &InitStateMap, b: &InitStateMap) -> InitStateMap {
         entry.elements_written = join_elements(entry, info_b, state);
         entry.elements_escaped |= info_b.elements_escaped;
         entry.members_written = join_members(entry, info_b, state);
+        entry.unterminated = join_unterminated(entry, info_b, state);
         if !same_structure(&entry.structure, &info_b.structure) {
             entry.structure = None;
             entry.members_written = None;
@@ -362,6 +390,7 @@ fn join_var_info(a: &VarInfo, b: &VarInfo) -> VarInfo {
         elements_written: join_elements(a, b, state),
         elements_escaped: a.elements_escaped || b.elements_escaped,
         members_written: join_members(a, b, state),
+        unterminated: join_unterminated(a, b, state),
         structure: a
             .structure
             .clone()
@@ -404,6 +433,7 @@ fn join_with_goto(normal_path: &InitStateMap, goto_path: &InitStateMap) -> InitS
                 let mut merged = ia.clone();
                 merged.state = ia.state.join(ib.state);
                 merged.members_written = join_members(ia, ib, merged.state);
+                merged.unterminated = join_unterminated(ia, ib, merged.state);
                 result.insert(var.clone(), merged);
             }
             (Some(ia), None) => {
@@ -412,6 +442,7 @@ fn join_with_goto(normal_path: &InitStateMap, goto_path: &InitStateMap) -> InitS
                 merged.state = ia.state.join(InitState::Uninitialized);
                 if merged.state != InitState::Initialized {
                     merged.members_written = None;
+                    merged.unterminated = None;
                 }
                 result.insert(var.clone(), merged);
             }
@@ -772,6 +803,15 @@ pub struct InitAnalysisConfig {
     /// What the transfer reads again each time a read replays its block,
     /// kept the first time it is read.
     pub memo: TransferMemo,
+    /// The object-like macros the project's files and headers define as a
+    /// character constant, an integer literal or another name, with each
+    /// definition, or a conflict where two files define a name differently
+    /// ([`crate::analyze::context::ProjectContext::char_macro_constants`]).
+    pub char_macro_constants: Arc<HashMap<String, crate::analyze::const_eval::CharMacro>>,
+    /// The file's own `#define`s and `#undef`s, in order
+    /// ([`const_eval::ObjectMacroEvents`]), read the first time a name
+    /// needs them.
+    pub file_macro_bodies: std::cell::OnceCell<const_eval::ObjectMacroEvents>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1935,6 +1975,7 @@ fn apply_identifier_assignment_state(
     info.elements_written = None;
     info.elements_escaped = false;
     info.members_written = None;
+    info.unterminated = None;
     if let Some(array_alloc) = array_decay {
         // Array-to-pointer decay: ptr = uninit_array
         // The pointer now points to uninitialized content.
@@ -1967,7 +2008,8 @@ fn apply_lvalue_assignment_state(
 ) {
     // `d[i] = '\0'` right after a loop that wrote `d[i]` for every `i`
     // from 0 up to where it stopped: every element up to and including
-    // the store is written, whether the loop ran or not.
+    // the store is written, whether the loop ran or not. A store of a value
+    // that may not be zero leaves no terminator a string read stops at.
     if info.is_array
         && matches!(
             info.state,
@@ -1975,9 +2017,19 @@ fn apply_lvalue_assignment_state(
         )
         && stores_after_a_copy_loop(left, source, config)
     {
+        let terminated = left
+            .parent()
+            .and_then(|a| a.child_by_field_name("right"))
+            .is_some_and(|value| {
+                may_be_zero_value(value, source, config)
+                    || stores_the_element_the_loop_stopped_on(left, &value, source)
+            });
+        info.unterminated = (!terminated).then_some(info.state);
         info.state = InitState::Initialized;
         return;
     }
+    // Any other write may store the terminator.
+    info.unterminated = None;
     match info.state {
         InitState::MallocUninitialized
             // Field writes (ptr->field = val) don't fully initialize
@@ -2127,7 +2179,7 @@ pub fn member_write_target(left: &Node, source: &str) -> Option<(String, String)
             "parenthesized_expression" => node = node.named_child(0)?,
             "subscript_expression" => node = node.child_by_field_name("argument")?,
             "field_expression" => {
-                let argument = strip_parentheses(node.child_by_field_name("argument")?);
+                let argument = strip_parens(node.child_by_field_name("argument")?);
                 if argument.kind() == "identifier" {
                     let operator = node.child_by_field_name("operator")?;
                     if text(&operator) != "." {
@@ -2141,17 +2193,6 @@ pub fn member_write_target(left: &Node, source: &str) -> Option<(String, String)
             _ => return None,
         }
     }
-}
-
-/// `node` with any parentheses around it removed.
-fn strip_parentheses(mut node: Node) -> Node {
-    while node.kind() == "parenthesized_expression" {
-        match node.named_child(0) {
-            Some(inner) => node = inner,
-            None => break,
-        }
-    }
-    node
 }
 
 /// The variables and member paths an lvalue may store through when it
@@ -2992,8 +3033,9 @@ fn read_structures_in_reach<'l>(
     }
 }
 
-/// The identifier a typedef declarator names, through pointer, array,
-/// function and parenthesized declarators.
+/// The identifier a declarator names (a variable's, a member's, a
+/// parameter's or a typedef's), through pointer, array, function and
+/// parenthesized declarators.
 fn declarator_name(declarator: &Node, source: &str) -> String {
     let mut node = *declarator;
     loop {
@@ -3012,13 +3054,365 @@ fn declarator_name(declarator: &Node, source: &str) -> String {
     }
 }
 
+/// What the scan knows of a value a store after a copy loop writes:
+/// whether it is zero, the terminator a string reader stops at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zeroness {
+    Zero,
+    /// Some build stores another value (ADR-0010 Decision 1).
+    NonZero,
+    /// A value the scan cannot see: a name nothing in reach defines, a macro
+    /// two unrelated files define differently, a chain too long to follow.
+    /// Not knowing the value is no proof the terminator is missing, so it
+    /// accuses nothing.
+    Unknown,
+}
+
+impl Zeroness {
+    /// The value of a name with several definitions, each `#if` arm's
+    /// included: zero only when every definition is, and another value as
+    /// soon as one definition is (ADR-0010 Decision 1).
+    fn all(values: impl IntoIterator<Item = Zeroness>) -> Zeroness {
+        let mut all = Zeroness::Zero;
+        for value in values {
+            match value {
+                Zeroness::NonZero => return Zeroness::NonZero,
+                Zeroness::Unknown => all = Zeroness::Unknown,
+                Zeroness::Zero => {}
+            }
+        }
+        all
+    }
+}
+
+/// Whether `value` may be the terminator a string reader stops at: a
+/// constant worth zero, resolved by value, not spelling (ADR-0006) -- a
+/// literal (`'\0'`, `'\x00'`, `0`, `0UL`), an expression of constants
+/// (`1 - 1`, `(char)0`), `false`, or a name worth zero ([`name_zeroness`])
+/// -- or a value the scan cannot see ([`Zeroness::Unknown`]). Only a value
+/// known to be another one, in some build, leaves no terminator.
+fn may_be_zero_value(value: Node, source: &str, config: &InitAnalysisConfig) -> bool {
+    value_zeroness(value, source, config, 0) != Zeroness::NonZero
+}
+
+/// The most names [`may_be_zero_value`] follows from one value to another.
+const ZERO_NAME_DEPTH: usize = 8;
+
+/// [`may_be_zero_value`], `depth` names into the value.
+fn value_zeroness(
+    value: Node,
+    source: &str,
+    config: &InitAnalysisConfig,
+    depth: usize,
+) -> Zeroness {
+    let mut value = strip_parens(value);
+    while value.kind() == "cast_expression" {
+        match value.child_by_field_name("value") {
+            Some(inner) => value = strip_parens(inner),
+            None => return Zeroness::Unknown,
+        }
+    }
+    let text = value.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match value.kind() {
+        "identifier" => name_zeroness(&value, text, source, config, depth),
+        // The parser's own node for `NULL` (and `nullptr`): a macro all the
+        // same, which a file may define.
+        "null" => macro_or_constant_zeroness(text, value.start_byte(), source, config, depth),
+        "false" => Zeroness::Zero,
+        "true" => Zeroness::NonZero,
+        "char_literal" => {
+            if is_zero_char_literal(text) {
+                Zeroness::Zero
+            } else {
+                Zeroness::NonZero
+            }
+        }
+        _ => match const_eval::try_evaluate_expr(&value, source, &config.file_scope_constants) {
+            Some(0) => Zeroness::Zero,
+            _ => Zeroness::NonZero,
+        },
+    }
+}
+
+/// What the name `name` at `ident` is worth, by what it refers to
+/// (ADR-0006):
+/// - an object declared in the function is zero when it is `const`, or
+///   nothing in the function writes it or takes its address, and its
+///   initializer is zero (`const char nul = '\0';`, `char z = 0;`); any
+///   other holds a value the function gives it, so a local that shadows a
+///   zero enumerator or macro holds its own value;
+/// - any other name is what it is as a macro or a constant
+///   ([`macro_or_constant_zeroness`]).
+fn name_zeroness(
+    ident: &Node,
+    name: &str,
+    source: &str,
+    config: &InitAnalysisConfig,
+    depth: usize,
+) -> Zeroness {
+    if depth >= ZERO_NAME_DEPTH {
+        return Zeroness::Unknown;
+    }
+    if let Some((declaration, declarator)) =
+        crate::utility::cert_c::ast_utils::resolve_identifier_declarator(ident, name, source)
+    {
+        let mut scope = declaration.parent();
+        while let Some(s) = scope.filter(|s| s.kind() != "function_definition") {
+            scope = s.parent();
+        }
+        if let Some(function) = scope.filter(|_| declaration.kind() != "enumerator") {
+            let qualified = |qualifier: &str| {
+                let mut cursor = declaration.walk();
+                let found = declaration.children(&mut cursor).any(|c| {
+                    c.kind() == "type_qualifier"
+                        && c.utf8_text(source.as_bytes()).ok() == Some(qualifier)
+                });
+                found
+            };
+            let initializer = if declarator.kind() == "init_declarator" {
+                Some(declarator)
+            } else {
+                declarator
+                    .parent()
+                    .filter(|p| p.kind() == "init_declarator")
+            };
+            // A local is named only in the block that declares it.
+            let block = declaration.parent().unwrap_or(function);
+            let fixed = declaration.kind() == "declaration"
+                && !qualified("volatile")
+                && (qualified("const")
+                    || !written_after_declaration(&block, &declaration, name, source, ident));
+            let zero_initialized = initializer
+                .and_then(|d| d.child_by_field_name("value"))
+                .is_some_and(|v| value_zeroness(v, source, config, depth + 1) == Zeroness::Zero);
+            return if fixed && zero_initialized {
+                Zeroness::Zero
+            } else {
+                Zeroness::NonZero
+            };
+        }
+    }
+    macro_or_constant_zeroness(name, ident.start_byte(), source, config, depth)
+}
+
+/// Whether the block `block`, the scope of the local `name` that
+/// `declaration` declares, may write it anywhere but in its initializer:
+/// an occurrence of the name bound to that declaration (ADR-0006) on the
+/// left of an assignment, stepped (`z++`), with its address taken (`&z`),
+/// or handed to a call that is not to a declared function, which may be a
+/// macro that assigns it. Only a write that may come before `at` counts:
+/// one before it, or one in a loop around it; and none in the operand of
+/// `sizeof`, which is not evaluated.
+fn written_after_declaration(
+    function: &Node,
+    declaration: &Node,
+    name: &str,
+    source: &str,
+    at: &Node,
+) -> bool {
+    use crate::utility::cert_c::ast_utils::resolve_identifier_declarator;
+    // A write after `at` reaches it only around a loop holding both.
+    let reaches = |write: &Node| {
+        write.start_byte() < at.start_byte()
+            || crate::utility::cert_c::ast_utils::ancestors(at)
+                .take_while(|a| a.id() != function.id())
+                .any(|a| {
+                    matches!(
+                        a.kind(),
+                        "for_statement" | "while_statement" | "do_statement"
+                    ) && a.start_byte() <= write.start_byte()
+                        && write.end_byte() <= a.end_byte()
+                })
+    };
+    let mut stack = vec![*function];
+    while let Some(node) = stack.pop() {
+        // An operand of `sizeof` or `_Alignof` is not evaluated.
+        if matches!(node.kind(), "sizeof_expression" | "alignof_expression") {
+            continue;
+        }
+        if node.kind() == "identifier"
+            && node.utf8_text(source.as_bytes()).ok() == Some(name)
+            && !(node.start_byte() >= declaration.start_byte()
+                && node.end_byte() <= declaration.end_byte())
+        {
+            let mut operand = node;
+            let mut parent = node.parent();
+            while let Some(p) = parent.filter(|p| p.kind() == "parenthesized_expression") {
+                operand = p;
+                parent = p.parent();
+            }
+            let writes = parent.is_some_and(|p| match p.kind() {
+                "assignment_expression" => p
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.id() == operand.id()),
+                "update_expression" => true,
+                "pointer_expression" => p
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "&"),
+                // A function is handed the value; a macro (`SET(z)`) may
+                // assign the name it is given.
+                "argument_list" => !p
+                    .parent()
+                    .is_some_and(|call| calls_a_declared_function(&call, source)),
+                _ => false,
+            });
+            if writes
+                && reaches(&node)
+                && resolve_identifier_declarator(&node, name, source)
+                    .is_none_or(|(d, _)| d.id() == declaration.id())
+            {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether `call` calls a function the file declares (`void use(char c);`),
+/// resolved by declaration (ADR-0006), and no function-like macro of the
+/// file shares its name: what it is handed is a value it cannot change.
+fn calls_a_declared_function(call: &Node, source: &str) -> bool {
+    use crate::utility::cert_c::ast_utils::{define_line_re, resolve_identifier_declarator};
+    let Some(function) = call
+        .child_by_field_name("function")
+        .filter(|f| call.kind() == "call_expression" && f.kind() == "identifier")
+    else {
+        return false;
+    };
+    let name = function.utf8_text(source.as_bytes()).unwrap_or("");
+    let declared = resolve_identifier_declarator(&function, name, source)
+        .is_some_and(|(_, declarator)| declarator.kind() == "function_declarator");
+    declared
+        && !define_line_re().captures_iter(source).any(|c| {
+            c.get(1).is_some_and(|n| n.as_str() == name)
+                && c.get(2).is_some_and(|rest| rest.as_str().starts_with('('))
+        })
+}
+
+/// What `name`, used at the byte offset `at`, is worth as a macro or a
+/// constant:
+/// - a macro the file defines before `at`, what every definition of it in
+///   force there is, each `#if` arm's included ([`macro_body_zeroness`]);
+///   a definition after `at` is not the one the use expands;
+/// - a name the project's files define as a character constant, an integer
+///   literal or another name, what each definition is
+///   ([`ProjectContext::char_macro_constants`](crate::analyze::context::ProjectContext::char_macro_constants)),
+///   an `#ifndef` default and an alias into another header included; a
+///   name two files define differently is not known;
+/// - `NULL`, which no file in reach defines, a null pointer constant;
+/// - a constant the file's constants know (an enumerator, a file-scope
+///   constant, a project macro or global), its value, unless some
+///   configuration changes it;
+/// - a name nothing in reach defines (a macro of a header the scan does not
+///   read), not known.
+fn macro_or_constant_zeroness(
+    name: &str,
+    at: usize,
+    source: &str,
+    config: &InitAnalysisConfig,
+    depth: usize,
+) -> Zeroness {
+    if depth >= ZERO_NAME_DEPTH {
+        return Zeroness::Unknown;
+    }
+    let file = config
+        .file_macro_bodies
+        .get_or_init(|| const_eval::ObjectMacroEvents::of(source));
+    if let Some(bodies) = file.bodies_before(name, at) {
+        return Zeroness::all(bodies.iter().map(|body| match body.as_deref() {
+            Some(body) => macro_body_zeroness(body, at, source, config, depth + 1),
+            None => Zeroness::Unknown,
+        }));
+    }
+    match config.char_macro_constants.get(name) {
+        Some(const_eval::CharMacro::Defined(bodies)) => {
+            return Zeroness::all(bodies.iter().map(|body| match body {
+                const_eval::CharMacroBody::Value(0) => Zeroness::Zero,
+                const_eval::CharMacroBody::Value(_) => Zeroness::NonZero,
+                const_eval::CharMacroBody::Alias(target) => {
+                    macro_or_constant_zeroness(target, at, source, config, depth + 1)
+                }
+                const_eval::CharMacroBody::Other => Zeroness::Unknown,
+            }));
+        }
+        Some(const_eval::CharMacro::Conflict) => return Zeroness::Unknown,
+        None => {}
+    }
+    // The standard library's `NULL` is a null pointer constant (C11
+    // 7.19p3), zero in every implementation.
+    if name == "NULL" {
+        return Zeroness::Zero;
+    }
+    let constants = &config.file_scope_constants;
+    if constants.withheld_macros.contains(name) {
+        return Zeroness::NonZero;
+    }
+    match const_eval::ConstantLookup::get(constants, name) {
+        Some(0) => Zeroness::Zero,
+        Some(_) => Zeroness::NonZero,
+        None => Zeroness::Unknown,
+    }
+}
+
+/// What a macro's replacement list `body` is worth: under its parentheses
+/// and casts (`((char)0)`), a character constant, an integer constant
+/// expression, or a name ([`macro_or_constant_zeroness`]); anything else
+/// (a call, a variable) is not known.
+fn macro_body_zeroness(
+    body: &str,
+    at: usize,
+    source: &str,
+    config: &InitAnalysisConfig,
+    depth: usize,
+) -> Zeroness {
+    let text = const_eval::strip_replacement_parens_and_casts(body);
+    if let Some(value) = const_eval::char_literal_value(&text) {
+        return if value == 0 {
+            Zeroness::Zero
+        } else {
+            Zeroness::NonZero
+        };
+    }
+    if !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return macro_or_constant_zeroness(&text, at, source, config, depth);
+    }
+    match const_eval::try_evaluate_text_public(&text, &const_eval::MacroConstantMap::new()) {
+        Some(0) => Zeroness::Zero,
+        Some(_) => Zeroness::NonZero,
+        None => Zeroness::Unknown,
+    }
+}
+
+/// Whether `text` is a character literal worth zero: `'\0'`, `'\000'`,
+/// `'\x0'`, `L'\0'`.
+fn is_zero_char_literal(text: &str) -> bool {
+    let Some(body) = text
+        .trim_start_matches(['L', 'u', 'U', '8'])
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+    else {
+        return false;
+    };
+    body.strip_prefix("\\x")
+        .or_else(|| body.strip_prefix('\\'))
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c == '0'))
+}
+
 /// Whether the store to `left`, `d[i]`, is the statement right after a
 /// loop that wrote `d[i]` once on every pass while counting `i` up by one
 /// from 0: `for (i = 0; i < n && s[i]; i++) d[i] = s[i]; d[i] = '\0';`, or
 /// the same loop as a `while` whose body ends with the step and an
 /// `i = 0` before it. Every element below `i` was then written, by the
 /// loop, and the store writes element `i`, so the elements up to the
-/// store hold values whether the loop ran or not. The loop body must
+/// store hold values whether the loop ran or not. Whether the store is of
+/// a terminator, a value worth zero ([`may_be_zero_value`]), the caller asks:
+/// only then is the string the loop copied one a reader such as `strlen`
+/// stops in ([`VarInfo::unterminated`]). The loop body must
 /// write `d[i]` unconditionally and hold no `break`, `continue` or `goto`
 /// that could skip it, and nothing else in the loop may write `i`. A store
 /// in a conditional arm of its own, the preprocessor's included, is not
@@ -3110,6 +3504,162 @@ fn stores_after_a_copy_loop(left: &Node, source: &str, config: &InitAnalysisConf
     }
 }
 
+/// Whether `value`, stored by `d[i] = value;` right after a copy loop
+/// ([`stores_after_a_copy_loop`]), is the element the loop's one exit test
+/// reads: `for (i = 0; s[i]; i++) d[i] = s[i]; d[i] = s[i];`, or the test
+/// `s[i] != '\0'`, either spelled `*(s + i)`, or the test `(c = s[i])` with
+/// the store `d[i] = c`. The loop left only when that element was zero, with no
+/// `break` and nothing run between the test and the store, so the store
+/// copies the terminator. A test of more than the element (`i < n &&
+/// s[i]`) may end the loop on another element, which stays reported.
+fn stores_the_element_the_loop_stopped_on(left: &Node, value: &Node, source: &str) -> bool {
+    let text = |n: &Node| -> String {
+        n.utf8_text(source.as_bytes())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect()
+    };
+    let (Some(array), Some(index)) = (
+        left.child_by_field_name("argument"),
+        left.child_by_field_name("index"),
+    ) else {
+        return false;
+    };
+    let Some(statement) = left.parent().and_then(|assignment| assignment.parent()) else {
+        return false;
+    };
+    let mut lp = statement.prev_named_sibling();
+    while let Some(node) = lp.filter(|n| n.kind() == "comment") {
+        lp = node.prev_named_sibling();
+    }
+    let Some(loop_node) = lp.filter(|l| matches!(l.kind(), "for_statement" | "while_statement"))
+    else {
+        return false;
+    };
+    let Some(condition) = loop_node.child_by_field_name("condition").map(strip_parens) else {
+        return false;
+    };
+    let tested = if condition.kind() == "binary_expression"
+        && condition
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "!=")
+    {
+        let (Some(a), Some(b)) = (
+            condition.child_by_field_name("left"),
+            condition.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let is_zero = |n: &Node| {
+            let t = text(&strip_parens(*n));
+            t == "0" || is_zero_char_literal(&t)
+        };
+        if is_zero(&b) {
+            strip_parens(a)
+        } else if is_zero(&a) {
+            strip_parens(b)
+        } else {
+            return false;
+        }
+    } else {
+        condition
+    };
+    let value = strip_parens(*value);
+    // `(c = s[i])` tests the element it copies into `c`: a store of `c`
+    // stores it, while nothing else in the loop writes `c`.
+    let (tested, value) = if tested.kind() == "assignment_expression"
+        && tested
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "=")
+    {
+        let (Some(copy), Some(element)) = (
+            tested.child_by_field_name("left").map(strip_parens),
+            tested.child_by_field_name("right").map(strip_parens),
+        ) else {
+            return false;
+        };
+        if copy.kind() != "identifier"
+            || value.kind() != "identifier"
+            || text(&copy) != text(&value)
+            || writes_of(&loop_node, &text(&copy), source) != 1
+        {
+            return false;
+        }
+        (element, element)
+    } else {
+        (tested, value)
+    };
+    let (Some((tested_array, tested_index)), Some(stored)) = (
+        indexed_element(&tested, source),
+        indexed_element(&value, source),
+    ) else {
+        return false;
+    };
+    tested_index == text(&index)
+        && tested_array != text(&array)
+        && stored == (tested_array, tested_index)
+}
+
+/// The array and index names an element read spells with names only:
+/// `("s", "i")` for `s[i]`, `*(s + i)` and `*(i + s)`, under parentheses.
+fn indexed_element(node: &Node, source: &str) -> Option<(String, String)> {
+    let text = |n: &Node| n.utf8_text(source.as_bytes()).unwrap_or("").to_string();
+    let node = strip_parens(*node);
+    let (array, index) = match node.kind() {
+        "subscript_expression" => (
+            strip_parens(node.child_by_field_name("argument")?),
+            strip_parens(node.child_by_field_name("index")?),
+        ),
+        "pointer_expression" if node.child_by_field_name("operator")?.kind() == "*" => {
+            let sum = strip_parens(node.child_by_field_name("argument")?);
+            if sum.kind() != "binary_expression"
+                || sum.child_by_field_name("operator")?.kind() != "+"
+            {
+                return None;
+            }
+            (
+                strip_parens(sum.child_by_field_name("left")?),
+                strip_parens(sum.child_by_field_name("right")?),
+            )
+        }
+        _ => return None,
+    };
+    (array.kind() == "identifier" && index.kind() == "identifier")
+        .then(|| (text(&array), text(&index)))
+}
+
+/// How many times `node` writes the variable spelled `name`: an assignment
+/// to it, `++`/`--` on it, or its address taken.
+fn writes_of(node: &Node, name: &str, source: &str) -> usize {
+    let mut count = 0;
+    let mut stack = vec![*node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" && n.utf8_text(source.as_bytes()).ok() == Some(name) {
+            let mut operand = n;
+            let mut parent = n.parent();
+            while let Some(p) = parent.filter(|p| p.kind() == "parenthesized_expression") {
+                operand = p;
+                parent = p.parent();
+            }
+            if parent.is_some_and(|p| match p.kind() {
+                "assignment_expression" => p
+                    .child_by_field_name("left")
+                    .is_some_and(|l| l.id() == operand.id()),
+                "update_expression" => true,
+                "pointer_expression" => p
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "&"),
+                _ => false,
+            }) {
+                count += 1;
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    count
+}
+
 /// Whether `node` takes the address of the variable `name` (`&name`).
 fn takes_address_of(node: &Node, name: &str, source: &str) -> bool {
     let text = |n: &Node| {
@@ -3126,7 +3676,7 @@ fn takes_address_of(node: &Node, name: &str, source: &str) -> bool {
                 .as_deref()
                 == Some("&")
             && n.child_by_field_name("argument")
-                .map(strip_parentheses)
+                .map(strip_parens)
                 .is_some_and(|a| a.kind() == "identifier" && text(&a) == name)
         {
             return true;
@@ -4044,6 +4594,7 @@ fn try_process_cross_file_conditional_output_params(
         if let Some(info) = state.get_mut(&var_name) {
             if matches!(info.state, InitState::Uninitialized) {
                 info.state = InitState::MaybeUninitialized;
+                info.unterminated = None;
                 matched = true;
             }
         }

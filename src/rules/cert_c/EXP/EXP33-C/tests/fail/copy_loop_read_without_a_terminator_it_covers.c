@@ -2,7 +2,7 @@
  * Rule: EXP33-C
  * Source: aurora-lint
  * Status: FAIL - a string read of a buffer a copy loop may leave unterminated
- * Expect: count=18
+ * Expect: count=29
  *
  * A copy loop that may run no pass leaves the buffer unwritten. A store
  * after it covers the elements below only when it writes the element the
@@ -22,9 +22,16 @@
  * points at no array the loop fills. Whether the counter is automatic is
  * read from the declaration it resolves to, not from a same-named
  * variable elsewhere in the function. A `goto` into the loop body, or to a
- * label between the reset and the loop, skips the reset.
+ * label between the reset and the loop, skips the reset. A store of a
+ * value that may not be zero at the stop index is no terminator, for any
+ * reader that stops only at one: a macro one build defines as another
+ * character, a local that hides a zero enumerator of the same name, a
+ * local initialized with zero that the function writes again or hands
+ * on by address, or the element the loop read last when the loop could
+ * also stop on its bound.
  */
 
+#include <stdio.h>
 #include <string.h>
 
 size_t no_terminator(const char *src)
@@ -249,5 +256,136 @@ again:;
         i++;
     }
     dst[i] = '\0';
+    return strlen(dst); /* Expect: here */
+}
+
+size_t store_of_a_nonzero_character(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = 'x';
+    return strlen(dst); /* Expect: here */
+}
+
+size_t store_of_a_variable(const char *src, char c)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = c;
+    return strlen(dst); /* Expect: here */
+}
+
+int compare_a_string_without_its_terminator(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = '.';
+    return strcmp(dst, src); /* Expect: here */
+}
+
+void print_a_string_without_its_terminator(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = '.';
+    printf("%s\n", dst); /* Expect: here */
+}
+
+#ifdef DOTTED
+#define END_MARK '.'
+#else
+#define END_MARK '\0'
+#endif
+
+size_t terminator_macro_another_character_in_one_build(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = END_MARK;
+    return strlen(dst); /* Expect: here */
+}
+
+enum { STOP = 0 };
+
+size_t local_hides_a_zero_enumerator(const char *src)
+{
+    char dst[16];
+    size_t i;
+    int STOP = '.';
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = STOP;
+    return strlen(dst); /* Expect: here */
+}
+
+size_t zero_local_written_again(const char *src)
+{
+    char dst[16];
+    size_t i;
+    char end = 0;
+    end = '.';
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = end;
+    return strlen(dst); /* Expect: here */
+}
+
+void set_end(char *end);
+
+size_t zero_local_handed_on_by_address(const char *src)
+{
+    char dst[16];
+    size_t i;
+    char end = 0;
+    set_end(&end);
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = end;
+    return strlen(dst); /* Expect: here */
+}
+
+size_t element_read_last_by_a_loop_with_a_bound(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = src[i];
+    return strlen(dst); /* Expect: here */
+}
+
+size_t element_of_another_array_than_the_loop_tested(const char *src, const char *other)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = other[i];
+    return strlen(dst); /* Expect: here */
+}
+
+#define CLOSING_CHAR '\0'
+#ifdef QUOTED_OUTPUT
+#undef CLOSING_CHAR
+#define CLOSING_CHAR '"'
+#endif
+
+size_t terminator_one_build_redefined_before_its_use(const char *src)
+{
+    char dst[16];
+    size_t i;
+    for (i = 0; i < 15 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = CLOSING_CHAR;
     return strlen(dst); /* Expect: here */
 }

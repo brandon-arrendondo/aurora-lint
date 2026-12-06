@@ -246,6 +246,67 @@ fn a_member_of_a_header_s_structure_is_read_uninitialized_only_where_no_write_co
 }
 
 #[test]
+fn a_copy_loop_terminator_named_by_a_header_macro_is_read_by_its_value() {
+    let header = "#define EOS '\\0'\n\
+                  #define NUL_CHAR ((char)0)\n\
+                  #define ZERO 0\n\
+                  #define EOS_ALIAS EOS\n\
+                  #ifdef DOTS\n#define END '.'\n#else\n#define END '\\0'\n#endif\n\
+                  #define DOT '.'\n\
+                  #define HEOS '\\0'\n\
+                  #define TEOS '\\0'\n\
+                  enum { HENUMZ = 0, HENUMQ = 'q' };\n";
+    let guard = "#ifndef GNUL\n#define GNUL '\\0'\n#endif\n\
+                 #ifdef WIDE\n#define AEOS L'\\0'\n#else\n#define AEOS '\\0'\n#endif\n";
+    let alias = "#define XALIAS HEOS\n";
+    // A program in the same tree that `main.c` never includes.
+    let tool = "#define TEOS '$'\nint tool(void) { return TEOS; }\n";
+    let copy = |store: &str| {
+        format!(
+            "size_t f(const char *s) {{ char d[16]; size_t i; \
+             for (i = 0; i < 15 && s[i]; i++) d[i] = s[i]; d[i] = {store}; return strlen(d); }}\n"
+        )
+    };
+    let stores = [
+        "EOS",
+        "NUL_CHAR",
+        "ZERO",
+        "EOS_ALIAS",
+        "END",
+        "DOT",
+        "GNUL",
+        "AEOS",
+        "XALIAS",
+        "HENUMZ",
+        "HENUMQ",
+        "TEOS",
+    ];
+    let user = format!(
+        "#include <string.h>\n#include \"term.h\"\n#include \"guard.h\"\n#include \"alias.h\"\n{}",
+        stores.iter().map(|store| copy(store)).collect::<String>()
+    );
+    let found = findings_in_main(
+        &[
+            ("term.h", header),
+            ("guard.h", guard),
+            ("alias.h", alias),
+            ("tool.c", tool),
+            ("main.c", &user),
+        ],
+        "EXP33-C",
+    );
+    let lines: Vec<i64> = found.iter().filter_map(|v| v["line"].as_i64()).collect();
+    // Every definition of `EOS`, `NUL_CHAR`, `ZERO`, `EOS_ALIAS`, the
+    // `#ifndef` default `GNUL`, both arms of `AEOS`, `XALIAS` (an alias of
+    // another header's `HEOS`) and the enumerator `HENUMZ` is a zero, the
+    // terminator `strlen` stops at. `END` is a dot in the build that
+    // defines `DOTS`, and `DOT` and `HENUMQ` in every build. `TEOS` is
+    // defined differently by an unrelated program in the tree, so which
+    // value `main.c` sees is not known, and an unknown value accuses nothing.
+    assert_eq!(lines, vec![9, 10, 15], "{found:?}");
+}
+
+#[test]
 fn a_structure_whose_definition_is_out_of_reach_is_tracked_whole() {
     let header = "struct point { int x; int y; };\n";
     let user = "int a(void) { struct point p; p.x = 1; return p.y; }\n";

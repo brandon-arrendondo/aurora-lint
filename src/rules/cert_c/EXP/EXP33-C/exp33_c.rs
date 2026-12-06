@@ -22,6 +22,7 @@ use crate::settings::AnalysisSettings;
 use crate::utility::cert_c::absolute_value::ProjectLibraryMacros;
 use crate::utility::cert_c::ast_utils::{self, get_identifier_from_declarator, get_node_text};
 use crate::utility::cert_c::constant_expression::ProjectTables;
+use crate::utility::cert_c::format_slots;
 use crate::utility::cert_c::guard_dominance;
 use crate::utility::cert_c::node_index::NodeIndex;
 use lang_parsing_substrate::query;
@@ -87,6 +88,8 @@ pub struct Exp33C {
     visible_types: RefCell<VisibleTypes>,
     /// The structures the file defines, by tag and typedef name.
     structure_layouts: RefCell<Arc<init_state::StructureLayouts>>,
+    /// The project's character-constant macros, from the project context.
+    char_macro_constants: RefCell<Arc<HashMap<String, crate::analyze::const_eval::CharMacro>>>,
     file_path: RefCell<Option<std::path::PathBuf>>,
     library_macros: RefCell<ProjectLibraryMacros>,
     constant_tables: RefCell<ProjectTables>,
@@ -139,6 +142,7 @@ impl Exp33C {
             closure_dependent_constants: RefCell::default(),
             visible_types: RefCell::default(),
             structure_layouts: RefCell::default(),
+            char_macro_constants: RefCell::default(),
             file_path: RefCell::default(),
             library_macros: RefCell::default(),
             constant_tables: RefCell::default(),
@@ -236,6 +240,8 @@ impl Exp33C {
             function_macros: Arc::clone(&self.file_function_macros.borrow()),
             structure_layouts: Arc::clone(&self.structure_layouts.borrow()),
             memo: init_state::TransferMemo::default(),
+            char_macro_constants: Arc::clone(&self.char_macro_constants.borrow()),
+            file_macro_bodies: std::cell::OnceCell::new(),
         };
         (config, read_only_fns)
     }
@@ -418,6 +424,7 @@ impl CertRule for Exp33C {
         drop(constants);
         // Function-like macro definitions (for macro output-arg recognition).
         *self.function_macros.borrow_mut() = context.function_macros.clone();
+        *self.char_macro_constants.borrow_mut() = Arc::clone(&context.char_macro_constants);
         *self.conditional_macro_names.borrow_mut() = context.conditional_macro_names.clone();
         *self.project_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.project_alias_alternatives.borrow_mut() = context.macro_alias_alternatives.clone();
@@ -1424,6 +1431,20 @@ fn check_identifier_read<'t>(
         return;
     }
 
+    // A string read of a buffer a copy loop filled sees the state before
+    // the loop when the store after it wrote no terminator: the reader runs
+    // past the store. A read that takes a count of elements sees them all
+    // written.
+    let mut info = info;
+    let mut unterminated = false;
+    if let Some(before) = info
+        .unterminated
+        .filter(|_| info.state == InitState::Initialized && reads_to_terminator(node, source))
+    {
+        info.state = before;
+        unterminated = true;
+    }
+
     // Only flag truly uninitialized or maybe-uninitialized reads
     if !info.state.is_unsafe() {
         return;
@@ -1456,7 +1477,12 @@ fn check_identifier_read<'t>(
 
     reported.insert(var_name.clone());
 
-    let message = if matches!(info.state, InitState::MaybeUninitialized) {
+    let message = if unterminated {
+        format!(
+            "Variable '{var_name}' may be read past the elements written: the store after \
+             the copy loop that filled it may not write a terminator"
+        )
+    } else if matches!(info.state, InitState::MaybeUninitialized) {
         format!(
             "Variable '{}' may be used uninitialized (not assigned on all paths)",
             var_name
@@ -1478,6 +1504,65 @@ fn check_identifier_read<'t>(
         )),
         ..Default::default()
     });
+}
+
+/// Whether `node` is an argument a call reads up to its terminator: a
+/// string argument of a `<string.h>` reader or converter (`strlen(d)`,
+/// `strcmp(d, s)`, the source of `strcpy`), of `puts`/`fputs`, or one a
+/// printf-family format reads with a `%s` that sets no precision. A read
+/// bounded by a count (`memcmp`, `strncmp`, `%.4s`) is not one.
+fn reads_to_terminator(node: &Node, source: &str) -> bool {
+    let mut arg = *node;
+    while let Some(parent) = arg
+        .parent()
+        .filter(|p| matches!(p.kind(), "parenthesized_expression" | "cast_expression"))
+    {
+        arg = parent;
+    }
+    let Some(list) = arg.parent().filter(|p| p.kind() == "argument_list") else {
+        return false;
+    };
+    let Some(call) = list.parent().filter(|c| c.kind() == "call_expression") else {
+        return false;
+    };
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let args: Vec<Node> = (0..list.named_child_count())
+        .filter_map(|i| list.named_child(i))
+        .filter(|a| a.kind() != "comment")
+        .collect();
+    let Some(index) = args.iter().position(|a| a.id() == arg.id()) else {
+        return false;
+    };
+    let name = get_node_text(&func, source);
+    let string_args: &[usize] = match name {
+        "strlen" | "wcslen" | "strdup" | "wcsdup" | "puts" | "fputs" | "fputws" | "atoi"
+        | "atol" | "atoll" | "atof" | "strtol" | "strtoll" | "strtoul" | "strtoull" | "strtod"
+        | "strtof" | "strtold" | "strchr" | "strrchr" | "wcschr" | "wcsrchr" => &[0],
+        "strcmp" | "wcscmp" | "strcoll" | "strstr" | "wcsstr" | "strpbrk" | "wcspbrk"
+        | "strspn" | "wcsspn" | "strcspn" | "wcscspn" | "strcasecmp" => &[0, 1],
+        "strcpy" | "wcscpy" | "strcat" | "wcscat" => &[1],
+        _ => {
+            let format_index = match name {
+                "printf" | "wprintf" => 0,
+                "fprintf" | "sprintf" | "dprintf" | "fwprintf" => 1,
+                "snprintf" | "swprintf" => 2,
+                _ => return false,
+            };
+            let Some(format) = args
+                .get(format_index)
+                .and_then(|f| format_slots::string_literal_text(f, source))
+            else {
+                return false;
+            };
+            return index > format_index
+                && format_slots::printf_reading(&format)
+                    .spec(index - format_index - 1)
+                    .is_some_and(|spec| spec.ends_with('s') && !spec.contains('.'));
+        }
+    };
+    string_args.contains(&index)
 }
 
 /// `node` under any parentheses and casts.
