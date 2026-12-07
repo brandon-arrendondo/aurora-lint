@@ -373,15 +373,28 @@ fn declaration_may_start_after(source: &str, masked: &str, at: usize) -> bool {
 }
 
 /// True if the line containing `byte` is a preprocessor directive's, its
-/// first or one it continues onto with a trailing `\`.
+/// first or one it continues onto with a trailing `\`. `byte` may fall
+/// inside a multi-byte character (the last byte of one before `at`), so
+/// the line is found by bytes: a line break and a `\` are ASCII, never part
+/// of another character's encoding.
 fn in_preprocessor_directive(source: &str, byte: usize) -> bool {
-    let mut line_start = source[..byte].rfind('\n').map_or(0, |i| i + 1);
-    while line_start > 0
-        && source[..line_start - 1]
-            .trim_end_matches('\r')
-            .ends_with('\\')
-    {
-        line_start = source[..line_start - 1].rfind('\n').map_or(0, |i| i + 1);
+    let bytes = source.as_bytes();
+    let line_start_before = |end: usize| {
+        bytes[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    let continued = |line_start: usize| {
+        let mut end = line_start - 1;
+        while end > 0 && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        end > 0 && bytes[end - 1] == b'\\'
+    };
+    let mut line_start = line_start_before(byte);
+    while line_start > 0 && continued(line_start) {
+        line_start = line_start_before(line_start - 1);
     }
     source[line_start..].trim_start().starts_with('#')
 }
@@ -1121,6 +1134,18 @@ mod tests {
             &RepairMacros::default(),
         );
         assert!(matches!(parsed, Ok(Some(_))), "{parsed:?}");
+    }
+
+    #[test]
+    fn a_directive_ending_in_a_multi_byte_character_is_read_without_a_crash() {
+        // The byte before the declaration is the last of a three-byte
+        // character, not a character boundary.
+        let src = "#define LOCAL_FN static inline\u{6587}\n\nLOCAL_FN int helper(int x) {\n  return x + 1;\n}\n";
+        let at = src.find("LOCAL_FN int").unwrap();
+        let masked = crate::utility::cert_c::pp_tokens::mask_source(src);
+        assert!(declaration_may_start_after(src, &masked, at));
+        assert!(in_preprocessor_directive(src, at - 3));
+        assert!(!in_preprocessor_directive(src, src.len() - 1));
     }
 
     fn recover(src: &str) -> (bool, String) {
