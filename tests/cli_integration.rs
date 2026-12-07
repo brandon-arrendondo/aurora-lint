@@ -7234,6 +7234,62 @@ fn pre31_macro_defined_in_another_c_file_does_not_apply() {
     assert!(violations.is_empty(), "{:?}", violations);
 }
 
+/// A function-like macro only other `.c` files define, which no file
+/// includes, is those translation units' own: where `util.h` makes `get4`
+/// the name of a function, `get4(cells++)` evaluates its argument once,
+/// whatever two tools' private `get4(x)` does with it.
+#[test]
+fn pre31_macro_only_other_c_files_define_is_not_the_alias_here() {
+    let violations = pre31_crossfile_violations("alias_beside_another_c_files_macro");
+    assert!(violations.is_empty(), "{:?}", violations);
+}
+
+/// The control: a `.c` file another `.c` file `#include`s is compiled in
+/// its includer's translation unit, after the includer's own macros, so
+/// `unit.c`'s `twice(x)` is in force in `part.c`.
+#[test]
+fn pre31_macro_of_the_c_file_including_this_one_applies() {
+    let project = fixtures().join("crossfile_pre31/macro_of_the_c_file_that_includes_this_one");
+    let violations = pre31_violations(
+        project.join("part.c").to_str().unwrap(),
+        &["-d", project.to_str().unwrap()],
+    );
+    assert_eq!(violations.len(), 1, "{:?}", violations);
+    assert_eq!(violations[0]["rule_id"], "PRE31-C");
+}
+
+/// The control: where nothing but another `.c` file's macro gives a name a
+/// meaning (a template meant to be pasted into that file), that macro is
+/// still the reading.
+#[test]
+fn pre31_macro_only_meaning_of_the_name_still_applies() {
+    let project = fixtures().join("crossfile_pre31/template_using_another_c_files_macro");
+    let violations = pre31_violations(
+        project.join("template.c").to_str().unwrap(),
+        &["-d", project.to_str().unwrap()],
+    );
+    assert_eq!(violations.len(), 1, "{:?}", violations);
+    assert_eq!(violations[0]["rule_id"], "PRE31-C");
+}
+
+/// A header's macro the file's translation unit never includes is another
+/// program's: `main.c` includes only `util.h`, where `twice` is a function.
+#[test]
+fn pre31_macro_in_a_header_the_file_never_includes_does_not_apply() {
+    let violations = pre31_crossfile_violations("macro_in_a_header_the_file_never_includes");
+    assert!(violations.is_empty(), "{:?}", violations);
+}
+
+/// The control: an `#include` this scan cannot resolve may name the
+/// scanned header of that spelling, and whatever that header includes, so
+/// its macro still applies.
+#[test]
+fn pre31_macro_reached_through_an_unresolved_include_applies() {
+    let violations = pre31_crossfile_violations("macro_through_an_unresolved_include");
+    assert_eq!(violations.len(), 1, "{:?}", violations);
+    assert_eq!(violations[0]["rule_id"], "PRE31-C");
+}
+
 /// A header found only through `-I` is judged by every arm, as one in a
 /// scanned directory is.
 #[test]
