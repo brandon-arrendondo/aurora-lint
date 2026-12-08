@@ -5650,7 +5650,8 @@ pub fn expression_overflows_signed_vra_with(
         // and a 64-bit type's band cannot be formed in `i64`: a shift whose
         // least value, computed wide, is above `i64::MAX` overflows every
         // signed type up to 64 bits, whatever `bits` says.
-        if left_shift_surely_leaves_i64(node, source, |n| range_of(n, var_ranges)) {
+        let i64_max = i128::from(i64::MAX);
+        if left_shift_least_exceeds(node, source, |n| range_of(n, var_ranges), i64_max) {
             return true;
         }
         if bits == 64 {
@@ -5672,18 +5673,19 @@ pub fn expression_overflows_signed_vra_with(
     false
 }
 
-/// Whether `node`, `a << k` or `a <<= k`, exceeds `i64::MAX` for every value
+/// Whether `node`, `a << k` or `a <<= k`, exceeds `limit` for every value
 /// its operands' ranges allow: the left operand's least value is positive
-/// and finite, and shifted by the least amount it already leaves `i64`.
+/// and finite, and shifted by the least amount it already passes `limit`.
 /// Computed in `i128`, where a shift of a positive `i64` by less than 64
 /// cannot wrap: `long x = 3; x << 62` is `3 * 2^62` there, not the `i64`
-/// that dropped its top bit. An open upper end has no bearing, since only
-/// the least value is read; an amount that may be negative or reach 64
-/// proves nothing.
-fn left_shift_surely_leaves_i64(
+/// that dropped its top bit, which [`ValueRange::shl`] refuses to form. An
+/// open upper end has no bearing, since only the least value is read; an
+/// amount that may be negative or reach 64 proves nothing.
+fn left_shift_least_exceeds(
     node: &Node,
     source: &str,
     range_of: impl Fn(&Node) -> Option<ValueRange>,
+    limit: i128,
 ) -> bool {
     let shifts = match node.kind() {
         "binary_expression" => is_left_shift(node, source),
@@ -5707,7 +5709,26 @@ fn left_shift_surely_leaves_i64(
     if value.min <= 0 || amount.min < 0 || amount.max > 63 {
         return false;
     }
-    (i128::from(value.min) << amount.min) > i128::from(i64::MAX)
+    (i128::from(value.min) << amount.min) > limit
+}
+
+/// [`left_shift_least_exceeds`] with the operands' ranges read from
+/// `var_ranges`: whether `a << k` or `a <<= k` surely exceeds `limit`, for
+/// a caller whose range of the whole shift came back empty because a
+/// corner left `i64`.
+pub fn left_shift_surely_exceeds(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    limit: i128,
+) -> bool {
+    left_shift_least_exceeds(
+        node,
+        source,
+        |n| try_evaluate_range_inner(n, source, macros, var_ranges, None, None),
+        limit,
+    )
 }
 
 /// Unsigned analogue of [`expression_overflows_signed_vra`]: returns true only
@@ -5742,6 +5763,17 @@ pub fn expression_overflows_unsigned_vra_with(
         return false;
     }
     if let Some(var_ranges) = vra_var_ranges {
+        // A 64-bit shift whose least value is past the type's maximum wraps
+        // (`unsigned long x = 7; x << 62`), though its range, which would
+        // leave `i64`, is not formed ([`left_shift_least_exceeds`]).
+        if bits <= 64 {
+            let unsigned_max = (1i128 << bits) - 1;
+            let range_of =
+                |n: &Node| try_evaluate_range_inner(n, source, macros, var_ranges, None, memo);
+            if left_shift_least_exceeds(node, source, range_of, unsigned_max) {
+                return true;
+            }
+        }
         if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             // A range entirely below zero wraps whatever the width is: `0u - 1`
             // is as much a wrap in `size_t` as in `unsigned`. Answering this

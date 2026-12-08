@@ -683,9 +683,17 @@ impl Int08C {
 
         // Against the narrowest `int` the data model allows: 32 bits on a
         // declared model, 16 under ISO C's guarantees.
+        // A shift whose range would leave `i64` has none
+        // (`ValueRange::shl`); its least value, computed wide, still says
+        // whether it surely leaves `int` (`c << 62`).
         let int_bits = self.data_model.get().min_width(Rank::Int);
-        const_eval::try_evaluate_range(expr, source, macros, &var_ranges)
-            .is_some_and(|range| !range.fits_in_signed(int_bits))
+        match const_eval::try_evaluate_range(expr, source, macros, &var_ranges) {
+            Some(range) => !range.fits_in_signed(int_bits),
+            None => {
+                let int_max = (1i128 << (int_bits - 1)) - 1;
+                const_eval::left_shift_surely_exceeds(expr, source, macros, &var_ranges, int_max)
+            }
+        }
     }
 
     /// Whether `+` or `-` of two operands narrower than `int` always stays
