@@ -201,6 +201,13 @@ code, and the paper documents rules that do exactly that. The table gives
 the current per-CWE figures; treat them as a floor on how a rule reads the
 standard, not as a forecast of what it will do on your tree.
 
+**[BenchProctor](https://github.com/TheAuditorTool/BenchProctor) runs
+alongside Juliet.** It is an open, Apache-2.0 benchmark corpus whose C
+cases are labeled vulnerable or safe, with a CWE, in a per-file answer key. Each
+aurora-lint release is measured against one BenchProctor release, pinned by
+its name and upstream commit. Setup and scoring are in
+[`docs/benchmark-setup.rst`](docs/benchmark-setup.rst).
+
 **The real-world codebases are the reference point**, and the harder one:
 the projects listed in the table, scanned at pinned commits with findings
 adjudicated into a ground-truth oracle — by an LLM for most labels, by hand

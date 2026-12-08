@@ -12,6 +12,9 @@ Benchmark Infrastructure
 
 The harness is the ``bench/`` package; ``python -m bench --help`` lists every
 subcommand. The Juliet and real-world commands are described below.
+BenchProctor, which runs alongside Juliet, is scanned directly and scored
+with its own scorer; see the BenchProctor section of
+:doc:`benchmark-setup`.
 
 SQLite Schema
 ~~~~~~~~~~~~~
