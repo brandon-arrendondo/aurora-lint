@@ -14,7 +14,7 @@ read this from the ``SQC_BENCH_ROOT`` environment variable, or from a
 ``.env`` file at the repo root (copy ``.env.example`` -- it's gitignored, so
 each machine sets its own).
 
-To provision a fresh node, run the Ansible playbook (clones and pins every
+To provision a fresh machine, run the Ansible playbook (clones and pins every
 real-world codebases; does not fetch Juliet -- see below):
 
 .. code-block:: bash
@@ -1195,12 +1195,6 @@ them. Opt-in brules entries are not tagged.
     [eva:alarm] test.c:26: Warning:
       out of bounds read. assert \valid_read(&ptr->field);
     assertion 'Eva,mem_access' got final status invalid.
-
-Distributed Benchmarking
-------------------------
-
-Multi-host runs belong to the maintainer's ``benchmarking_db`` infrastructure,
-not to this repo.
 
 Exporting competitor results for ingest
 ---------------------------------------

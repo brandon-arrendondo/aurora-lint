@@ -232,7 +232,7 @@ the rules today read one project-wide answer:
   not expanded has the standard's return type only under a declared C99 or
   later, since C90 left those names to programs. An undeclared edition
   withholds that type rather than taking an exemption, which is why
-  ``--pedantic`` names only the missing ``posix_version``.
+  ``--profile pedantic`` names only the missing ``posix_version``.
 
 The settings record where each declared fact came from (``cli``, ``config`` or
 ``compile database``), and that source is part of the settings hash; a scan
@@ -242,7 +242,7 @@ When a fact is unknown, nothing that depends on it is credited: no exemption
 that rests on it applies, and no finding only it gives grounds for is reported.
 The default preset is the one exception: it assumes POSIX, with no edition,
 because most code runs on a POSIX system. ``strict`` and ``pedantic`` do not, so
-a ``--strict`` scan of POSIX code that declares nothing reports the findings the
+a ``--profile strict`` scan of POSIX code that declares nothing reports the findings the
 POSIX exemptions would have withheld, and omits the ones only POSIX gives grounds
 for, such as FIO46-C's second ``close()`` of a descriptor and MSC32-C's reading
 of the ``drand48`` family. An edition-specific reading needs the edition: the
@@ -664,7 +664,7 @@ triage any of them — real-world precision varies a lot by codebase (see
 things help without writing a manifest at all:
 
 - ``--min-severity``/``--fail-on-severity`` (see `Getting Started
-  <../README.md#getting-started>`_ in the top-level README) filter what is
+  <https://github.com/brandon-arrendondo/aurora-lint/blob/main/README.md#getting-started>`_ in the top-level README) filter what is
   printed and what fails a build, independent of the manifest.
 - ``--exclude-all`` drops generated files and test harnesses from the scan
   entirely — usually the single biggest volume reduction on a first run. For
@@ -855,5 +855,5 @@ a rule where the same case applies for a measured rather than a
 CERT-declared reason — repeated, careful measurement finding no codebase
 shape this class of static analyzer can reliably resolve, as opposed to a
 rule that is simply unproven so far. README's `Rules Out of Scope for
-Static Analysis <../README.md#rules-out-of-scope-for-static-analysis>`_
+Static Analysis <https://github.com/brandon-arrendondo/aurora-lint/blob/main/README.md#rules-out-of-scope-for-static-analysis>`_
 table is the summary of this same list, kept in sync by hand.

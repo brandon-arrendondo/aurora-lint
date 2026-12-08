@@ -249,9 +249,7 @@ Windows SDK/CRT header tree, which must be provisioned first -- see
    Remote-host execution (SSH) and background/concurrent run tracking
    existed in this module's MCP-server predecessor and were deliberately
    dropped when it became a plain synchronous script -- neither applies to
-   one person running one benchmark locally. If you need to run against a
-   fleet of remote hosts, that's the kind of thing the maintainer's
-   ``benchmarking_db`` infrastructure is for, not this repo.
+   one person running one benchmark locally.
 
 Per-Codebase Rule Configs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
