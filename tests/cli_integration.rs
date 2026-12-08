@@ -7303,6 +7303,43 @@ fn pre31_macro_in_a_header_nothing_includes_applies() {
         .ends_with("inline.h"));
 }
 
+/// A `.c` target outside every `-d` directory: `lib/core.c` compiles
+/// `app/part.c` after `twice.h`, but the scan reads no `#include` of it, so
+/// nothing says `part.c` is its own unit and `twice(x)` still applies.
+#[test]
+fn pre31_macro_through_an_includer_beside_the_scanned_directory_applies() {
+    let project = fixtures().join("crossfile_pre31/includer_beside_the_scanned_directory");
+    let lib = project.join("lib");
+    for target in ["app", "app/part.c"] {
+        let violations = pre31_violations(
+            project.join(target).to_str().unwrap(),
+            &["-d", lib.to_str().unwrap()],
+        );
+        assert_eq!(violations.len(), 1, "{target}: {:?}", violations);
+    }
+}
+
+/// An includer above the scanned directory, with no `-d` or with `-d` the
+/// directory itself: the prescan reads `sub/twice.h` but not `main.c`,
+/// which compiles `sub/part.c` after it.
+#[test]
+fn pre31_macro_through_an_includer_above_the_scanned_directory_applies() {
+    let project = fixtures().join("crossfile_pre31/includer_above_the_scanned_directory");
+    let sub = project.join("sub");
+    let sub = sub.to_str().unwrap();
+    let part = project.join("sub/part.c");
+    let part = part.to_str().unwrap();
+    for (target, args) in [
+        (sub, vec![]),
+        (part, vec![]),
+        (sub, vec!["-d", sub]),
+        (part, vec!["-d", sub]),
+    ] {
+        let violations = pre31_violations(target, &args);
+        assert_eq!(violations.len(), 1, "{target} {args:?}: {:?}", violations);
+    }
+}
+
 /// A header's macro the file's translation unit never includes is another
 /// program's: `main.c` includes only `util.h`, where `twice` is a function.
 #[test]

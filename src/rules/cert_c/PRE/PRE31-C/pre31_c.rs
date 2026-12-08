@@ -67,6 +67,9 @@ pub struct Pre31C {
     included_c_paths: RefCell<Arc<HashSet<String>>>,
     /// `ProjectContext::include_graph_partial`.
     include_graph_partial: Cell<bool>,
+    /// `ProjectContext::header_declared_functions`: the names a scanned
+    /// header declares as functions.
+    header_functions: RefCell<Arc<HashSet<String>>>,
     /// The file being checked.
     file_path: RefCell<Option<PathBuf>>,
     /// Every function-like macro name across the scanned files
@@ -116,6 +119,7 @@ impl Pre31C {
             scanned_headers: RefCell::new(Arc::new(HashSet::new())),
             included_c_paths: RefCell::new(Arc::new(HashSet::new())),
             include_graph_partial: Cell::new(false),
+            header_functions: RefCell::new(Arc::new(HashSet::new())),
             file_path: RefCell::new(None),
             function_macro_names: RefCell::new(Arc::new(HashSet::new())),
             macro_aliases: RefCell::new(Arc::new(HashMap::new())),
@@ -168,6 +172,7 @@ impl CertRule for Pre31C {
         *self.included_c_paths.borrow_mut() = context.included_c_paths.clone();
         self.include_graph_partial
             .set(context.include_graph_partial);
+        *self.header_functions.borrow_mut() = context.header_declared_functions.clone();
         *self.function_macro_names.borrow_mut() = context.function_macro_names.clone();
         *self.macro_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.macro_definitions.borrow_mut() = context.macro_definitions.clone();
@@ -290,6 +295,7 @@ impl CertRule for Pre31C {
             scanned_headers: &self.scanned_headers.borrow(),
             included_c_paths: &self.included_c_paths.borrow(),
             include_graph_partial: self.include_graph_partial.get(),
+            header_functions: &self.header_functions.borrow(),
             file_path: file_path.as_deref(),
             include_closure: OnceCell::new(),
             unit_closure: OnceCell::new(),
@@ -476,6 +482,8 @@ struct Ctx<'a> {
     included_c_paths: &'a HashSet<String>,
     /// `ProjectContext::include_graph_partial`.
     include_graph_partial: bool,
+    /// `Pre31C::header_functions`.
+    header_functions: &'a HashSet<String>,
     /// `Pre31C::file_path`.
     file_path: Option<&'a Path>,
     /// This file's include closure, walked the first time a name has more
@@ -629,11 +637,13 @@ impl<'a> Ctx<'a> {
 
     /// Whether the scan gives `name` a meaning besides a function-like
     /// macro: an object-like macro naming something else (`#define
-    /// get4byte sqlite3Get4byte`), or a function it defines.
+    /// get4byte sqlite3Get4byte`), a function it defines, or one a header
+    /// declares.
     fn names_something_else(&self, name: &str) -> bool {
         self.aliases.contains_key(name)
             || self.local_table.is_some_and(|t| t.get(name).is_some())
             || self.effects.is_some_and(|v| v.get(name).is_some())
+            || self.header_functions.contains(name)
     }
 
     /// Whether another `.c` file `#include`s this one, as raylib's rcore.c
@@ -668,9 +678,15 @@ impl<'a> Ctx<'a> {
             // A definition only files this one's translation units never
             // include make is not this name here (ADR-0006): another program's
             // `get4byte(x)` macro in a tool's source leaves the library's
-            // `get4byte` function alone. Every reachable definition, and
+            // `get4byte` function alone. Only where the scan gives the name
+            // that other meaning: a `.c` file compiled inside an includer the
+            // scan never read (one outside every `-d`, or left out) still
+            // sees that includer's macros. Every reachable definition, and
             // every one where the units are unknown, is judged below.
-            if let Some(unit) = self.unit_closure() {
+            if let Some(unit) = self
+                .unit_closure()
+                .filter(|_| self.names_something_else(name))
+            {
                 if !entries
                     .iter()
                     .any(|e| e.files.iter().any(|f| unit.may_include(f)))
