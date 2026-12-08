@@ -91,8 +91,9 @@ rather than driving a compiler, so it needs neither your toolchain, your
 headers, your defines, nor a working build — which means it runs on code you
 *cannot* build: a partial checkout, a vendored tree, a CI job with no
 cross-compiler installed, or a file an AI just generated. It will happily use
-`compile_commands.json` and `-I`/`-D` flags when given them, for better
-cross-file context; it just does not depend on them. That is policy, not
+a `compile_commands.json` (with its `-I`/`-D` flags) and `-I` include paths
+when given them, to resolve headers and macros across files; it just does not
+depend on them. That is policy, not
 accident: [ADR-0015](docs/adr/0015-default-and-strict-profiles.md) Decision 3
 makes every build input optional, declared rather than inferred, and tested
 with none present.
@@ -173,7 +174,7 @@ configuration that still names one loads with a warning, and
 
 ## How Well Does It Work?
 
-Measured, not asserted. Two benchmarks, both with published methodology.
+Measured, not asserted. Each check below has published methodology.
 
 ### Benchmark Highlights
 
@@ -197,16 +198,19 @@ easier number**: its defects are planted and labeled by the suite itself, so
 no adjudication stands between a finding and its verdict. That makes it a
 clean regression check and a poor predictor of real-world behavior — a rule
 can score perfectly on its Juliet CWE and still be mostly noise on shipping
-code, and the paper documents rules that do exactly that. The table gives
-the current per-CWE figures; treat them as a floor on how a rule reads the
+code, and the paper documents rules that do exactly that. [`docs/juliet-history.rst`](docs/juliet-history.rst)
+gives the current per-CWE figures; treat them as a floor on how a rule reads the
 standard, not as a forecast of what it will do on your tree.
 
 **[BenchProctor](https://github.com/TheAuditorTool/BenchProctor) runs
-alongside Juliet.** It is an open, Apache-2.0 benchmark corpus whose C
-cases are labeled vulnerable or safe, with a CWE, in a per-file answer key. Each
-aurora-lint release is measured against one BenchProctor release, pinned by
-its name and upstream commit. Setup and scoring are in
-[`docs/benchmark-setup.rst`](docs/benchmark-setup.rst).
+alongside Juliet.** It is an open, Apache-2.0 benchmark corpus maintained by
+Code Reality Labs, whose C cases are labeled vulnerable or safe, with a CWE,
+in a per-file answer key. Each aurora-lint release names the one BenchProctor
+release it is checked against, pinned by its name and upstream commit. Its
+scorer matches a finding to a case by file and CWE, so a BenchProctor score is
+a CWE-matched, file-level figure, not CERT C precision or recall
+([ADR-0020](docs/adr/0020-cert-use-of-cwe-benchmarks-and-a-cwe-oracle.md)).
+Setup and scoring are in [`docs/benchmark-setup.rst`](docs/benchmark-setup.rst).
 
 **The real-world codebases are the reference point**, and the harder one:
 the projects listed in the table, scanned at pinned commits with findings
@@ -267,6 +271,11 @@ build generates and `#[ignore]`s.
 
 The crate, the binary and the man page are all named **`aurora-lint`** — that
 is the canonical name to package under.
+
+Each [GitHub release](https://github.com/brandon-arrendondo/aurora-lint/releases)
+carries prebuilt binaries (Linux x86_64, macOS aarch64, Windows x86_64; a
+`.deb`, an `.rpm` and an AppImage for Linux) and a CycloneDX SBOM. Or install
+from crates.io:
 
 ```bash
 cargo install aurora-lint
@@ -371,7 +380,7 @@ aurora-lint /path/to/project --manifest my-rules.toml
 
 The default manifest (`rules_templates/rules-all.toml`) enables 281 of the 296 tracked rules, and the 4 CWE-ruleset rules. Of the other 15, 11 are implemented but withheld (9 misfire until their rewrites, 1 until its removal, 1 has no detector until its ruled form is implemented), and 4 are tracked but not yet implemented (2 parked on incomplete upstream CERT content) — see [Configuration](docs/configuration.rst), which also says how to run a withheld rule. See the [Developer Guide](docs/index.rst) for the manifest format.
 
-First run against an existing codebase surfacing more findings than your team can triage at once? `--min-severity`/`--fail-on-severity` and `--exclude-all` are the fastest levers; [Configuration's "Strict vs. Relaxed Onboarding"](docs/configuration.rst) has the full discipline for building your own scoped-down manifest, and why this project doesn't ship a one-size-fits-all "relaxed" one.
+First run against an existing codebase surfacing more findings than your team can triage at once? `--min-severity`/`--fail-on-severity` and `--exclude-all` are the fastest levers; [Configuration's "Strict vs. Relaxed Onboarding"](docs/configuration.rst) has the full discipline for building your own scoped-down manifest, and why this project doesn't ship a one-size-fits-all scoped-down one.
 
 ### Default, strict or pedantic reading
 
@@ -440,11 +449,16 @@ build-vs-no-build trade actually costs:
 
 For advanced usage, CI/CD integration details, interactive UI reference, testing methodology, and contributing:
 
-**[Developer Guide](docs/index.rst)** - comprehensive reference for all features and project internals.
+**[Developer Guide](docs/index.rst)** - comprehensive reference for all features and project internals. It is published at <https://brandon-arrendondo.github.io/aurora-lint>, with each release's copy kept under its tag.
 
 | File | Contents |
 |------|----------|
 | [Developer Guide](docs/index.rst) | Advanced usage, CI/CD, UI reference, testing, architecture, contributing |
+| [`docs/cli-usage.rst`](docs/cli-usage.rst) | Command-line usage; `man aurora-lint` and `--help` have every flag |
+| [`docs/configuration.rst`](docs/configuration.rst) | Manifests, declaring the platform, withheld rules |
+| [`docs/rule-presets.rst`](docs/rule-presets.rst) | The default, strict and pedantic readings, rule by rule |
+| [`docs/suppression.rst`](docs/suppression.rst) | Suppressing a finding in source or in `suppress.toml` |
+| [`docs/upgrading.rst`](docs/upgrading.rst) and [`CHANGELOG.md`](CHANGELOG.md) | What changed between releases |
 | [`docs/juliet-history.rst`](docs/juliet-history.rst) | Juliet benchmark data: TP/FP history, per-CWE results |
 | [`docs/future-rulesets.rst`](docs/future-rulesets.rst) | Why CERT C is the base standard, and which open standards could be added |
 | [`docs/tool-comparison.rst`](docs/tool-comparison.rst) | aurora-lint vs cppcheck, clang-tidy, Frama-C, Infer — per-CWE precision, speed, build requirements |
