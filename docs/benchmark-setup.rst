@@ -274,12 +274,16 @@ BenchProctor Setup
 open benchmark corpus for static analysis tools, licensed Apache-2.0 and
 published in dated releases. aurora-lint runs it alongside Juliet. Its C
 cases come in two folders, ``standalone`` (C17) and ``standalone-legacy``
-(C99), each with its own answer key, ``expectedresults-<release>.csv``,
-which labels each case file vulnerable or safe and gives its CWE. Case
+(C99), each with its own answer key, ``expectedresults-<dataset>.csv``,
+which labels each case file vulnerable or safe and gives its CWE. The key
+is named for the release's dataset, which can differ from the release name:
+release 2026.11.22.1 ships ``expectedresults-2026.11.22.csv``. Case
 files are named so that only the key tells the two apart.
 
 Each aurora-lint release is measured against one BenchProctor release,
-pinned by its name and the upstream commit, and names that pin. A newer
+pinned by its name and the upstream commit, and names that pin. The pin
+for this release is BenchProctor release 2026.11.22.1, commit
+``0887c7d1e8807e849c24dd6af8fd7210b6c16a2f``. A newer
 BenchProctor release is a new benchmark: its scores do not compare with an
 older release's. Upstream also asks that no score be reported against a
 withdrawn release; its README lists them.
@@ -292,7 +296,7 @@ and check out the commit a release names:
     cd $SQC_BENCH_ROOT/benchmarks   # default: ~/toolchain/benchmarks
     git clone https://github.com/TheAuditorTool/BenchProctor.git benchproctor
     cd benchproctor
-    git checkout --detach <commit>
+    git checkout --detach 0887c7d1e8807e849c24dd6af8fd7210b6c16a2f
     (cd Benchmarks && sha256sum -c SHASUMS256.txt)
 
 Some C cases include SQLite, libcurl or OpenSSL headers; install their
@@ -310,7 +314,7 @@ BenchProctor ships:
     C=Benchmarks/standalone/c
     aurora-lint $C/standalone/testcode -e standalone.sarif
     python3 $C/score_sarif.py standalone.sarif \
-      $C/standalone/expectedresults-<release>.csv
+      $C/standalone/expectedresults-2026.11.22.csv
 
 Repeat for ``standalone-legacy``. The answer key works at file level: a
 case counts as found when any finding in its file names its CWE, so
