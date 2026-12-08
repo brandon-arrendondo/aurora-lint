@@ -5629,7 +5629,7 @@ pub fn expression_overflows_signed_vra_with(
     let range_of = |n: &Node, var_ranges: &VarRangeMap| {
         try_evaluate_range_inner(n, source, macros, var_ranges, None, memo)
     };
-    if bits == 0 || bits > 63 {
+    if bits == 0 || bits > 64 {
         return false;
     }
     if let Some(var_ranges) = vra_var_ranges {
@@ -5646,6 +5646,16 @@ pub fn expression_overflows_signed_vra_with(
                 }
             }
         }
+        // A shift whose corner leaves `i64` has no range ([`ValueRange::shl`]),
+        // and a 64-bit type's band cannot be formed in `i64`: a shift whose
+        // least value, computed wide, is above `i64::MAX` overflows every
+        // signed type up to 64 bits, whatever `bits` says.
+        if left_shift_surely_leaves_i64(node, source, |n| range_of(n, var_ranges)) {
+            return true;
+        }
+        if bits == 64 {
+            return false;
+        }
         if let Some(range) = arithmetic_range(node, source, macros, var_ranges, memo) {
             let signed_max = (1i64 << (bits - 1)) - 1;
             let signed_min = -(1i64 << (bits - 1));
@@ -5660,6 +5670,44 @@ pub fn expression_overflows_signed_vra_with(
         }
     }
     false
+}
+
+/// Whether `node`, `a << k` or `a <<= k`, exceeds `i64::MAX` for every value
+/// its operands' ranges allow: the left operand's least value is positive
+/// and finite, and shifted by the least amount it already leaves `i64`.
+/// Computed in `i128`, where a shift of a positive `i64` by less than 64
+/// cannot wrap: `long x = 3; x << 62` is `3 * 2^62` there, not the `i64`
+/// that dropped its top bit. An open upper end has no bearing, since only
+/// the least value is read; an amount that may be negative or reach 64
+/// proves nothing.
+fn left_shift_surely_leaves_i64(
+    node: &Node,
+    source: &str,
+    range_of: impl Fn(&Node) -> Option<ValueRange>,
+) -> bool {
+    let shifts = match node.kind() {
+        "binary_expression" => is_left_shift(node, source),
+        "assignment_expression" => node
+            .child_by_field_name("operator")
+            .is_some_and(|op| op.kind() == "<<="),
+        _ => false,
+    };
+    if !shifts {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    let (Some(value), Some(amount)) = (range_of(&left), range_of(&right)) else {
+        return false;
+    };
+    if value.min <= 0 || amount.min < 0 || amount.max > 63 {
+        return false;
+    }
+    (i128::from(value.min) << amount.min) > i128::from(i64::MAX)
 }
 
 /// Unsigned analogue of [`expression_overflows_signed_vra`]: returns true only
