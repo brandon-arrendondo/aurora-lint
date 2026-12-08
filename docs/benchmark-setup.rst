@@ -271,25 +271,28 @@ BenchProctor Setup
 ------------------
 
 `BenchProctor <https://github.com/TheAuditorTool/BenchProctor>`_ is an
-open benchmark corpus for static analysis tools, licensed Apache-2.0 and
-published in dated releases. aurora-lint runs it alongside Juliet. Its C
-cases come in two folders, ``standalone`` (C17) and ``standalone-legacy``
-(C99), each with its own answer key, ``expectedresults-<dataset>.csv``,
+open benchmark corpus for static analysis tools, maintained by Code Reality
+Labs, licensed Apache-2.0 and published in dated releases. The aurora-lint
+project runs it alongside Juliet. Its C cases come in two folders,
+``standalone`` (C17) and ``standalone-legacy`` (C99). Upstream draws each
+folder separately, so the two hold different cases, not one set written
+twice. Each folder has its own answer key, ``expectedresults-<dataset>.csv``,
 which labels each case file vulnerable or safe and gives its CWE. The key
 is named for the release's dataset, which can differ from the release name:
-release 2026.11.22.1 ships ``expectedresults-2026.11.22.csv``. Case
-files are named so that only the key tells the two apart.
+release 2026.11.22.1 ships ``expectedresults-2026.11.22.csv``. A case file's
+name does not say whether the case is vulnerable or safe; only the key does.
 
-Each aurora-lint release is measured against one BenchProctor release,
-pinned by its name and the upstream commit, and names that pin. The pin
-for this release is BenchProctor release 2026.11.22.1, commit
+From v0.8.0, each aurora-lint release names the one BenchProctor release it
+is checked against, pinned by its name and the upstream commit. The pin for
+v0.8.0 is BenchProctor release 2026.11.22.1, commit
 ``0887c7d1e8807e849c24dd6af8fd7210b6c16a2f``. A newer
 BenchProctor release is a new benchmark: its scores do not compare with an
 older release's. Upstream also asks that no score be reported against a
 withdrawn release; its README lists them.
 
-The setup playbook does not fetch BenchProctor. Clone it next to Juliet
-and check out the commit a release names:
+The setup playbook does not fetch BenchProctor. Clone it next to Juliet,
+check out the pinned commit, and verify the C files against upstream's
+checksums:
 
 .. code-block:: bash
 
@@ -297,13 +300,24 @@ and check out the commit a release names:
     git clone https://github.com/TheAuditorTool/BenchProctor.git benchproctor
     cd benchproctor
     git checkout --detach 0887c7d1e8807e849c24dd6af8fd7210b6c16a2f
-    (cd Benchmarks && sha256sum -c SHASUMS256.txt)
+    (cd Benchmarks && grep ' standalone/c/' SHASUMS256.txt | sha256sum -c --quiet -)
 
-Some C cases include SQLite, libcurl or OpenSSL headers; install their
-development packages so those includes resolve, as BenchProctor's README
-describes.
+``SHASUMS256.txt`` covers every language in the release; the ``grep``
+checks only the C files, and dropping it checks them all.
 
-Scan each C folder's ``testcode`` directory and export SARIF. The rule
+Some C cases include SQLite, libcurl or OpenSSL headers, and BenchProctor's
+README names the development packages that provide them. aurora-lint does
+not need them to parse a case, and reads a system header only when that
+header is on its search path: with ``--system-includes`` (see
+:doc:`cli-usage`) or an ``-I``. Whether a run reads them changes what it
+knows about the library calls, so record it with the run; the header set is
+part of a run's pin
+(``docs/adr/0018-a-benchmark-run-is-pinned-by-five-things.md``).
+
+Scan each C folder's ``testcode`` directory with the folder's
+``compile_commands.json``, whose ``-std=`` declares the folder's C edition
+(without it the edition is undeclared; see :doc:`configuration`), and
+export SARIF. The rule
 entries in aurora-lint's SARIF carry ``external/cwe/cwe-NNN`` tags, which
 is how BenchProctor's own scorer matches a finding to a case's CWE. Then
 score the SARIF against that folder's answer key with the scorer
@@ -312,16 +326,23 @@ BenchProctor ships:
 .. code-block:: bash
 
     C=Benchmarks/standalone/c
-    aurora-lint $C/standalone/testcode -e standalone.sarif
+    aurora-lint $C/standalone/testcode \
+      --compile-commands $C/standalone/compile_commands.json -e standalone.sarif
     python3 $C/score_sarif.py standalone.sarif \
       $C/standalone/expectedresults-2026.11.22.csv
 
-Repeat for ``standalone-legacy``. The answer key works at file level: a
-case counts as found when any finding in its file names its CWE, so
-agreement there is weaker evidence than a line-level verdict (see
-``docs/design/cert-cwe-readings.md``). ``python -m bench`` does not run
+Repeat for ``standalone-legacy``.
+
+Read the score for what it is. The answer key works at file level: a case
+counts as found when any finding in its file names its CWE, so agreement
+there is weaker evidence than a line-level verdict. The scorer matches the
+CWE exactly, so a finding tagged with a parent or child of the case's CWE
+does not count. The score is therefore a CWE-matched, file-level figure,
+not CERT C precision or recall; how a CWE-labelled benchmark is used for
+CERT C is in ``docs/adr/0020-cert-use-of-cwe-benchmarks-and-a-cwe-oracle.md``
+and ``docs/design/cert-cwe-readings.md``. ``python -m bench`` does not run
 BenchProctor; a result taken this way describes your run, as any local run
-does (``docs/adr/0004``).
+does (``docs/adr/0004-postgres-is-the-single-source-of-truth.md``).
 
 The Benchmark Environment
 -------------------------
