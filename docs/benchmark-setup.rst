@@ -307,17 +307,18 @@ checks only the C files, and dropping it checks them all.
 
 Some C cases include SQLite, libcurl or OpenSSL headers, and BenchProctor's
 README names the development packages that provide them. aurora-lint does
-not need them to parse a case, and reads a system header only when that
-header is on its search path: with ``--system-includes`` (see
-:doc:`cli-usage`) or an ``-I``. Whether a run reads them changes what it
-knows about the library calls, so record it with the run; the header set is
-part of a run's pin
+not need them to parse a case, and reads a header only when it is on its
+search path. A run gives it the pinned header set for these libraries as
+``-I`` directories, not through ``--system-includes``, so the headers a host
+happens to have installed never enter the scan. Whether a run reads them
+changes what it knows about the library calls, so record it with the run;
+the header set is part of a run's pin
 (``docs/adr/0018-a-benchmark-run-is-pinned-by-five-things.md``).
 
 Scan each C folder's ``testcode`` directory with the folder's
 ``compile_commands.json``, whose ``-std=`` declares the folder's C edition
-(without it the edition is undeclared; see :doc:`configuration`), and
-export SARIF. The rule
+(without it the edition is undeclared; see :doc:`configuration`), give each
+directory of the header set with ``-I``, and export SARIF. The rule
 entries in aurora-lint's SARIF carry ``external/cwe/cwe-NNN`` tags, which
 is how BenchProctor's own scorer matches a finding to a case's CWE. Then
 score the SARIF against that folder's answer key with the scorer
@@ -327,7 +328,8 @@ BenchProctor ships:
 
     C=Benchmarks/standalone/c
     aurora-lint $C/standalone/testcode \
-      --compile-commands $C/standalone/compile_commands.json -e standalone.sarif
+      --compile-commands $C/standalone/compile_commands.json \
+      -I "$HEADER_SET" -e standalone.sarif
     python3 $C/score_sarif.py standalone.sarif \
       $C/standalone/expectedresults-2026.11.22.csv
 
