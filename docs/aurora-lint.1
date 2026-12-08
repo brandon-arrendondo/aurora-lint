@@ -21,10 +21,11 @@ It parses C with tree-sitter rather than driving a compiler, so it needs
 neither a toolchain, system headers, nor a working build, and will analyze
 source that cannot currently be built. A
 .IR compile_commands.json
-and
-.BR \-I / \-D
-flags are used when supplied \(em they improve cross-file context and reduce
-false positives \(em but are never required.
+(with its
+.BR \-I " and " \-D
+flags) and
+.B \-I
+include paths are used when supplied, but are never required.
 .PP
 .B aurora-lint
 analyzes C
@@ -59,7 +60,13 @@ compiler \fB\-I\fR flag. May be specified multiple times.
 \fB\-\-compile\-commands\fR \fIFILE\fR
 Read include search paths (\fB\-I\fR, \fB\-isystem\fR, \fB\-iquote\fR,
 \fB\-idirafter\fR) and command-line macros (\fB\-D\fR, \fB\-U\fR) out of a
-\fIcompile_commands.json\fR and feed them to the pre-scan. Optional: aurora-lint needs
+\fIcompile_commands.json\fR and feed them to the pre-scan. Also reads the
+build's declared macro state (which \fB#if\fR arm a name resolves to) and its
+edition and target declarations: \fB\-std=\fR (the C edition),
+\fB\-D_POSIX_C_SOURCE=\fR or \fB\-D_XOPEN_SOURCE=\fR (the POSIX edition) and
+\fB\-m32\fR/\fB\-m64\fR (the data model); a configuration that declares the same
+fact wins. MSVC and clang-cl databases are read in cl syntax (see
+.IR docs/cli\-usage.rst ). Optional: aurora-lint needs
 no build system, and without this flag behavior is unchanged. No preprocessor is
 run and the parse tree is untouched, so findings keep their source locations.
 Paths in a database are absolute; if it was generated on another host, aurora-lint warns
@@ -100,8 +107,8 @@ for the full list of \fBkind\fR values.
 Write what \fB#include\fR resolution could and could not see to \fIFILE\fR as
 JSON: the header search path, every \fB#include\fR that resolved to no file
 (includer, line, whether in a never-compiled arm or named only by a system
-header), and every header read from outside the project with its SHA-256, so
-two hosts' reports diff to the cause of a header-driven difference. Never
+header), every header read from outside the project with its SHA-256, and
+every input refused with its cause, so two hosts' reports diff to the cause of a header-driven difference. Never
 changes a finding.
 .TP
 \fB\-\-report\-deallocator\-candidates\fR[=\fIJSON_FILE\fR]
@@ -387,7 +394,8 @@ Resolve the settings from the manifest and the command line exactly as a scan
 would, validate them, and exit: 0 when valid, nonzero with one error per
 problem otherwise. Scans no files. When valid it prints \fBconfiguration ok\fR,
 then the data model in force and where it came from, then one line per enabled
-rule the policy declines, with the reason:
+rule the policy declines, with the reason, and one line per rule the
+configuration disables, with its \fBdisabled_reason\fR:
 .RS
 .nf
 configuration ok
@@ -430,7 +438,8 @@ Success. No violations found, or no violations meeting the failure threshold.
 .TP
 .B 1
 Violations found and \fB\-\-fail\-on\-violation\fR or \fB\-\-fail\-on\-severity\fR
-was set.
+was set, or \fB\-\-check\-config\fR found the configuration invalid (one
+\fBerror:\fR line per problem).
 .TP
 .B 2
 The scan could not run (invalid path, bad manifest, invalid suppression file,
@@ -439,7 +448,9 @@ a \fB\-\-diff\fR \fIPATH\fR that is not a git repository root, a
 .TP
 .B 3
 The scan completed but is incomplete: a rule, a file or a file's prescan
-crashed or ran out of its step or time budget, or the scan selected no files
+crashed or ran out of its step or time budget, an input file was skipped (too
+large, not C text, nested too deeply, or over its parse budget), or the scan
+selected no files
 and \fB\-\-allow\-empty\fR was not given. Each failure is reported on
 stderr and, in a SARIF export, as a tool execution notification. The findings
 that were produced are still output. Takes precedence over 1, with or without
@@ -468,7 +479,8 @@ enabled = false
 .RE
 .PP
 The default manifest, which enables every implemented CERT C and CWE-ruleset
-rule, is built in; its source is
+rule except those withheld until they are rewritten (\fB\-\-list\-rules\fR shows
+them as off, with the reason), is built in; its source is
 .IR rules_templates/rules\-all.toml .
 .PP
 A section for a rule the tool no longer ships still loads: aurora-lint
@@ -594,7 +606,7 @@ aurora-lint /path/to/project -m gated-rules.toml
 .TP
 .I rules_templates/rules\-all.toml
 Source of the built-in default manifest, which enables every implemented
-CERT C and CWE-ruleset rule.
+CERT C and CWE-ruleset rule except those withheld until they are rewritten.
 .TP
 .I suppress.toml
 Project-level suppression file (auto-detected in project root). The legacy
