@@ -2124,6 +2124,7 @@ fn prescan_file_list(
         outside_configuration: None,
         include_edges_beyond_search_path: Arc::new(HashMap::new()),
         included_c_paths: Arc::new(included_c_paths),
+        include_graph_partial: false,
         unused_attribute_macros: Arc::new(unused_attribute_macros),
         attribute_noreturn_macros: Arc::new(attribute_noreturn_macros),
         attribute_noreturn_functions: Arc::new(attribute_noreturn_functions),

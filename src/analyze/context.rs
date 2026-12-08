@@ -1496,6 +1496,15 @@ pub struct ProjectContext {
     /// `-d` and no `-I`.
     #[serde(default)]
     pub scanned_header_paths: Arc<HashSet<String>>,
+    /// Whether this run's include graph (`include_edges` and
+    /// `include_edges_beyond_search_path`) was seeded from fewer files than
+    /// the prescan read: a target narrower than a `-d` directory (one file,
+    /// a subdirectory), or `--diff-only`. Then a scanned file's includer may
+    /// be a file whose `#include` lines were never resolved, so the graph
+    /// does not say which translation units compile it. Set by each run, so
+    /// never saved with a prescan cache.
+    #[serde(skip)]
+    pub include_graph_partial: bool,
     /// What `#include` resolution could and could not see
     /// ([`IncludeReport`]); empty when no search path was given.
     #[serde(default)]

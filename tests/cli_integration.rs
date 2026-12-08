@@ -7272,6 +7272,37 @@ fn pre31_macro_only_meaning_of_the_name_still_applies() {
     assert_eq!(violations[0]["rule_id"], "PRE31-C");
 }
 
+/// A target narrower than `-d` (one file, a subdirectory) resolves only its
+/// own `#include`s, so `main.c`, which compiles `part.c` and `sub/inline.h`
+/// after `twice.h`, is no recorded includer: the units are unknown, and
+/// `twice(x)` still applies, as it does when the whole tree is the target.
+#[test]
+fn pre31_macro_through_an_includer_outside_the_target_applies() {
+    let project = fixtures().join("crossfile_pre31/macro_through_an_includer_outside_the_target");
+    let dir = project.to_str().unwrap();
+    for (target, expected) in [("part.c", 1), ("sub", 1), ("", 2)] {
+        let violations = pre31_violations(project.join(target).to_str().unwrap(), &["-d", dir]);
+        assert_eq!(violations.len(), expected, "{target}: {:?}", violations);
+    }
+}
+
+/// A header no scanned file includes is compiled in units outside the scan,
+/// after whatever they include first: a macro the project defines still
+/// applies in it.
+#[test]
+fn pre31_macro_in_a_header_nothing_includes_applies() {
+    let project = fixtures().join("crossfile_pre31/macro_before_a_header_nothing_includes");
+    let violations = pre31_violations(
+        project.to_str().unwrap(),
+        &["-d", project.to_str().unwrap()],
+    );
+    assert_eq!(violations.len(), 1, "{:?}", violations);
+    assert!(violations[0]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("inline.h"));
+}
+
 /// A header's macro the file's translation unit never includes is another
 /// program's: `main.c` includes only `util.h`, where `twice` is a function.
 #[test]

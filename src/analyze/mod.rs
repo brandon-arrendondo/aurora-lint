@@ -87,6 +87,18 @@ pub mod source_identity;
 pub mod storage_class_macro;
 /// Inline `AURORA-SUPPRESS` comment parsing and suppression-file matching.
 pub mod suppression;
+/// Whether some `-d` directory reaches beyond the scan target `root`: a
+/// directory that is neither `root` nor inside it, so the prescan read files
+/// whose `#include` lines include resolution, seeded from the target, never
+/// reads. A file target is narrower than any directory.
+fn seeds_narrower_than(root: &str, directories: &[String]) -> bool {
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let root = canonical(root);
+    directories
+        .iter()
+        .any(|dir| !canonical(dir).starts_with(&root) || root.is_file())
+}
+
 /// Recovering the compiler's *implicit* system header directories
 /// (`cc -E -Wp,-v -`), which a `compile_commands.json` can never contain.
 pub mod system_includes;
@@ -1158,6 +1170,14 @@ fn load_project_context(
         // *project* header.
         let mut project_roots: Vec<String> = vec![project_source.get_root_path().to_string()];
         project_roots.extend(directories.iter().cloned());
+        // Only the scan set's #includes are resolved: a -d directory the
+        // target does not cover holds files whose own #includes stay
+        // unread, and so may hold an includer the graph never records.
+        let partial = diff_only || seeds_narrower_than(project_source.get_root_path(), directories);
+        context.include_graph_partial = partial;
+        if let Some(outside) = outside.as_mut() {
+            outside.include_graph_partial = partial;
+        }
         prescan::resolve_includes_scoped(
             &c_files,
             forced_includes,

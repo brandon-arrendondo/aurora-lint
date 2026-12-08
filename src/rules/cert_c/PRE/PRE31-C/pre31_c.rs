@@ -65,6 +65,8 @@ pub struct Pre31C {
     /// The real paths of the scanned `.c` files another scanned file
     /// `#include`s (`ProjectContext::included_c_paths`).
     included_c_paths: RefCell<Arc<HashSet<String>>>,
+    /// `ProjectContext::include_graph_partial`.
+    include_graph_partial: Cell<bool>,
     /// The file being checked.
     file_path: RefCell<Option<PathBuf>>,
     /// Every function-like macro name across the scanned files
@@ -113,6 +115,7 @@ impl Pre31C {
             includers: RefCell::new(None),
             scanned_headers: RefCell::new(Arc::new(HashSet::new())),
             included_c_paths: RefCell::new(Arc::new(HashSet::new())),
+            include_graph_partial: Cell::new(false),
             file_path: RefCell::new(None),
             function_macro_names: RefCell::new(Arc::new(HashSet::new())),
             macro_aliases: RefCell::new(Arc::new(HashMap::new())),
@@ -163,6 +166,8 @@ impl CertRule for Pre31C {
         *self.includers.borrow_mut() = None;
         *self.scanned_headers.borrow_mut() = context.scanned_header_paths.clone();
         *self.included_c_paths.borrow_mut() = context.included_c_paths.clone();
+        self.include_graph_partial
+            .set(context.include_graph_partial);
         *self.function_macro_names.borrow_mut() = context.function_macro_names.clone();
         *self.macro_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.macro_definitions.borrow_mut() = context.macro_definitions.clone();
@@ -284,6 +289,7 @@ impl CertRule for Pre31C {
             includers: &includers,
             scanned_headers: &self.scanned_headers.borrow(),
             included_c_paths: &self.included_c_paths.borrow(),
+            include_graph_partial: self.include_graph_partial.get(),
             file_path: file_path.as_deref(),
             include_closure: OnceCell::new(),
             unit_closure: OnceCell::new(),
@@ -468,6 +474,8 @@ struct Ctx<'a> {
     scanned_headers: &'a HashSet<String>,
     /// `Pre31C::included_c_paths`.
     included_c_paths: &'a HashSet<String>,
+    /// `ProjectContext::include_graph_partial`.
+    include_graph_partial: bool,
     /// `Pre31C::file_path`.
     file_path: Option<&'a Path>,
     /// This file's include closure, walked the first time a name has more
@@ -544,9 +552,31 @@ impl<'a> Ctx<'a> {
     fn unit_closure(&self) -> Option<&IncludeClosure> {
         self.unit_closure
             .get_or_init(|| {
+                let path = self.file_path?;
+                // A header is compiled in its includers' units, after
+                // whatever they include first. Where no scanned file
+                // includes it, those units are outside the scan: unknown.
+                let translation_unit = crate::files::is_c_translation_unit(path);
+                if !translation_unit
+                    && self
+                        .includers
+                        .get(&crate::analyze::compile_commands::real_path(path))
+                        .is_none_or(|v| v.is_empty())
+                {
+                    return None;
+                }
+                // A graph seeded from fewer files than the prescan read
+                // records only the target's includers. Then only a `.c`
+                // file no scanned file includes is known to be compiled as
+                // its own unit, and its includes are all resolved.
+                if self.include_graph_partial
+                    && (!translation_unit || self.included_by_another_c_file())
+                {
+                    return None;
+                }
                 let layers = [self.include_edges, self.include_edges_beyond];
                 let mut closure =
-                    IncludeClosure::of_including_units(&layers, self.includers, self.file_path?)?;
+                    IncludeClosure::of_including_units(&layers, self.includers, path)?;
                 let mut walked: HashSet<String> = HashSet::new();
                 loop {
                     let pending: Vec<String> = closure
