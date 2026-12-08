@@ -24,27 +24,42 @@ Brandon Arrendondo is the accountable BISSELL Associate for aurora-lint, its mai
 
 .. toctree::
    :maxdepth: 3
-   :caption: Contents
+   :caption: Using aurora-lint
 
    cli-usage
-   suppression
    configuration
    options
    rule-presets
-   cicd-integration
+   suppression
    error-handling
-   upgrading
+   cicd-integration
    interactive-ui
+   upgrading
+
+.. toctree::
+   :maxdepth: 3
+   :caption: Benchmarks and measurement
+
    testing-methodology
    tool-comparison
    juliet-history
-   architecture
+   measurement-notes
    benchmark-setup
    benchmark-running
    reproducing-published-numbers
-   measurement-notes
+
+.. toctree::
+   :maxdepth: 3
+   :caption: Developing aurora-lint
+
+   architecture
    project-structure
    future-rulesets
    contributing
+
+.. toctree::
+   :maxdepth: 3
+   :caption: Reference
+
    licensing
    bibliography
