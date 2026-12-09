@@ -34,10 +34,6 @@ use tree_sitter::Node;
 /// `stdlib_call_effects` contract lists as free of side effects.
 const PURE_LIBRARY_CALLS: &str = "pre31_listed_library_calls_pure";
 
-/// An include graph: a file's real path to what its `#include` lines name
-/// (`ProjectContext::include_edges`).
-type IncludeEdges = HashMap<String, Vec<String>>;
-
 pub struct Pre31C {
     /// Function-like macro definitions from the cross-file prescan
     /// (`ProjectContext::function_macros`) — needed because an unsafe
@@ -53,20 +49,9 @@ pub struct Pre31C {
     /// The resolved include graph (`ProjectContext::include_edges`), for the
     /// closure of the file being checked.
     include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
-    /// The include edges that resolved beyond the search path
-    /// (`ProjectContext::include_edges_beyond_search_path`).
-    include_edges_beyond: RefCell<Arc<HashMap<String, Vec<String>>>>,
-    /// The reverse of both edge layers (`IncludeClosure::includers_of`),
-    /// built the first time a file's translation units are walked.
-    includers: RefCell<Option<Arc<IncludeEdges>>>,
-    /// The real paths of the scanned files that are not `.c` files
-    /// (`ProjectContext::scanned_header_paths`).
-    scanned_headers: RefCell<Arc<HashSet<String>>>,
     /// The real paths of the scanned `.c` files another scanned file
     /// `#include`s (`ProjectContext::included_c_paths`).
     included_c_paths: RefCell<Arc<HashSet<String>>>,
-    /// `ProjectContext::include_graph_partial`.
-    include_graph_partial: Cell<bool>,
     /// `ProjectContext::header_declared_functions`: the names a scanned
     /// header declares as functions.
     header_functions: RefCell<Arc<HashSet<String>>>,
@@ -114,11 +99,7 @@ impl Pre31C {
             function_macros: RefCell::new(Arc::new(HashMap::new())),
             function_macro_arms: RefCell::new(Arc::new(HashMap::new())),
             include_edges: RefCell::new(Arc::new(HashMap::new())),
-            include_edges_beyond: RefCell::new(Arc::new(HashMap::new())),
-            includers: RefCell::new(None),
-            scanned_headers: RefCell::new(Arc::new(HashSet::new())),
             included_c_paths: RefCell::new(Arc::new(HashSet::new())),
-            include_graph_partial: Cell::new(false),
             header_functions: RefCell::new(Arc::new(HashSet::new())),
             file_path: RefCell::new(None),
             function_macro_names: RefCell::new(Arc::new(HashSet::new())),
@@ -166,12 +147,7 @@ impl CertRule for Pre31C {
         *self.function_macros.borrow_mut() = context.function_macros.clone();
         *self.function_macro_arms.borrow_mut() = context.function_macro_arms.clone();
         *self.include_edges.borrow_mut() = context.include_edges.clone();
-        *self.include_edges_beyond.borrow_mut() = context.include_edges_beyond_search_path.clone();
-        *self.includers.borrow_mut() = None;
-        *self.scanned_headers.borrow_mut() = context.scanned_header_paths.clone();
         *self.included_c_paths.borrow_mut() = context.included_c_paths.clone();
-        self.include_graph_partial
-            .set(context.include_graph_partial);
         *self.header_functions.borrow_mut() = context.header_declared_functions.clone();
         *self.function_macro_names.borrow_mut() = context.function_macro_names.clone();
         *self.macro_aliases.borrow_mut() = context.macro_aliases.clone();
@@ -250,13 +226,6 @@ impl CertRule for Pre31C {
             }
         }
         let include_edges = self.include_edges.borrow();
-        let include_edges_beyond = self.include_edges_beyond.borrow();
-        let includers = Arc::clone(self.includers.borrow_mut().get_or_insert_with(|| {
-            Arc::new(IncludeClosure::includers_of(&[
-                &include_edges,
-                &include_edges_beyond,
-            ]))
-        }));
         let file_path = self.file_path.borrow();
         let names_known = effects
             .as_ref()
@@ -290,15 +259,10 @@ impl CertRule for Pre31C {
             site: Cell::new((0, 0)),
             project_arms: &project_arms,
             include_edges: &include_edges,
-            include_edges_beyond: &include_edges_beyond,
-            includers: &includers,
-            scanned_headers: &self.scanned_headers.borrow(),
             included_c_paths: &self.included_c_paths.borrow(),
-            include_graph_partial: self.include_graph_partial.get(),
             header_functions: &self.header_functions.borrow(),
             file_path: file_path.as_deref(),
             include_closure: OnceCell::new(),
-            unit_closure: OnceCell::new(),
             aliases: &aliases,
             definitions: &self.macro_definitions.borrow(),
             own_definitions: OnceCell::new(),
@@ -472,16 +436,8 @@ struct Ctx<'a> {
     project_arms: &'a HashMap<String, Vec<ProjectMacroArm>>,
     /// `Pre31C::include_edges`.
     include_edges: &'a HashMap<String, Vec<String>>,
-    /// `Pre31C::include_edges_beyond`.
-    include_edges_beyond: &'a HashMap<String, Vec<String>>,
-    /// `Pre31C::includers`.
-    includers: &'a HashMap<String, Vec<String>>,
-    /// `Pre31C::scanned_headers`.
-    scanned_headers: &'a HashSet<String>,
     /// `Pre31C::included_c_paths`.
     included_c_paths: &'a HashSet<String>,
-    /// `ProjectContext::include_graph_partial`.
-    include_graph_partial: bool,
     /// `Pre31C::header_functions`.
     header_functions: &'a HashSet<String>,
     /// `Pre31C::file_path`.
@@ -489,10 +445,6 @@ struct Ctx<'a> {
     /// This file's include closure, walked the first time a name has more
     /// than one project definition to choose between.
     include_closure: OnceCell<Option<IncludeClosure>>,
-    /// What the translation units compiling this file may include
-    /// ([`IncludeClosure::of_including_units`]), walked the first time a
-    /// name the project defines is called.
-    unit_closure: OnceCell<Option<IncludeClosure>>,
     aliases: &'a HashMap<String, String>,
     /// `Pre31C::macro_definitions`.
     definitions: &'a HashMap<String, Vec<MacroDefinition>>,
@@ -549,92 +501,6 @@ impl<'a> Ctx<'a> {
             .as_ref()
     }
 
-    /// What the translation units compiling this file may include, walked
-    /// once; `None` when the include graph has no edge out of the file or
-    /// into it. An `#include` that resolved to no file may name any scanned
-    /// file whose path ends with its spelling (a `"sqliteInt.h"` that
-    /// another build's `-I` finds), so each such file is walked too, and
-    /// whatever it includes may be included. Where such a file's own
-    /// `#include` lines were never recorded, what it includes is unknown,
-    /// so the units may include anything.
-    fn unit_closure(&self) -> Option<&IncludeClosure> {
-        self.unit_closure
-            .get_or_init(|| {
-                let path = self.file_path?;
-                // A header is compiled in its includers' units, after
-                // whatever they include first. Where no scanned file
-                // includes it, those units are outside the scan: unknown.
-                let translation_unit = crate::files::is_c_translation_unit(path);
-                if !translation_unit
-                    && self
-                        .includers
-                        .get(&crate::analyze::compile_commands::real_path(path))
-                        .is_none_or(|v| v.is_empty())
-                {
-                    return None;
-                }
-                // A graph seeded from fewer files than the prescan read
-                // records only the target's includers. Then only a `.c`
-                // file no scanned file includes is known to be compiled as
-                // its own unit, and its includes are all resolved.
-                if self.include_graph_partial
-                    && (!translation_unit || self.included_by_another_c_file())
-                {
-                    return None;
-                }
-                let layers = [self.include_edges, self.include_edges_beyond];
-                let mut closure =
-                    IncludeClosure::of_including_units(&layers, self.includers, path)?;
-                let mut walked: HashSet<String> = HashSet::new();
-                loop {
-                    let pending: Vec<String> = closure
-                        .unresolved
-                        .iter()
-                        .filter(|s| walked.insert((*s).clone()))
-                        .cloned()
-                        .collect();
-                    if pending.is_empty() || closure.any {
-                        break;
-                    }
-                    let names = |file: &&String| {
-                        pending.iter().any(|spelling| {
-                            file.strip_suffix(spelling.as_str())
-                                .is_some_and(|dir| dir.ends_with('/'))
-                        })
-                    };
-                    if self
-                        .scanned_headers
-                        .iter()
-                        .filter(names)
-                        .any(|file| !layers.iter().any(|edges| edges.contains_key(file)))
-                    {
-                        closure.any = true;
-                        break;
-                    }
-                    let named: Vec<&String> = layers
-                        .iter()
-                        .flat_map(|edges| edges.keys())
-                        .filter(|file| {
-                            !closure.files.contains(*file)
-                                && pending.iter().any(|spelling| {
-                                    file.strip_suffix(spelling.as_str())
-                                        .is_some_and(|dir| dir.ends_with('/'))
-                                })
-                        })
-                        .collect();
-                    for file in named {
-                        if let Some(more) = IncludeClosure::of_layers(&layers, Path::new(file)) {
-                            closure.files.extend(more.files);
-                            closure.unresolved.extend(more.unresolved);
-                            closure.any |= more.any;
-                        }
-                    }
-                }
-                Some(closure)
-            })
-            .as_ref()
-    }
-
     /// Whether the scan gives `name` a meaning besides a function-like
     /// macro: an object-like macro naming something else (`#define
     /// get4byte sqlite3Get4byte`), a function it defines, or one a header
@@ -674,26 +540,7 @@ impl<'a> Ctx<'a> {
         if let Some(arms) = local.as_ref().filter(|a| !a.is_empty()) {
             return InForce::Arms(arms.clone());
         }
-        if let Some(entries) = self.project_arms.get(name).filter(|a| !a.is_empty()) {
-            // A definition only files this one's translation units never
-            // include make is not this name here (ADR-0006): another program's
-            // `get4byte(x)` macro in a tool's source leaves the library's
-            // `get4byte` function alone. Only where the scan gives the name
-            // that other meaning: a `.c` file compiled inside an includer the
-            // scan never read (one outside every `-d`, or left out) still
-            // sees that includer's macros. Every reachable definition, and
-            // every one where the units are unknown, is judged below.
-            if let Some(unit) = self
-                .unit_closure()
-                .filter(|_| self.names_something_else(name))
-            {
-                if !entries
-                    .iter()
-                    .any(|e| e.files.iter().any(|f| unit.may_include(f)))
-                {
-                    return InForce::Undefined;
-                }
-            }
+        if self.project_arms.get(name).is_some_and(|a| !a.is_empty()) {
             let closure = if self.project_arms.get(name).is_some_and(|a| a.len() > 1) {
                 self.include_closure()
             } else {

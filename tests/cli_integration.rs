@@ -7340,12 +7340,22 @@ fn pre31_macro_through_an_includer_above_the_scanned_directory_applies() {
     }
 }
 
-/// A header's macro the file's translation unit never includes is another
-/// program's: `main.c` includes only `util.h`, where `twice` is a function.
+/// A `.c` target outside every `-d` directory, compiled inside `lib/core.c`
+/// after `twice.h`, where another program's `.c` file in the scan makes
+/// `twice` a function: that meaning is in a translation unit `part.c` is
+/// not compiled in, so the includer's macro still applies.
 #[test]
-fn pre31_macro_in_a_header_the_file_never_includes_does_not_apply() {
-    let violations = pre31_crossfile_violations("macro_in_a_header_the_file_never_includes");
-    assert!(violations.is_empty(), "{:?}", violations);
+fn pre31_macro_through_an_unread_includer_beside_a_function_of_the_name_applies() {
+    let project = fixtures()
+        .join("crossfile_pre31/includer_beside_the_scanned_directory_and_a_function_of_the_name");
+    let lib = project.join("lib");
+    for target in ["app", "app/part.c"] {
+        let violations = pre31_violations(
+            project.join(target).to_str().unwrap(),
+            &["-d", lib.to_str().unwrap()],
+        );
+        assert_eq!(violations.len(), 1, "{target}: {:?}", violations);
+    }
 }
 
 /// The control: an `#include` this scan cannot resolve may name the
