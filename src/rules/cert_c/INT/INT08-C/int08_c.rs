@@ -705,7 +705,7 @@ impl Int08C {
                 let int_max = (1i128 << (int_bits - 1)) - 1;
                 let leaves_int = |ranges: &VarRangeMap| {
                     const_eval::left_shift_surely_exceeds(expr, source, macros, ranges, int_max)
-                        || negative_left_shift_surely_below(
+                        || const_eval::negative_left_shift_surely_below(
                             expr,
                             source,
                             macros,
@@ -887,45 +887,4 @@ impl Int08C {
 
         false
     }
-}
-
-/// Whether `node`, `a << k` or `a <<= k`, falls below `limit` for every value
-/// its operands' ranges allow: the left operand is negative throughout, and
-/// its greatest value shifted by the least amount is already below `limit`
-/// (`char c = -3; c << 62`). Computed in `i128`, where a shift of an `i64` by
-/// less than 64 cannot wrap; the whole shift's range, which would leave
-/// `i64`, is not formed. The negative counterpart of
-/// `const_eval::left_shift_surely_exceeds`, kept to this rule so INT30-C and
-/// INT32-C, which answer a negative left operand otherwise, do not move. An
-/// amount that may be negative or reach 64 proves nothing.
-fn negative_left_shift_surely_below(
-    node: &Node,
-    source: &str,
-    macros: &MacroConstantMap,
-    var_ranges: &VarRangeMap,
-    limit: i128,
-) -> bool {
-    let shifts = match node.kind() {
-        "binary_expression" | "assignment_expression" => node
-            .child_by_field_name("operator")
-            .is_some_and(|op| matches!(op.kind(), "<<" | "<<=")),
-        _ => false,
-    };
-    if !shifts {
-        return false;
-    }
-    let (Some(left), Some(right)) = (
-        node.child_by_field_name("left"),
-        node.child_by_field_name("right"),
-    ) else {
-        return false;
-    };
-    let range_of = |n: &Node| const_eval::try_evaluate_range(n, source, macros, var_ranges);
-    let (Some(value), Some(amount)) = (range_of(&left), range_of(&right)) else {
-        return false;
-    };
-    if value.max >= 0 || amount.min < 0 || amount.max > 63 {
-        return false;
-    }
-    (i128::from(value.max) << amount.min) < limit
 }

@@ -5654,6 +5654,12 @@ pub fn expression_overflows_signed_vra_with(
         if left_shift_least_exceeds(node, source, |n| range_of(n, var_ranges), i64_max) {
             return true;
         }
+        // The same for a negative left operand: a shift whose greatest value,
+        // computed wide, is below `i64::MIN` (`x <<= 62` with `x` = -3).
+        let i64_min = i128::from(i64::MIN);
+        if left_shift_greatest_below(node, source, |n| range_of(n, var_ranges), i64_min) {
+            return true;
+        }
         if bits == 64 {
             return false;
         }
@@ -5724,6 +5730,63 @@ pub fn left_shift_surely_exceeds(
     limit: i128,
 ) -> bool {
     left_shift_least_exceeds(
+        node,
+        source,
+        |n| try_evaluate_range_inner(n, source, macros, var_ranges, None, None),
+        limit,
+    )
+}
+
+/// Whether `node`, `a << k` or `a <<= k`, falls below `limit` for every
+/// value its operands' ranges allow: the left operand is negative
+/// throughout, and its greatest value shifted by the least amount is already
+/// below `limit`. Computed in `i128`, where a shift of an `i64` by less than
+/// 64 cannot wrap; the whole shift's range, which would leave `i64`, is not
+/// formed. The negative counterpart of [`left_shift_least_exceeds`]. An
+/// amount that may be negative or reach 64 proves nothing.
+fn left_shift_greatest_below(
+    node: &Node,
+    source: &str,
+    range_of: impl Fn(&Node) -> Option<ValueRange>,
+    limit: i128,
+) -> bool {
+    let shifts = match node.kind() {
+        "binary_expression" => is_left_shift(node, source),
+        "assignment_expression" => node
+            .child_by_field_name("operator")
+            .is_some_and(|op| op.kind() == "<<="),
+        _ => false,
+    };
+    if !shifts {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    let (Some(value), Some(amount)) = (range_of(&left), range_of(&right)) else {
+        return false;
+    };
+    if value.max >= 0 || amount.min < 0 || amount.max > 63 {
+        return false;
+    }
+    (i128::from(value.max) << amount.min) < limit
+}
+
+/// [`left_shift_greatest_below`] with the operands' ranges read from
+/// `var_ranges`: whether `a << k` or `a <<= k` surely falls below `limit`
+/// (`char c = -3; c << 62`), for a caller whose range of the whole shift
+/// came back empty because a corner left `i64`.
+pub fn negative_left_shift_surely_below(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    limit: i128,
+) -> bool {
+    left_shift_greatest_below(
         node,
         source,
         |n| try_evaluate_range_inner(n, source, macros, var_ranges, None, None),
