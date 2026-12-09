@@ -65,6 +65,12 @@ impl CertRule for Pos50C {
         *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
+    fn set_file_path(&self, path: &std::path::Path) {
+        if let Some(project) = self.project.borrow_mut().as_mut() {
+            project.set_file(path);
+        }
+    }
+
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
         let mut violations = Vec::new();
         self.check_node(node, source, &mut violations);

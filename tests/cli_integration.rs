@@ -6570,6 +6570,63 @@ fn a_call_under_a_macro_a_config_header_sets_is_left_to_the_projects_signal() {
 }
 
 #[test]
+fn a_call_under_a_macro_an_unseen_header_may_set_is_left_to_the_projects_signal() {
+    // The config.h of the test above lives outside the scanned tree. Found
+    // with -I, it is read and NO_SIG is no build flag. Not found, it may
+    // still define NO_SIG wherever B is undefined, so no build is shown to
+    // compile the call without a.c's signal(). Either way, CON37-C stays
+    // silent.
+    let dir = tempfile::tempdir().unwrap();
+    let scan = dir.path().join("scan");
+    let inc = dir.path().join("inc");
+    std::fs::create_dir_all(&scan).unwrap();
+    std::fs::create_dir_all(&inc).unwrap();
+    std::fs::write(
+        scan.join("a.c"),
+        "#include <signal.h>\ntypedef void (*sh_t)(int);\n#ifdef B\n\
+         sh_t signal(int s, sh_t h) { (void)s; return h; }\n#endif\n",
+    )
+    .unwrap();
+    let user = |include: &str| {
+        format!(
+            "{include}#include <pthread.h>\n#include <signal.h>\n\
+             static void on_term(int sig) {{ (void)sig; }}\n\
+             static void *poller(void *arg) {{ return arg; }}\n\
+             #ifndef NO_SIG\n\
+             int start(void) {{ pthread_t t; signal(SIGTERM, on_term); pthread_create(&t, 0, poller, 0); return pthread_join(t, 0); }}\n\
+             #endif\n"
+        )
+    };
+    std::fs::write(
+        inc.join("config.h"),
+        "#ifndef B\n#define NO_SIG 1\n#endif\n",
+    )
+    .unwrap();
+    let scan_with = |extra: &[&str]| -> Vec<String> {
+        let root = scan.to_str().unwrap();
+        let mut args = vec![root, "-d", root, "--rules", "CON37-C"];
+        args.extend_from_slice(extra);
+        let (_, stdout, stderr) = run_aurora_lint(&args);
+        assert!(!stderr.contains("error"), "stderr: {stderr}");
+        stdout
+            .lines()
+            .filter(|l| l.contains("] ") && l.contains("-C: "))
+            .map(str::to_string)
+            .collect()
+    };
+    std::fs::write(scan.join("user.c"), user("#include \"config.h\"\n")).unwrap();
+    let found = scan_with(&["-I", inc.to_str().unwrap()]);
+    assert!(found.is_empty(), "{found:?}");
+    let found = scan_with(&[]);
+    assert!(found.is_empty(), "{found:?}");
+    // Without the include, NO_SIG is a build flag: a build with neither B
+    // nor NO_SIG calls the library's signal().
+    std::fs::write(scan.join("user.c"), user("")).unwrap();
+    let found = scan_with(&[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
 fn a_literal_origin_found_with_depth_to_spare_reaches_a_later_write() {
     // The writes through p1 and p2 ask first whether v may hold F's literal.
     // z's write asks about F with more depth left and must still be found:

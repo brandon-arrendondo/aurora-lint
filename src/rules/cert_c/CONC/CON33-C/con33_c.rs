@@ -52,6 +52,12 @@ impl CertRule for Con33C {
         *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
+    fn set_file_path(&self, path: &std::path::Path) {
+        if let Some(project) = self.project.borrow_mut().as_mut() {
+            project.set_file(path);
+        }
+    }
+
     fn scan(&self, node: &Node, source: &str, violations: &mut Vec<RuleViolation>) {
         self.check_node(node, source, violations);
     }

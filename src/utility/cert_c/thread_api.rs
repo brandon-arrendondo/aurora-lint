@@ -31,7 +31,7 @@
 //! RTOS kernel's source defines them as the profile describes.
 
 use crate::analyze::check_macros::collect_conditional_macro_names;
-use crate::analyze::context::{ProjectContext, ScopedTable};
+use crate::analyze::context::{IncludeClosure, ProjectContext, ScopedTable};
 use crate::analyze::dead_regions::{enclosing_arms, DeadRegions, EnclosingArm};
 use crate::analyze::function_summary::{DefinitionFacts, FunctionSummary};
 use crate::analyze::init_state::file_proven_dead_lines;
@@ -51,6 +51,7 @@ use lang_parsing_substrate::query;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -730,6 +731,14 @@ pub struct ProjectFunctions {
     defined_macros: Arc<HashSet<String>>,
     /// [`ProjectContext::undefined_macro_names`].
     undefined_macros: Arc<HashSet<String>>,
+    /// [`ProjectContext::include_edges`].
+    include_edges: Arc<HashMap<String, Vec<String>>>,
+    /// [`ProjectContext::include_edges_beyond_search_path`].
+    include_edges_beyond_search_path: Arc<HashMap<String, Vec<String>>>,
+    /// The file being checked ([`ProjectFunctions::set_file`]).
+    file: Option<PathBuf>,
+    /// [`ProjectFunctions::reaches_unseen_header`], asked once per file.
+    unseen_header: OnceCell<bool>,
 }
 
 impl ProjectFunctions {
@@ -739,7 +748,18 @@ impl ProjectFunctions {
             summaries: context.function_summaries.clone(),
             defined_macros: Arc::clone(&context.defined_macro_names),
             undefined_macros: Arc::clone(&context.undefined_macro_names),
+            include_edges: Arc::clone(&context.include_edges),
+            include_edges_beyond_search_path: Arc::clone(&context.include_edges_beyond_search_path),
+            file: None,
+            unseen_header: OnceCell::new(),
         }
+    }
+
+    /// Name the file the calls asked about are in, as a rule's
+    /// `set_file_path` receives it.
+    pub fn set_file(&mut self, path: &Path) {
+        self.file = Some(path.to_path_buf());
+        self.unseen_header = OnceCell::new();
     }
 
     /// The prescan's function summaries, scoped to this file.
@@ -757,6 +777,138 @@ impl ProjectFunctions {
     fn directive_sets(&self, name: &str) -> bool {
         self.defined_macros.contains(name) || self.undefined_macros.contains(name)
     }
+
+    /// Whether the file being checked may include a header nothing in the
+    /// scan shows: a computed `#include`, or one that resolved to no file and
+    /// names neither a scanned file nor a C standard or POSIX header
+    /// ([`IncludeClosure`]). Such a header (a `config.h` outside the scan)
+    /// may set any macro the file's conditionals read, so no macro there is
+    /// known to be a build flag. `false` with no file named, or when the
+    /// include graph has no edge out of the file.
+    fn reaches_unseen_header(&self) -> bool {
+        *self.unseen_header.get_or_init(|| {
+            let Some(path) = &self.file else {
+                return false;
+            };
+            let layers = [
+                self.include_edges.as_ref(),
+                self.include_edges_beyond_search_path.as_ref(),
+            ];
+            let Some(closure) = IncludeClosure::of_layers(&layers, path)
+                .or_else(|| IncludeClosure::of_forced_includes(&layers))
+            else {
+                return false;
+            };
+            closure.any
+                || closure.unresolved.iter().any(|spelling| {
+                    !is_standard_or_posix_header(spelling)
+                        && !closure.files.iter().any(|f| {
+                            f.strip_suffix(spelling.as_str())
+                                .is_some_and(|dir| dir.ends_with('/'))
+                        })
+                })
+        })
+    }
+}
+
+/// Whether `spelling` (an `#include` spelling, `/`-separated) names a
+/// header of the C standard library or of POSIX: one that declares the
+/// implementation's interfaces and sets none of a project's own macros.
+fn is_standard_or_posix_header(spelling: &str) -> bool {
+    const HEADERS: &[&str] = &[
+        // ISO C (C89 through C23).
+        "assert.h",
+        "complex.h",
+        "ctype.h",
+        "errno.h",
+        "fenv.h",
+        "float.h",
+        "inttypes.h",
+        "iso646.h",
+        "limits.h",
+        "locale.h",
+        "math.h",
+        "setjmp.h",
+        "signal.h",
+        "stdalign.h",
+        "stdarg.h",
+        "stdatomic.h",
+        "stdbit.h",
+        "stdbool.h",
+        "stdckdint.h",
+        "stddef.h",
+        "stdint.h",
+        "stdio.h",
+        "stdlib.h",
+        "stdnoreturn.h",
+        "string.h",
+        "tgmath.h",
+        "threads.h",
+        "time.h",
+        "uchar.h",
+        "wchar.h",
+        "wctype.h",
+        // POSIX.1-2017.
+        "aio.h",
+        "arpa/inet.h",
+        "cpio.h",
+        "dirent.h",
+        "dlfcn.h",
+        "fcntl.h",
+        "fmtmsg.h",
+        "fnmatch.h",
+        "ftw.h",
+        "glob.h",
+        "grp.h",
+        "iconv.h",
+        "langinfo.h",
+        "libgen.h",
+        "monetary.h",
+        "mqueue.h",
+        "ndbm.h",
+        "net/if.h",
+        "netdb.h",
+        "netinet/in.h",
+        "netinet/tcp.h",
+        "nl_types.h",
+        "poll.h",
+        "pthread.h",
+        "pwd.h",
+        "regex.h",
+        "sched.h",
+        "search.h",
+        "semaphore.h",
+        "spawn.h",
+        "strings.h",
+        "stropts.h",
+        "sys/ipc.h",
+        "sys/mman.h",
+        "sys/msg.h",
+        "sys/resource.h",
+        "sys/select.h",
+        "sys/sem.h",
+        "sys/shm.h",
+        "sys/socket.h",
+        "sys/stat.h",
+        "sys/statvfs.h",
+        "sys/time.h",
+        "sys/times.h",
+        "sys/types.h",
+        "sys/uio.h",
+        "sys/un.h",
+        "sys/utsname.h",
+        "sys/wait.h",
+        "syslog.h",
+        "tar.h",
+        "termios.h",
+        "trace.h",
+        "ulimit.h",
+        "unistd.h",
+        "utime.h",
+        "utmpx.h",
+        "wordexp.h",
+    ];
+    HEADERS.contains(&spelling)
 }
 
 /// The thread-API operation `call` (a `call_expression`) performs, or `None`
@@ -896,7 +1048,10 @@ fn project_may_supply(
     let directive_set = at.fixed.iter().any(|(n, _)| {
         file.directive_sets(n, source) || project.is_some_and(|p| p.directive_sets(n))
     });
-    found && (!at.expressed || directive_set || !some_build_lacks(&definitions, &at.fixed))
+    // A header nothing in the scan shows may set them too.
+    let unseen = project.is_some_and(ProjectFunctions::reaches_unseen_header);
+    found
+        && (!at.expressed || directive_set || unseen || !some_build_lacks(&definitions, &at.fixed))
 }
 
 /// Whether some build compiles a call whose arms fix `fixed` without any

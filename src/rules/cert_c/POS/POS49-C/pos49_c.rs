@@ -40,6 +40,12 @@ impl CertRule for Pos49C {
         *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
+    fn set_file_path(&self, path: &std::path::Path) {
+        if let Some(project) = self.project.borrow_mut().as_mut() {
+            project.set_file(path);
+        }
+    }
+
     fn check(&self, root: &Node, source: &str) -> Vec<RuleViolation> {
         // Collect actual bit-field names from struct declarations (AST-based)
         let bitfield_names = self.collect_bitfield_names(root, source);

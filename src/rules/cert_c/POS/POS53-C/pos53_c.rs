@@ -105,6 +105,12 @@ impl CertRule for Pos53C {
         *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
+    fn set_file_path(&self, path: &std::path::Path) {
+        if let Some(project) = self.project.borrow_mut().as_mut() {
+            project.set_file(path);
+        }
+    }
+
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {
         let project = self.project.borrow();
         let mut order: Vec<SyncObject> = Vec::new();
