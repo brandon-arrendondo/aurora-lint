@@ -265,7 +265,7 @@ Development Node Setup
 ----------------------
 
 To provision a fresh Ubuntu 24.04 node for working on aurora-lint (as opposed
-to just running benchmarks -- see `Benchmark Setup <benchmark-setup.html>`_
+to just running benchmarks -- see :doc:`benchmark-setup`
 for that), install Ansible first (``sudo apt install -y ansible`` or
 ``pipx install ansible-core`` -- a playbook can't provision the tool it
 runs under), then run:
@@ -300,10 +300,9 @@ an unbounded ``target/`` and a manually-patched ``Cargo.toml`` disabling
 dependency debug info as an ad hoc workaround.
 
 It does not install comparison tools -- cppcheck and clang-tidy (apt
-packages, see `Benchmark Setup <benchmark-setup.html>`_) or Infer/Frama-C
+packages, see :doc:`benchmark-setup`) or Infer/Frama-C
 (``playbooks/install-static-analyzers.yml``) -- clone the real-world
-benchmark checkouts or the Juliet test suite (also `Benchmark Setup
-<benchmark-setup.html>`_ -- a node that only needs the benchmark code as
+benchmark checkouts or the Juliet test suite (also :doc:`benchmark-setup` -- a node that only needs the benchmark code as
 reference, not to run benchmarks, can skip both and just copy an existing
 node's ``$SQC_BENCH_ROOT`` directory over), or install editor/terminal
 conveniences (vim, htop, tmux). A node doing rule-development work that
@@ -313,7 +312,7 @@ dependency of building or testing aurora-lint *itself*, which is this playbook's
 only scope.
 
 Nor does it fetch the reference shadow set (the never-labeled codebases a
-change can be A/B'd over; see `Benchmark Setup <benchmark-setup.html>`_)
+change can be A/B'd over; see :doc:`benchmark-setup`)
 unless asked: it downloads third-party code that only that A/B uses. Opt in
 once with ``-e install_shadow_corpus=true`` (and ``-e shadow_tier=all`` for
 every tier), or run ``playbooks/setup-shadow-corpus.yml`` on its own.

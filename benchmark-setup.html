@@ -20,7 +20,7 @@
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Running Benchmarks" href="benchmark-running.html" />
-    <link rel="prev" title="Analysis Architecture" href="architecture.html" /> 
+    <link rel="prev" title="Measurement Notes" href="measurement-notes.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -42,21 +42,24 @@
   </form>
 </div>
         </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
-              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
-<ul class="current">
+              <p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a></li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="configuration.html">Configuration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="options.html">Policy and Environment Options</a></li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a></li>
-<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul class="current">
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-comparison.html">Comparison To Other Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="juliet-history.html">Juliet Benchmark History</a></li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Benchmark Setup</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#benchmark-host-layout">Benchmark Host Layout</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#installing-comparison-tools">Installing Comparison Tools</a><ul>
@@ -70,6 +73,7 @@
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#reference-shadow-set-optional">Reference Shadow Set (optional)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#juliet-test-suite-setup">Juliet Test Suite Setup</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#benchproctor-setup">BenchProctor Setup</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#the-benchmark-environment">The Benchmark Environment</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#when-the-image-changes">When the image changes</a></li>
 </ul>
@@ -105,16 +109,21 @@
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#output-format-reference">Output Format Reference</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#distributed-benchmarking">Distributed Benchmarking</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#exporting-competitor-results-for-ingest">Exporting competitor results for ingest</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-running.html">Running Benchmarks</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reproducing-published-numbers.html">Reproducing the Published Numbers</a></li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
 <li class="toctree-l1"><a class="reference internal" href="future-rulesets.html">Future Rulesets Beyond CERT C</a></li>
 <li class="toctree-l1"><a class="reference internal" href="contributing.html">Contributing</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a></li>
 <li class="toctree-l1"><a class="reference internal" href="bibliography.html">Bibliography</a></li>
 </ul>
@@ -145,8 +154,8 @@
              
   <section id="benchmark-setup">
 <h1>Benchmark Setup<a class="headerlink" href="#benchmark-setup" title="Link to this heading"></a></h1>
-<p>This section covers installing comparison tools, setting up the Juliet test suite,
-and configuring real-world codebases for benchmarking.</p>
+<p>This section covers installing comparison tools, setting up the Juliet test suite
+and the BenchProctor corpus, and configuring real-world codebases for benchmarking.</p>
 <section id="benchmark-host-layout">
 <h2>Benchmark Host Layout<a class="headerlink" href="#benchmark-host-layout" title="Link to this heading"></a></h2>
 <p>Every machine that runs benchmarks needs one directory –
@@ -155,7 +164,7 @@ checkout. <code class="docutils literal notranslate"><span class="pre">bench/con
 read this from the <code class="docutils literal notranslate"><span class="pre">SQC_BENCH_ROOT</span></code> environment variable, or from a
 <code class="docutils literal notranslate"><span class="pre">.env</span></code> file at the repo root (copy <code class="docutils literal notranslate"><span class="pre">.env.example</span></code> – it’s gitignored, so
 each machine sets its own).</p>
-<p>To provision a fresh node, run the Ansible playbook (clones and pins every
+<p>To provision a fresh machine, run the Ansible playbook (clones and pins every
 real-world codebases; does not fetch Juliet – see below):</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>ansible-playbook<span class="w"> </span>playbooks/setup-benchmark-repos.yml<span class="w"> </span>-i<span class="w"> </span><span class="s2">&quot;localhost,&quot;</span><span class="w"> </span>-c<span class="w"> </span><span class="nb">local</span>
 <span class="c1"># Or a different root:</span>
@@ -379,6 +388,75 @@ are generated by <code class="docutils literal notranslate"><span class="pre">sc
 committed, so that directory is nearly empty in a fresh clone.
 <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">bench</span> <span class="pre">juliet</span></code> runs the script for you before every run, which
 also refreshes <code class="docutils literal notranslate"><span class="pre">data/rule_cwe_map.json</span></code>.</p>
+</section>
+<section id="benchproctor-setup">
+<h2>BenchProctor Setup<a class="headerlink" href="#benchproctor-setup" title="Link to this heading"></a></h2>
+<p><a class="reference external" href="https://github.com/TheAuditorTool/BenchProctor">BenchProctor</a> is an
+open benchmark corpus for static analysis tools, maintained by Code Reality
+Labs, licensed Apache-2.0 and published in dated releases. The aurora-lint
+project runs it alongside Juliet. Its C cases come in two folders,
+<code class="docutils literal notranslate"><span class="pre">standalone</span></code> (C17) and <code class="docutils literal notranslate"><span class="pre">standalone-legacy</span></code> (C99). Upstream draws each
+folder separately, so the two hold different cases, not one set written
+twice. Each folder has its own answer key, <code class="docutils literal notranslate"><span class="pre">expectedresults-&lt;dataset&gt;.csv</span></code>,
+which labels each case file vulnerable or safe and gives its CWE. The key
+is named for the release’s dataset, which can differ from the release name:
+release 2026.11.22.1 ships <code class="docutils literal notranslate"><span class="pre">expectedresults-2026.11.22.csv</span></code>. A case file’s
+name does not say whether the case is vulnerable or safe; only the key does.</p>
+<p>From v0.8.0, each aurora-lint release names the one BenchProctor release it
+is checked against, pinned by its name and the upstream commit. The pin for
+v0.8.0 is BenchProctor release 2026.11.22.1, commit
+<code class="docutils literal notranslate"><span class="pre">0887c7d1e8807e849c24dd6af8fd7210b6c16a2f</span></code>. A newer
+BenchProctor release is a new benchmark: its scores do not compare with an
+older release’s. Upstream also asks that no score be reported against a
+withdrawn release; its README lists them.</p>
+<p>The setup playbook does not fetch BenchProctor. Clone it next to Juliet,
+check out the pinned commit, and verify the C files against upstream’s
+checksums:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span><span class="nv">$SQC_BENCH_ROOT</span>/benchmarks<span class="w">   </span><span class="c1"># default: ~/toolchain/benchmarks</span>
+git<span class="w"> </span>clone<span class="w"> </span>https://github.com/TheAuditorTool/BenchProctor.git<span class="w"> </span>benchproctor
+<span class="nb">cd</span><span class="w"> </span>benchproctor
+git<span class="w"> </span>checkout<span class="w"> </span>--detach<span class="w"> </span>0887c7d1e8807e849c24dd6af8fd7210b6c16a2f
+<span class="o">(</span><span class="nb">cd</span><span class="w"> </span>Benchmarks<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>grep<span class="w"> </span><span class="s1">&#39; standalone/c/&#39;</span><span class="w"> </span>SHASUMS256.txt<span class="w"> </span><span class="p">|</span><span class="w"> </span>sha256sum<span class="w"> </span>-c<span class="w"> </span>--quiet<span class="w"> </span>-<span class="o">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">SHASUMS256.txt</span></code> covers every language in the release; the <code class="docutils literal notranslate"><span class="pre">grep</span></code>
+checks only the C files, and dropping it checks them all.</p>
+<p>Some C cases include SQLite, libcurl or OpenSSL headers, and BenchProctor’s
+README names the development packages that provide them. aurora-lint does
+not need them to parse a case, and reads a header only when it is on its
+search path. A run gives it the pinned header set for these libraries as
+<code class="docutils literal notranslate"><span class="pre">-I</span></code> directories, not through <code class="docutils literal notranslate"><span class="pre">--system-includes</span></code>, so the headers a host
+happens to have installed never enter the scan. Whether a run reads them
+changes what it knows about the library calls, so record it with the run;
+the header set is part of a run’s pin
+(<code class="docutils literal notranslate"><span class="pre">docs/adr/0018-a-benchmark-run-is-pinned-by-five-things.md</span></code>).</p>
+<p>Scan each C folder’s <code class="docutils literal notranslate"><span class="pre">testcode</span></code> directory with the folder’s
+<code class="docutils literal notranslate"><span class="pre">compile_commands.json</span></code>, whose <code class="docutils literal notranslate"><span class="pre">-std=</span></code> declares the folder’s C edition
+(without it the edition is undeclared; see <a class="reference internal" href="configuration.html"><span class="doc">Configuration</span></a>), give each
+directory of the header set with <code class="docutils literal notranslate"><span class="pre">-I</span></code>, and export SARIF. The rule
+entries in aurora-lint’s SARIF carry <code class="docutils literal notranslate"><span class="pre">external/cwe/cwe-NNN</span></code> tags, which
+is how BenchProctor’s own scorer matches a finding to a case’s CWE. Then
+score the SARIF against that folder’s answer key with the scorer
+BenchProctor ships:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">C</span><span class="o">=</span>Benchmarks/standalone/c
+aurora-lint<span class="w"> </span><span class="nv">$C</span>/standalone/testcode<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--compile-commands<span class="w"> </span><span class="nv">$C</span>/standalone/compile_commands.json<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-I<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$HEADER_SET</span><span class="s2">&quot;</span><span class="w"> </span>-e<span class="w"> </span>standalone.sarif
+python3<span class="w"> </span><span class="nv">$C</span>/score_sarif.py<span class="w"> </span>standalone.sarif<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span><span class="nv">$C</span>/standalone/expectedresults-2026.11.22.csv
+</pre></div>
+</div>
+<p>Repeat for <code class="docutils literal notranslate"><span class="pre">standalone-legacy</span></code>.</p>
+<p>Read the score for what it is. The answer key works at file level: a case
+counts as found when any finding in its file names its CWE, so agreement
+there is weaker evidence than a line-level verdict. The scorer matches the
+CWE exactly, so a finding tagged with a parent or child of the case’s CWE
+does not count. The score is therefore a CWE-matched, file-level figure,
+not CERT C precision or recall; how a CWE-labelled benchmark is used for
+CERT C is in <code class="docutils literal notranslate"><span class="pre">docs/adr/0020-cert-use-of-cwe-benchmarks-and-a-cwe-oracle.md</span></code>
+and <code class="docutils literal notranslate"><span class="pre">docs/design/cert-cwe-readings.md</span></code>. <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">bench</span></code> does not run
+BenchProctor; a result taken this way describes your run, as any local run
+does (<code class="docutils literal notranslate"><span class="pre">docs/adr/0004-postgres-is-the-single-source-of-truth.md</span></code>).</p>
 </section>
 <section id="the-benchmark-environment">
 <h2>The Benchmark Environment<a class="headerlink" href="#the-benchmark-environment" title="Link to this heading"></a></h2>
@@ -1232,11 +1310,6 @@ them. Opt-in brules entries are not tagged.</p>
 </pre></div>
 </div>
 </section>
-<section id="distributed-benchmarking">
-<h2>Distributed Benchmarking<a class="headerlink" href="#distributed-benchmarking" title="Link to this heading"></a></h2>
-<p>Multi-host runs belong to the maintainer’s <code class="docutils literal notranslate"><span class="pre">benchmarking_db</span></code> infrastructure,
-not to this repo.</p>
-</section>
 <section id="exporting-competitor-results-for-ingest">
 <h2>Exporting competitor results for ingest<a class="headerlink" href="#exporting-competitor-results-for-ingest" title="Link to this heading"></a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">bench/competitors.py</span></code> writes one JSON blob per run into
@@ -1279,7 +1352,7 @@ on the same host.</p>
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="architecture.html" class="btn btn-neutral float-left" title="Analysis Architecture" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="measurement-notes.html" class="btn btn-neutral float-left" title="Measurement Notes" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="benchmark-running.html" class="btn btn-neutral float-right" title="Running Benchmarks" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 

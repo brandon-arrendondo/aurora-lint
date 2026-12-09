@@ -42,25 +42,31 @@
   </form>
 </div>
         </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
-              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
-<ul class="current">
+              <p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a></li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="configuration.html">Configuration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="options.html">Policy and Environment Options</a></li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a></li>
-<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-comparison.html">Comparison To Other Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="juliet-history.html">Juliet Benchmark History</a></li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-setup.html">Benchmark Setup</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-running.html">Running Benchmarks</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reproducing-published-numbers.html">Reproducing the Published Numbers</a></li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
 <li class="toctree-l1"><a class="reference internal" href="future-rulesets.html">Future Rulesets Beyond CERT C</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Contributing</a><ul>
@@ -74,6 +80,9 @@
 <li class="toctree-l2"><a class="reference internal" href="#development-node-setup">Development Node Setup</a></li>
 </ul>
 </li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a></li>
 <li class="toctree-l1"><a class="reference internal" href="bibliography.html">Bibliography</a></li>
 </ul>
@@ -337,7 +346,7 @@ restore them from an earlier <code class="docutils literal notranslate"><span cl
 <section id="development-node-setup">
 <h2>Development Node Setup<a class="headerlink" href="#development-node-setup" title="Link to this heading"></a></h2>
 <p>To provision a fresh Ubuntu 24.04 node for working on aurora-lint (as opposed
-to just running benchmarks – see <a class="reference external" href="benchmark-setup.html">Benchmark Setup</a>
+to just running benchmarks – see <a class="reference internal" href="benchmark-setup.html"><span class="doc">Benchmark Setup</span></a>
 for that), install Ansible first (<code class="docutils literal notranslate"><span class="pre">sudo</span> <span class="pre">apt</span> <span class="pre">install</span> <span class="pre">-y</span> <span class="pre">ansible</span></code> or
 <code class="docutils literal notranslate"><span class="pre">pipx</span> <span class="pre">install</span> <span class="pre">ansible-core</span></code> – a playbook can’t provision the tool it
 runs under), then run:</p>
@@ -368,9 +377,9 @@ this (2026-08-31): one had the cron, one didn’t, and the one without it had
 an unbounded <code class="docutils literal notranslate"><span class="pre">target/</span></code> and a manually-patched <code class="docutils literal notranslate"><span class="pre">Cargo.toml</span></code> disabling
 dependency debug info as an ad hoc workaround.</p>
 <p>It does not install comparison tools – cppcheck and clang-tidy (apt
-packages, see <a class="reference external" href="benchmark-setup.html">Benchmark Setup</a>) or Infer/Frama-C
+packages, see <a class="reference internal" href="benchmark-setup.html"><span class="doc">Benchmark Setup</span></a>) or Infer/Frama-C
 (<code class="docutils literal notranslate"><span class="pre">playbooks/install-static-analyzers.yml</span></code>) – clone the real-world
-benchmark checkouts or the Juliet test suite (also <a class="reference external" href="benchmark-setup.html">Benchmark Setup</a> – a node that only needs the benchmark code as
+benchmark checkouts or the Juliet test suite (also <a class="reference internal" href="benchmark-setup.html"><span class="doc">Benchmark Setup</span></a> – a node that only needs the benchmark code as
 reference, not to run benchmarks, can skip both and just copy an existing
 node’s <code class="docutils literal notranslate"><span class="pre">$SQC_BENCH_ROOT</span></code> directory over), or install editor/terminal
 conveniences (vim, htop, tmux). A node doing rule-development work that
@@ -379,7 +388,7 @@ compares aurora-lint’s output against these tools’ still needs
 dependency of building or testing aurora-lint <em>itself</em>, which is this playbook’s
 only scope.</p>
 <p>Nor does it fetch the reference shadow set (the never-labeled codebases a
-change can be A/B’d over; see <a class="reference external" href="benchmark-setup.html">Benchmark Setup</a>)
+change can be A/B’d over; see <a class="reference internal" href="benchmark-setup.html"><span class="doc">Benchmark Setup</span></a>)
 unless asked: it downloads third-party code that only that A/B uses. Opt in
 once with <code class="docutils literal notranslate"><span class="pre">-e</span> <span class="pre">install_shadow_corpus=true</span></code> (and <code class="docutils literal notranslate"><span class="pre">-e</span> <span class="pre">shadow_tier=all</span></code> for
 every tier), or run <code class="docutils literal notranslate"><span class="pre">playbooks/setup-shadow-corpus.yml</span></code> on its own.</p>

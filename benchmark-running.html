@@ -42,21 +42,24 @@
   </form>
 </div>
         </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
-              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
-<ul class="current">
+              <p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a></li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="configuration.html">Configuration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="options.html">Policy and Environment Options</a></li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a></li>
-<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul class="current">
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-comparison.html">Comparison To Other Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="juliet-history.html">Juliet Benchmark History</a></li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-setup.html">Benchmark Setup</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Running Benchmarks</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#benchmark-infrastructure">Benchmark Infrastructure</a><ul>
@@ -102,10 +105,16 @@
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="reproducing-published-numbers.html">Reproducing the Published Numbers</a></li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
 <li class="toctree-l1"><a class="reference internal" href="future-rulesets.html">Future Rulesets Beyond CERT C</a></li>
 <li class="toctree-l1"><a class="reference internal" href="contributing.html">Contributing</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a></li>
 <li class="toctree-l1"><a class="reference internal" href="bibliography.html">Bibliography</a></li>
 </ul>
@@ -144,7 +153,10 @@ mode). Those results describe your runs; official numbers come only from the
 <section id="benchmark-infrastructure">
 <h2>Benchmark Infrastructure<a class="headerlink" href="#benchmark-infrastructure" title="Link to this heading"></a></h2>
 <p>The harness is the <code class="docutils literal notranslate"><span class="pre">bench/</span></code> package; <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">bench</span> <span class="pre">--help</span></code> lists every
-subcommand. The Juliet and real-world commands are described below.</p>
+subcommand. The Juliet and real-world commands are described below.
+BenchProctor, which runs alongside Juliet, is scanned directly and scored
+with its own scorer; see the BenchProctor section of
+<a class="reference internal" href="benchmark-setup.html"><span class="doc">Benchmark Setup</span></a>.</p>
 <section id="sqlite-schema">
 <h3>SQLite Schema<a class="headerlink" href="#sqlite-schema" title="Link to this heading"></a></h3>
 <table class="docutils align-default">
@@ -380,9 +392,7 @@ Windows SDK/CRT header tree, which must be provisioned first – see
 <p>Remote-host execution (SSH) and background/concurrent run tracking
 existed in this module’s MCP-server predecessor and were deliberately
 dropped when it became a plain synchronous script – neither applies to
-one person running one benchmark locally. If you need to run against a
-fleet of remote hosts, that’s the kind of thing the maintainer’s
-<code class="docutils literal notranslate"><span class="pre">benchmarking_db</span></code> infrastructure is for, not this repo.</p>
+one person running one benchmark locally.</p>
 </div>
 <section id="per-codebase-rule-configs">
 <h3>Per-Codebase Rule Configs<a class="headerlink" href="#per-codebase-rule-configs" title="Link to this heading"></a></h3>

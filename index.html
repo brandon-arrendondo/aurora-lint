@@ -41,28 +41,37 @@
   </form>
 </div>
         </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
-              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+              <p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a></li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="configuration.html">Configuration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="options.html">Policy and Environment Options</a></li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a></li>
-<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-comparison.html">Comparison To Other Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="juliet-history.html">Juliet Benchmark History</a></li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-setup.html">Benchmark Setup</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-running.html">Running Benchmarks</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reproducing-published-numbers.html">Reproducing the Published Numbers</a></li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
 <li class="toctree-l1"><a class="reference internal" href="future-rulesets.html">Future Rulesets Beyond CERT C</a></li>
 <li class="toctree-l1"><a class="reference internal" href="contributing.html">Contributing</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a></li>
 <li class="toctree-l1"><a class="reference internal" href="bibliography.html">Bibliography</a></li>
 </ul>
@@ -108,7 +117,7 @@ change: <code class="docutils literal notranslate"><span class="pre">https://bra
 for example <code class="docutils literal notranslate"><span class="pre">.../aurora-lint/v0.6.0/configuration.html</span></code>.</p>
 <p>Brandon Arrendondo is the accountable BISSELL Associate for aurora-lint, its maintainer, and the author of its documentation.</p>
 <div class="toctree-wrapper compound">
-<p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="cli-usage.html#command-reference">Command Reference</a></li>
@@ -126,16 +135,6 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 <li class="toctree-l2"><a class="reference internal" href="cli-usage.html#diff-mode">Diff Mode</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli-usage.html#project-relevance-detection">Project-Relevance Detection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cli-usage.html#exit-codes">Exit Codes</a></li>
-</ul>
-</li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#design-intent-surface-don-t-silence">Design intent: surface, don’t silence</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#scoping-and-suppressing-findings-the-four-project-controls">Scoping and suppressing findings: the four project controls</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#inline-comment-suppression">Inline Comment Suppression</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#pre-rename-spellings-still-accepted">Pre-rename spellings (still accepted)</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#external-suppression-file">External Suppression File</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#wildcard-suppression">Wildcard Suppression</a></li>
-<li class="toctree-l2"><a class="reference internal" href="suppression.html#hash-details">Hash Details</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="configuration.html">Configuration</a><ul>
@@ -166,14 +165,14 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#general-strategy">General Strategy</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#diff-only-scans-in-ci">Diff-Only Scans in CI</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#github-actions">GitHub Actions</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#azure-devops">Azure DevOps</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#knowing-what-the-scan-could-not-see">Knowing What the Scan Could Not See</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#sarif-integration-tips">SARIF Integration Tips</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#ci-cd-readiness">CI/CD Readiness</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#design-intent-surface-don-t-silence">Design intent: surface, don’t silence</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#scoping-and-suppressing-findings-the-four-project-controls">Scoping and suppressing findings: the four project controls</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#inline-comment-suppression">Inline Comment Suppression</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#pre-rename-spellings-still-accepted">Pre-rename spellings (still accepted)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#external-suppression-file">External Suppression File</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#wildcard-suppression">Wildcard Suppression</a></li>
+<li class="toctree-l2"><a class="reference internal" href="suppression.html#hash-details">Hash Details</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a><ul>
@@ -185,6 +184,30 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 <li class="toctree-l2"><a class="reference internal" href="error-handling.html#how-failures-are-reported">How failures are reported</a></li>
 <li class="toctree-l2"><a class="reference internal" href="error-handling.html#what-ci-should-do">What CI should do</a></li>
 <li class="toctree-l2"><a class="reference internal" href="error-handling.html#limits-of-this-guarantee">Limits of this guarantee</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#general-strategy">General Strategy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#diff-only-scans-in-ci">Diff-Only Scans in CI</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#github-actions">GitHub Actions</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#azure-devops">Azure DevOps</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#knowing-what-the-scan-could-not-see">Knowing What the Scan Could Not See</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#sarif-integration-tips">SARIF Integration Tips</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cicd-integration.html#ci-cd-readiness">CI/CD Readiness</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#violations-tab">Violations Tab</a></li>
+<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#configuration-tab">Configuration Tab</a></li>
+<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#keyboard-reference">Keyboard Reference</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#navigation-both-tabs">Navigation (both tabs)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#tab-switching">Tab Switching</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-selection">Violations Tab – Selection</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-actions">Violations Tab – Actions</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-sorting-grouping">Violations Tab – Sorting / Grouping</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#id1">Configuration Tab</a></li>
+</ul>
+</li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a><ul>
@@ -212,20 +235,11 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 </li>
 </ul>
 </li>
-<li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#violations-tab">Violations Tab</a></li>
-<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#configuration-tab">Configuration Tab</a></li>
-<li class="toctree-l2"><a class="reference internal" href="interactive-ui.html#keyboard-reference">Keyboard Reference</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#navigation-both-tabs">Navigation (both tabs)</a></li>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#tab-switching">Tab Switching</a></li>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-selection">Violations Tab – Selection</a></li>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-actions">Violations Tab – Actions</a></li>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#violations-tab-sorting-grouping">Violations Tab – Sorting / Grouping</a></li>
-<li class="toctree-l3"><a class="reference internal" href="interactive-ui.html#id1">Configuration Tab</a></li>
 </ul>
-</li>
-</ul>
-</li>
+</div>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="testing-methodology.html#benchmark-strategy">Benchmark Strategy</a></li>
 <li class="toctree-l2"><a class="reference internal" href="testing-methodology.html#unit-tests">Unit Tests</a><ul>
@@ -328,12 +342,35 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 <li class="toctree-l2"><a class="reference internal" href="juliet-history.html#scripts-and-data-locations">Scripts and Data Locations</a></li>
 </ul>
 </li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="architecture.html#analysis-modules">Analysis Modules</a></li>
-<li class="toctree-l2"><a class="reference internal" href="architecture.html#current-capabilities">Current Capabilities</a></li>
-<li class="toctree-l2"><a class="reference internal" href="architecture.html#known-limitations">Known Limitations</a></li>
-<li class="toctree-l2"><a class="reference internal" href="architecture.html#architectural-ceiling">Architectural Ceiling</a></li>
-<li class="toctree-l2"><a class="reference internal" href="architecture.html#competitor-landscape">Competitor Landscape</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#a-precision-figure-is-a-property-of-a-triple">A precision figure is a property of a triple</a></li>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#the-v0-5-0-trend-break">The v0.5.0 trend break</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#what-changed">What changed</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-like-for-like-view">The like-for-like view</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#reading-a-figure-across-the-break">Reading a figure across the break</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#err33-c-relabeled-to-the-rule-as-written">ERR33-C relabeled to the rule as written</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#reading-an-err33-c-figure">Reading an ERR33-C figure</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#what-changed-in-how-v0-6-0-is-measured">What changed in how v0.6.0 is measured</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#juliet">Juliet</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#real-world">Real-world</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#what-changed-in-how-v0-7-0-is-measured">What changed in how v0.7.0 is measured</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#id1">Real-world</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#id2">Juliet</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-oracle">The oracle</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#settings">Settings</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#precision-intervals">Precision intervals</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-views">The views</a></li>
+<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#regenerating-an-interval-exactly">Regenerating an interval exactly</a></li>
+</ul>
+</li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-setup.html">Benchmark Setup</a><ul>
@@ -349,6 +386,7 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 </li>
 <li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#reference-shadow-set-optional">Reference Shadow Set (optional)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#juliet-test-suite-setup">Juliet Test Suite Setup</a></li>
+<li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#benchproctor-setup">BenchProctor Setup</a></li>
 <li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#the-benchmark-environment">The Benchmark Environment</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="benchmark-setup.html#when-the-image-changes">When the image changes</a></li>
 </ul>
@@ -384,7 +422,6 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#output-format-reference">Output Format Reference</a></li>
-<li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#distributed-benchmarking">Distributed Benchmarking</a></li>
 <li class="toctree-l2"><a class="reference internal" href="benchmark-setup.html#exporting-competitor-results-for-ingest">Exporting competitor results for ingest</a></li>
 </ul>
 </li>
@@ -453,35 +490,17 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 <li class="toctree-l2"><a class="reference internal" href="reproducing-published-numbers.html#reading-a-mismatch">Reading a mismatch</a></li>
 </ul>
 </li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#a-precision-figure-is-a-property-of-a-triple">A precision figure is a property of a triple</a></li>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#the-v0-5-0-trend-break">The v0.5.0 trend break</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#what-changed">What changed</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-like-for-like-view">The like-for-like view</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#reading-a-figure-across-the-break">Reading a figure across the break</a></li>
 </ul>
-</li>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#err33-c-relabeled-to-the-rule-as-written">ERR33-C relabeled to the rule as written</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#reading-an-err33-c-figure">Reading an ERR33-C figure</a></li>
-</ul>
-</li>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#what-changed-in-how-v0-6-0-is-measured">What changed in how v0.6.0 is measured</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#juliet">Juliet</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#real-world">Real-world</a></li>
-</ul>
-</li>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#what-changed-in-how-v0-7-0-is-measured">What changed in how v0.7.0 is measured</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#id1">Real-world</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#id2">Juliet</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-oracle">The oracle</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#settings">Settings</a></li>
-</ul>
-</li>
-<li class="toctree-l2"><a class="reference internal" href="measurement-notes.html#precision-intervals">Precision intervals</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#the-views">The views</a></li>
-<li class="toctree-l3"><a class="reference internal" href="measurement-notes.html#regenerating-an-interval-exactly">Regenerating an interval exactly</a></li>
-</ul>
-</li>
+</div>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#analysis-modules">Analysis Modules</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#current-capabilities">Current Capabilities</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#known-limitations">Known Limitations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#architectural-ceiling">Architectural Ceiling</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#competitor-landscape">Competitor Landscape</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
@@ -514,6 +533,11 @@ for example <code class="docutils literal notranslate"><span class="pre">.../aur
 <li class="toctree-l2"><a class="reference internal" href="contributing.html#development-node-setup">Development Node Setup</a></li>
 </ul>
 </li>
+</ul>
+</div>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="licensing.html#summary">Summary</a></li>
 <li class="toctree-l2"><a class="reference internal" href="licensing.html#the-cert-terms">The CERT terms</a></li>

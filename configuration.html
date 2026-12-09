@@ -20,7 +20,7 @@
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
     <link rel="next" title="Policy and Environment Options" href="options.html" />
-    <link rel="prev" title="Suppression System" href="suppression.html" /> 
+    <link rel="prev" title="Advanced CLI Usage" href="cli-usage.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -42,10 +42,9 @@
   </form>
 </div>
         </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
-              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+              <p class="caption" role="heading"><span class="caption-text">Using aurora-lint</span></p>
 <ul class="current">
 <li class="toctree-l1"><a class="reference internal" href="cli-usage.html">Advanced CLI Usage</a></li>
-<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Configuration</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#manifest-file">Manifest File</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#custom-manifest-format">Custom Manifest Format</a></li>
@@ -67,21 +66,31 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="options.html">Policy and Environment Options</a></li>
 <li class="toctree-l1"><a class="reference internal" href="rule-presets.html">Rule readings by preset</a></li>
-<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="suppression.html">Suppression System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="error-handling.html">Error Handling and Exit Codes</a></li>
-<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="upgrading.html">Upgrading</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Benchmarks and measurement</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="testing-methodology.html">Testing Methodology</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-comparison.html">Comparison To Other Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="juliet-history.html">Juliet Benchmark History</a></li>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-setup.html">Benchmark Setup</a></li>
 <li class="toctree-l1"><a class="reference internal" href="benchmark-running.html">Running Benchmarks</a></li>
 <li class="toctree-l1"><a class="reference internal" href="reproducing-published-numbers.html">Reproducing the Published Numbers</a></li>
-<li class="toctree-l1"><a class="reference internal" href="measurement-notes.html">Measurement Notes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developing aurora-lint</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Analysis Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="project-structure.html">Project Structure</a></li>
 <li class="toctree-l1"><a class="reference internal" href="future-rulesets.html">Future Rulesets Beyond CERT C</a></li>
 <li class="toctree-l1"><a class="reference internal" href="contributing.html">Contributing</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Reference</span></p>
+<ul>
 <li class="toctree-l1"><a class="reference internal" href="licensing.html">Licensing and content provenance</a></li>
 <li class="toctree-l1"><a class="reference internal" href="bibliography.html">Bibliography</a></li>
 </ul>
@@ -328,7 +337,7 @@ function C99 added (<code class="docutils literal notranslate"><span class="pre"
 not expanded has the standard’s return type only under a declared C99 or
 later, since C90 left those names to programs. An undeclared edition
 withholds that type rather than taking an exemption, which is why
-<code class="docutils literal notranslate"><span class="pre">--pedantic</span></code> names only the missing <code class="docutils literal notranslate"><span class="pre">posix_version</span></code>.</p></li>
+<code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">pedantic</span></code> names only the missing <code class="docutils literal notranslate"><span class="pre">posix_version</span></code>.</p></li>
 </ul>
 <p>The settings record where each declared fact came from (<code class="docutils literal notranslate"><span class="pre">cli</span></code>, <code class="docutils literal notranslate"><span class="pre">config</span></code> or
 <code class="docutils literal notranslate"><span class="pre">compile</span> <span class="pre">database</span></code>), and that source is part of the settings hash; a scan
@@ -337,7 +346,7 @@ with no declaration and no compile database hashes as it always did.</p>
 that rests on it applies, and no finding only it gives grounds for is reported.
 The default preset is the one exception: it assumes POSIX, with no edition,
 because most code runs on a POSIX system. <code class="docutils literal notranslate"><span class="pre">strict</span></code> and <code class="docutils literal notranslate"><span class="pre">pedantic</span></code> do not, so
-a <code class="docutils literal notranslate"><span class="pre">--strict</span></code> scan of POSIX code that declares nothing reports the findings the
+a <code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">strict</span></code> scan of POSIX code that declares nothing reports the findings the
 POSIX exemptions would have withheld, and omits the ones only POSIX gives grounds
 for, such as FIO46-C’s second <code class="docutils literal notranslate"><span class="pre">close()</span></code> of a descriptor and MSC32-C’s reading
 of the <code class="docutils literal notranslate"><span class="pre">drand48</span></code> family. An edition-specific reading needs the edition: the
@@ -740,7 +749,7 @@ triage any of them — real-world precision varies a lot by codebase (see
 <code class="docutils literal notranslate"><span class="pre">docs/tool-comparison.rst</span></code> for measured figures). Two
 things help without writing a manifest at all:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">--min-severity</span></code>/<code class="docutils literal notranslate"><span class="pre">--fail-on-severity</span></code> (see <a class="reference external" href="../README.md#getting-started">Getting Started</a> in the top-level README) filter what is
+<li><p><code class="docutils literal notranslate"><span class="pre">--min-severity</span></code>/<code class="docutils literal notranslate"><span class="pre">--fail-on-severity</span></code> (see <a class="reference external" href="https://github.com/brandon-arrendondo/aurora-lint/blob/main/README.md#getting-started">Getting Started</a> in the top-level README) filter what is
 printed and what fails a build, independent of the manifest.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--exclude-all</span></code> drops generated files and test harnesses from the scan
 entirely — usually the single biggest volume reduction on a first run. For
@@ -919,7 +928,7 @@ Juliet and the real-world corpus (<a class="reference internal" href="testing-me
 a rule where the same case applies for a measured rather than a
 CERT-declared reason — repeated, careful measurement finding no codebase
 shape this class of static analyzer can reliably resolve, as opposed to a
-rule that is simply unproven so far. README’s <a class="reference external" href="../README.md#rules-out-of-scope-for-static-analysis">Rules Out of Scope for
+rule that is simply unproven so far. README’s <a class="reference external" href="https://github.com/brandon-arrendondo/aurora-lint/blob/main/README.md#rules-out-of-scope-for-static-analysis">Rules Out of Scope for
 Static Analysis</a>
 table is the summary of this same list, kept in sync by hand.</p>
 </section>
@@ -929,7 +938,7 @@ table is the summary of this same list, kept in sync by hand.</p>
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="suppression.html" class="btn btn-neutral float-left" title="Suppression System" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="cli-usage.html" class="btn btn-neutral float-left" title="Advanced CLI Usage" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="options.html" class="btn btn-neutral float-right" title="Policy and Environment Options" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
