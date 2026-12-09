@@ -49,12 +49,6 @@ pub struct Pre31C {
     /// The resolved include graph (`ProjectContext::include_edges`), for the
     /// closure of the file being checked.
     include_edges: RefCell<Arc<HashMap<String, Vec<String>>>>,
-    /// The real paths of the scanned `.c` files another scanned file
-    /// `#include`s (`ProjectContext::included_c_paths`).
-    included_c_paths: RefCell<Arc<HashSet<String>>>,
-    /// `ProjectContext::header_declared_functions`: the names a scanned
-    /// header declares as functions.
-    header_functions: RefCell<Arc<HashSet<String>>>,
     /// The file being checked.
     file_path: RefCell<Option<PathBuf>>,
     /// Every function-like macro name across the scanned files
@@ -99,8 +93,6 @@ impl Pre31C {
             function_macros: RefCell::new(Arc::new(HashMap::new())),
             function_macro_arms: RefCell::new(Arc::new(HashMap::new())),
             include_edges: RefCell::new(Arc::new(HashMap::new())),
-            included_c_paths: RefCell::new(Arc::new(HashSet::new())),
-            header_functions: RefCell::new(Arc::new(HashSet::new())),
             file_path: RefCell::new(None),
             function_macro_names: RefCell::new(Arc::new(HashSet::new())),
             macro_aliases: RefCell::new(Arc::new(HashMap::new())),
@@ -147,8 +139,6 @@ impl CertRule for Pre31C {
         *self.function_macros.borrow_mut() = context.function_macros.clone();
         *self.function_macro_arms.borrow_mut() = context.function_macro_arms.clone();
         *self.include_edges.borrow_mut() = context.include_edges.clone();
-        *self.included_c_paths.borrow_mut() = context.included_c_paths.clone();
-        *self.header_functions.borrow_mut() = context.header_declared_functions.clone();
         *self.function_macro_names.borrow_mut() = context.function_macro_names.clone();
         *self.macro_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.macro_definitions.borrow_mut() = context.macro_definitions.clone();
@@ -188,9 +178,7 @@ impl CertRule for Pre31C {
         // — the "project-wide plus this file's own, per-file winning" idiom
         // `merged_macro_aliases` uses (see the capability catalog).
         let mut function_macros = HashMap::clone(&self.function_macros.borrow());
-        let own_macros = macro_expand::collect_function_macros(node, source);
-        let own_macro_names: HashSet<String> = own_macros.keys().cloned().collect();
-        function_macros.extend(own_macros);
+        function_macros.extend(macro_expand::collect_function_macros(node, source));
         let project_names = Arc::clone(&self.function_macro_names.borrow());
         let macro_names = macro_expand::FunctionMacroNames::new(source, &project_names);
         let settings = Arc::clone(&self.settings.borrow());
@@ -253,14 +241,11 @@ impl CertRule for Pre31C {
             root: ast_utils::tree_root(node),
             names: &macro_names,
             first: &function_macros,
-            own_macro_names: &own_macro_names,
             arm_sites: &arm_sites,
             preproc: OnceCell::new(),
             site: Cell::new((0, 0)),
             project_arms: &project_arms,
             include_edges: &include_edges,
-            included_c_paths: &self.included_c_paths.borrow(),
-            header_functions: &self.header_functions.borrow(),
             file_path: file_path.as_deref(),
             include_closure: OnceCell::new(),
             aliases: &aliases,
@@ -420,8 +405,6 @@ struct Ctx<'a> {
     names: &'a macro_expand::FunctionMacroNames<'a>,
     /// One definition per name (project-wide, this file's winning).
     first: &'a HashMap<String, FunctionMacro>,
-    /// The names `first` holds this file's own definition of.
-    own_macro_names: &'a HashSet<String>,
     /// This file's definitions, every preprocessor branch, variadic and
     /// `#`/`##` arms included, with where each `#define` making one sits.
     arm_sites: &'a HashMap<String, Vec<(MacroArm, Vec<ArmSite>)>>,
@@ -436,10 +419,6 @@ struct Ctx<'a> {
     project_arms: &'a HashMap<String, Vec<ProjectMacroArm>>,
     /// `Pre31C::include_edges`.
     include_edges: &'a HashMap<String, Vec<String>>,
-    /// `Pre31C::included_c_paths`.
-    included_c_paths: &'a HashSet<String>,
-    /// `Pre31C::header_functions`.
-    header_functions: &'a HashSet<String>,
     /// `Pre31C::file_path`.
     file_path: Option<&'a Path>,
     /// This file's include closure, walked the first time a name has more
@@ -501,29 +480,6 @@ impl<'a> Ctx<'a> {
             .as_ref()
     }
 
-    /// Whether the scan gives `name` a meaning besides a function-like
-    /// macro: an object-like macro naming something else (`#define
-    /// get4byte sqlite3Get4byte`), a function it defines, or one a header
-    /// declares.
-    fn names_something_else(&self, name: &str) -> bool {
-        self.aliases.contains_key(name)
-            || self.local_table.is_some_and(|t| t.get(name).is_some())
-            || self.effects.is_some_and(|v| v.get(name).is_some())
-            || self.header_functions.contains(name)
-    }
-
-    /// Whether another `.c` file `#include`s this one, as raylib's rcore.c
-    /// includes each platform's (`ProjectContext::included_c_paths`): this
-    /// file is compiled inside that file's translation unit, after whatever
-    /// macros it defines, and the project table does not say which file
-    /// defines a name.
-    fn included_by_another_c_file(&self) -> bool {
-        self.file_path.is_some_and(|path| {
-            self.included_c_paths
-                .contains(&crate::analyze::compile_commands::real_path(path))
-        })
-    }
-
     /// Whether a file-scope typedef this file or a header it can include
     /// declares `name` (ADR-0006: a header another file includes declares
     /// nothing here), by [`typedef_visible`].
@@ -562,23 +518,6 @@ impl<'a> Ctx<'a> {
         // `first` holds this file's own definitions too, which `local`
         // already judged.
         if local.is_some() {
-            return InForce::Undefined;
-        }
-        // What is left of `first`, neither this file's nor a header's from
-        // outside the project, is a `.c` file's own definition: the project
-        // table holds every header's arms and those of a `.c` file another
-        // file `#include`s, so this one no file includes. Unless a `.c`
-        // file includes this one, or nothing but that macro gives the name a
-        // meaning (a template meant to be pasted into the file defining it),
-        // it is another translation unit's macro (sqlite's ext/repair tools
-        // define a `get4byte(x)` of their own beside the library's
-        // `get4byte` function).
-        if self.first.contains_key(name)
-            && !self.own_macro_names.contains(name)
-            && !self.outside.contains(name)
-            && !self.included_by_another_c_file()
-            && self.names_something_else(name)
-        {
             return InForce::Undefined;
         }
         match self.first.get(name) {

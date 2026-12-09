@@ -7234,16 +7234,6 @@ fn pre31_macro_defined_in_another_c_file_does_not_apply() {
     assert!(violations.is_empty(), "{:?}", violations);
 }
 
-/// A function-like macro only other `.c` files define, which no file
-/// includes, is those translation units' own: where `util.h` makes `get4`
-/// the name of a function, `get4(cells++)` evaluates its argument once,
-/// whatever two tools' private `get4(x)` does with it.
-#[test]
-fn pre31_macro_only_other_c_files_define_is_not_the_alias_here() {
-    let violations = pre31_crossfile_violations("alias_beside_another_c_files_macro");
-    assert!(violations.is_empty(), "{:?}", violations);
-}
-
 /// The control: a `.c` file another `.c` file `#include`s is compiled in
 /// its includer's translation unit, after the includer's own macros, so
 /// `unit.c`'s `twice(x)` is in force in `part.c`.
