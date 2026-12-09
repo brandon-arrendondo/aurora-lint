@@ -80,7 +80,7 @@ impl CertRule for Con38C {
     }
 
     fn set_project_context(&self, context: &ProjectContext) {
-        *self.project.borrow_mut() = Some(context.function_summaries.clone());
+        *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
     fn scan(&self, node: &Node, source: &str, violations: &mut Vec<RuleViolation>) {

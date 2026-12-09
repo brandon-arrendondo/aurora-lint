@@ -247,7 +247,7 @@ impl CertRule for Con07C {
         self.concurrency_reachable
             .borrow_mut()
             .extend(context.concurrency_reachable.iter().cloned());
-        *self.project.borrow_mut() = Some(context.function_summaries.clone());
+        *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {

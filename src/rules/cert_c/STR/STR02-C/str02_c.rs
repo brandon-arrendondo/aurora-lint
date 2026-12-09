@@ -100,15 +100,13 @@ use super::super::{CertRule, RuleViolation};
 use crate::analyze::cfg;
 use crate::analyze::const_eval;
 use crate::analyze::context::ProjectContext;
-use crate::analyze::context::ScopedTable;
-use crate::analyze::function_summary::FunctionSummary;
 use crate::manifest::Severity;
 use crate::utility::cert_c::ast_utils::{
     declares_static, get_node_text, get_sanitized_node_text, static_macro_names_in_scope,
     tree_root, IdentifierBinding, ScopeDeclarations,
 };
 use crate::utility::cert_c::node_children::NodeChildren;
-use crate::utility::cert_c::thread_api;
+use crate::utility::cert_c::thread_api::{self, ProjectFunctions};
 use lang_parsing_substrate::query;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -503,7 +501,7 @@ pub struct Str02C {
     /// accuses through in some build.
     project_alias_alternatives: RefCell<Arc<HashMap<String, Vec<String>>>>,
     current_aliases: RefCell<HashMap<String, String>>,
-    function_summaries: RefCell<ScopedTable<FunctionSummary>>,
+    function_summaries: RefCell<ProjectFunctions>,
     /// Reverse call graph: callee_name → set of caller names. Built from
     /// ProjectContext's forward `call_graph` in `set_project_context`.
     callers: RefCell<Arc<HashMap<String, HashSet<String>>>>,
@@ -1670,7 +1668,7 @@ impl Str02C {
         crate::analyze::function_summary::every_caller_is_clean(
             name,
             &self.callers.borrow(),
-            &*self.function_summaries.borrow(),
+            self.function_summaries.borrow().summaries(),
             |s| !s.has_env03_taint_source && !s.returns_tainted,
         )
     }
@@ -1770,7 +1768,7 @@ impl CertRule for Str02C {
         *self.project_static_macros.borrow_mut() = context.static_macro_names.clone();
         *self.project_aliases.borrow_mut() = context.macro_aliases.clone();
         *self.project_alias_alternatives.borrow_mut() = context.macro_alias_alternatives.clone();
-        *self.function_summaries.borrow_mut() = context.function_summaries.clone();
+        *self.function_summaries.borrow_mut() = ProjectFunctions::of(context);
 
         // Invert the forward call_graph (caller → callees) into a reverse
         // map (callee → callers) for fast caller lookup.

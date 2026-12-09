@@ -99,7 +99,7 @@ impl CertRule for Con31C {
     }
 
     fn set_project_context(&self, context: &ProjectContext) {
-        *self.project.borrow_mut() = Some(context.function_summaries.clone());
+        *self.project.borrow_mut() = Some(ProjectFunctions::of(context));
     }
 
     fn check(&self, node: &Node, source: &str) -> Vec<RuleViolation> {

@@ -6537,6 +6537,39 @@ fn another_files_signals_under_each_flag_cover_a_call_under_either() {
 }
 
 #[test]
+fn a_call_under_a_macro_a_config_header_sets_is_left_to_the_projects_signal() {
+    // a.c defines signal() under B; config.h defines NO_SIG wherever B is
+    // undefined; user.c includes config.h and calls signal() under
+    // #ifndef NO_SIG. Every build compiling the call defines B and links
+    // a.c's signal(): NO_SIG is set by a directive, so no build has
+    // neither B nor NO_SIG.
+    let own = "#include <signal.h>\ntypedef void (*sh_t)(int);\n#ifdef B\n\
+               sh_t signal(int s, sh_t h) { (void)s; return h; }\n#endif\n";
+    let user = "#include \"config.h\"\n#include <pthread.h>\n#include <signal.h>\n\
+                static void on_term(int sig) { (void)sig; }\n\
+                static void *poller(void *arg) { return arg; }\n\
+                #ifndef NO_SIG\n\
+                int start(void) { pthread_t t; signal(SIGTERM, on_term); pthread_create(&t, 0, poller, 0); return pthread_join(t, 0); }\n\
+                #endif\n";
+    let found = scan_project(
+        &[
+            ("a.c", own),
+            ("config.h", "#ifndef B\n#define NO_SIG 1\n#endif\n"),
+            ("user.c", user),
+        ],
+        "CON37-C",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // With NO_SIG a build flag no directive sets, a build with neither B
+    // nor NO_SIG compiles the call without a.c's signal().
+    let found = scan_project(
+        &[("a.c", own), ("config.h", "\n"), ("user.c", user)],
+        "CON37-C",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
 fn a_literal_origin_found_with_depth_to_spare_reaches_a_later_write() {
     // The writes through p1 and p2 ask first whether v may hold F's literal.
     // z's write asks about F with more depth left and must still be found:

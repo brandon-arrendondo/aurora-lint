@@ -31,7 +31,7 @@
 //! RTOS kernel's source defines them as the profile describes.
 
 use crate::analyze::check_macros::collect_conditional_macro_names;
-use crate::analyze::context::ScopedTable;
+use crate::analyze::context::{ProjectContext, ScopedTable};
 use crate::analyze::dead_regions::{enclosing_arms, DeadRegions, EnclosingArm};
 use crate::analyze::function_summary::{DefinitionFacts, FunctionSummary};
 use crate::analyze::init_state::file_proven_dead_lines;
@@ -42,8 +42,8 @@ use crate::settings::threads::{
 };
 use crate::settings::AllocatorContract;
 use crate::utility::cert_c::ast_utils::{
-    get_node_text, is_include_guard, resolve_identifier_binding, resolve_identifier_declarator,
-    IdentifierBinding,
+    collect_defined_macro_names, collect_undefined_macro_names, get_node_text, is_include_guard,
+    resolve_identifier_binding, resolve_identifier_declarator, IdentifierBinding,
 };
 use crate::utility::cert_c::node_children::NodeChildren;
 use crate::utility::cert_c::pp_tokens;
@@ -52,6 +52,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 use tree_sitter::Node;
 
 use ThreadOpKind as K;
@@ -720,8 +721,43 @@ impl<'a> ThreadCall<'a> {
 
 /// The project's function definitions across every scanned file: the
 /// prescan's function summaries, as a rule's `set_project_context` receives
-/// them, scoped to the file being checked.
-pub type ProjectFunctions = ScopedTable<FunctionSummary>;
+/// them, scoped to the file being checked, with the macros some scanned
+/// directive sets.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectFunctions {
+    summaries: ScopedTable<FunctionSummary>,
+    /// [`ProjectContext::defined_macro_names`].
+    defined_macros: Arc<HashSet<String>>,
+    /// [`ProjectContext::undefined_macro_names`].
+    undefined_macros: Arc<HashSet<String>>,
+}
+
+impl ProjectFunctions {
+    /// The project's functions as `context` holds them.
+    pub fn of(context: &ProjectContext) -> Self {
+        ProjectFunctions {
+            summaries: context.function_summaries.clone(),
+            defined_macros: Arc::clone(&context.defined_macro_names),
+            undefined_macros: Arc::clone(&context.undefined_macro_names),
+        }
+    }
+
+    /// The prescan's function summaries, scoped to this file.
+    pub fn summaries(&self) -> &ScopedTable<FunctionSummary> {
+        &self.summaries
+    }
+
+    /// The summary `name` resolves to from this file.
+    pub fn get(&self, name: &str) -> Option<&FunctionSummary> {
+        self.summaries.get(name)
+    }
+
+    /// Whether a `#define` or `#undef` in some scanned file sets `name`, so
+    /// that it is no build flag: no `-D` or `-U` undoes a directive.
+    fn directive_sets(&self, name: &str) -> bool {
+        self.defined_macros.contains(name) || self.undefined_macros.contains(name)
+    }
+}
 
 /// The thread-API operation `call` (a `call_expression`) performs, or `None`
 /// when its callee is not a plain name, does not resolve to a function, or
@@ -852,8 +888,15 @@ fn project_may_supply(
     // A build the search chooses compiles the call only where the call's
     // arms are terms through and through: under `#if defined(A) ||
     // defined(B)`, or the `#else` of `#if defined(A) && defined(B)`, the
-    // terms the arm requires leave room for a build without the call.
-    found && (!at.expressed || !some_build_lacks(&definitions, &at.fixed))
+    // terms the arm requires leave room for a build without the call. And
+    // only where each term is a build flag: a macro some scanned directive
+    // sets may be tied to the very flag that leaves a definition out
+    // (`#ifndef HAVE_SIGNAL` / `#define NO_SIGNAL` / `#else` the project's
+    // own `signal`), and a build setting it the other way does not exist.
+    let directive_set = at.fixed.iter().any(|(n, _)| {
+        file.directive_sets(n, source) || project.is_some_and(|p| p.directive_sets(n))
+    });
+    found && (!at.expressed || directive_set || !some_build_lacks(&definitions, &at.fixed))
 }
 
 /// Whether some build compiles a call whose arms fix `fixed` without any
@@ -1508,6 +1551,9 @@ struct FileDefinitions {
     /// The directives, built on the first name the text names after a
     /// `define`.
     directives: OnceCell<MacroDirectives>,
+    /// Every name a `#define` or `#undef` of the file sets, built on the
+    /// first question ([`FileDefinitions::directive_sets`]).
+    directive_names: OnceCell<HashSet<String>>,
 }
 
 /// The `#define`s and `#undef`s of one file, by name, in the order
@@ -1579,7 +1625,21 @@ impl FileDefinitions {
             dead,
             named: RefCell::new(HashMap::new()),
             directives: OnceCell::new(),
+            directive_names: OnceCell::new(),
         }
+    }
+
+    /// Whether a `#define` or `#undef` of this file sets `name`, so that it
+    /// is no build flag here, whatever the prescan saw.
+    fn directive_sets(&self, name: &str, source: &str) -> bool {
+        self.directive_names
+            .get_or_init(|| {
+                let mut names = HashSet::new();
+                collect_defined_macro_names(source, &mut names);
+                collect_undefined_macro_names(source, &mut names);
+                names
+            })
+            .contains(name)
     }
 
     /// Whether a definition of `name` in this file is compiled in every
