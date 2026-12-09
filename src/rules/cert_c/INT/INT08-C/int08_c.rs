@@ -669,11 +669,23 @@ impl Int08C {
             return false;
         }
         let mut var_ranges: VarRangeMap = HashMap::new();
+        // A plain `char` known to hold a value its every-target range leaves
+        // out (`char c = -3`) holds it where `char` is signed and its
+        // unsigned counterpart (253) where it is not: both readings, kept for
+        // a shift with no range below.
+        let mut char_readings: Vec<(String, ValueRange, ValueRange)> = Vec::new();
         for (name, (var_type, _)) in variables {
             if let Some(range) = self.promoted_range_for_type(var_type) {
-                let range = match flow.as_ref().and_then(|f| f.get(name)) {
+                let known = flow.as_ref().and_then(|f| f.get(name));
+                let range = match known {
                     Some(known) if known.min <= range.max && range.min <= known.max => {
                         ValueRange::new(known.min.max(range.min), known.max.min(range.max))
+                    }
+                    Some(known) if var_type.trim() == "char" => {
+                        if let Some(readings) = self.plain_char_readings(known) {
+                            char_readings.push((name.clone(), readings.0, readings.1));
+                        }
+                        range
                     }
                     _ => range,
                 };
@@ -691,8 +703,54 @@ impl Int08C {
             Some(range) => !range.fits_in_signed(int_bits),
             None => {
                 let int_max = (1i128 << (int_bits - 1)) - 1;
-                const_eval::left_shift_surely_exceeds(expr, source, macros, &var_ranges, int_max)
+                let leaves_int = |ranges: &VarRangeMap| {
+                    const_eval::left_shift_surely_exceeds(expr, source, macros, ranges, int_max)
+                        || negative_left_shift_surely_below(
+                            expr,
+                            source,
+                            macros,
+                            ranges,
+                            -(int_max + 1),
+                        )
+                };
+                if leaves_int(&var_ranges) {
+                    return true;
+                }
+                if char_readings.is_empty() {
+                    return false;
+                }
+                let (mut signed, mut unsigned) = (var_ranges.clone(), var_ranges);
+                for (name, as_signed, as_unsigned) in char_readings {
+                    signed.insert(name.clone(), as_signed);
+                    unsigned.insert(name, as_unsigned);
+                }
+                leaves_int(&signed) && leaves_int(&unsigned)
             }
+        }
+    }
+
+    /// The two readings of a plain `char` known to hold `known`, a range its
+    /// every-target range leaves out: as a `signed char` and as an
+    /// `unsigned char`, the same bits. `None` unless `known` lies wholly on
+    /// one side, below zero or above `SCHAR_MAX`, within the values either
+    /// signedness can hold.
+    fn plain_char_readings(&self, known: &ValueRange) -> Option<(ValueRange, ValueRange)> {
+        let model = self.data_model.get();
+        let signed = const_eval::guaranteed_range_for_type("signed char", model)?;
+        let unsigned = const_eval::guaranteed_range_for_type("unsigned char", model)?;
+        let modulus = unsigned.max.checked_add(1)?;
+        if known.min >= signed.min && known.max < 0 {
+            Some((
+                *known,
+                ValueRange::new(known.min + modulus, known.max + modulus),
+            ))
+        } else if known.min > signed.max && known.max <= unsigned.max {
+            Some((
+                ValueRange::new(known.min - modulus, known.max - modulus),
+                *known,
+            ))
+        } else {
+            None
         }
     }
 
@@ -829,4 +887,45 @@ impl Int08C {
 
         false
     }
+}
+
+/// Whether `node`, `a << k` or `a <<= k`, falls below `limit` for every value
+/// its operands' ranges allow: the left operand is negative throughout, and
+/// its greatest value shifted by the least amount is already below `limit`
+/// (`char c = -3; c << 62`). Computed in `i128`, where a shift of an `i64` by
+/// less than 64 cannot wrap; the whole shift's range, which would leave
+/// `i64`, is not formed. The negative counterpart of
+/// `const_eval::left_shift_surely_exceeds`, kept to this rule so INT30-C and
+/// INT32-C, which answer a negative left operand otherwise, do not move. An
+/// amount that may be negative or reach 64 proves nothing.
+fn negative_left_shift_surely_below(
+    node: &Node,
+    source: &str,
+    macros: &MacroConstantMap,
+    var_ranges: &VarRangeMap,
+    limit: i128,
+) -> bool {
+    let shifts = match node.kind() {
+        "binary_expression" | "assignment_expression" => node
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(op.kind(), "<<" | "<<=")),
+        _ => false,
+    };
+    if !shifts {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    let range_of = |n: &Node| const_eval::try_evaluate_range(n, source, macros, var_ranges);
+    let (Some(value), Some(amount)) = (range_of(&left), range_of(&right)) else {
+        return false;
+    };
+    if value.max >= 0 || amount.min < 0 || amount.max > 63 {
+        return false;
+    }
+    (i128::from(value.max) << amount.min) < limit
 }
