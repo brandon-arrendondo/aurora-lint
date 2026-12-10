@@ -261,7 +261,9 @@ labeled by the same people who wrote the analyzer.
 
 Scoring the corpus settles how much drift that gate has actually absorbed.
 ``cargo test`` runs on every push (``.github/workflows/ci.yml``), so a rule
-change that breaks any fixture — its own or another rule's — cannot merge:
+change that breaks any fixture — its own or another rule's — cannot merge
+(the Linux jobs are the gate; the macOS job is advisory, because its shared
+runners' capacity, not the code, has most often turned it red):
 **no rule fails its own fixtures**, and that is a property of
 the gate, not evidence about the rules.
 

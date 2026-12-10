@@ -377,7 +377,9 @@ precision against labels aurora-lint did not choose, while most of this corpus i
 labeled by the same people who wrote the analyzer.</p>
 <p>Scoring the corpus settles how much drift that gate has actually absorbed.
 <code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">test</span></code> runs on every push (<code class="docutils literal notranslate"><span class="pre">.github/workflows/ci.yml</span></code>), so a rule
-change that breaks any fixture — its own or another rule’s — cannot merge:
+change that breaks any fixture — its own or another rule’s — cannot merge
+(the Linux jobs are the gate; the macOS job is advisory, because its shared
+runners’ capacity, not the code, has most often turned it red):
 <strong>no rule fails its own fixtures</strong>, and that is a property of
 the gate, not evidence about the rules.</p>
 <p><strong>Every fixture is tested under the context the analyzer really builds.</strong>
