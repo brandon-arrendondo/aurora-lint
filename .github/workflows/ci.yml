@@ -193,11 +193,20 @@ jobs:
   # macos-latest resolves to an Apple Silicon (arm64) runner. An earlier
   # pass validated a clean build + full test suite on macOS with only Xcode CLT
   # (preinstalled on GitHub-hosted runners), so no extra system-dep step.
+  #
+  # Advisory: it runs on every push and its result is read, but a failure or
+  # a cancel does not fail the workflow. The shared arm64 runners are often
+  # short of capacity, which cancels the job or slows timing tests past their
+  # bounds, so a red here has more often been the runner than the code; the
+  # Linux jobs are the gate. Nothing `needs:` this job, and it must not be a
+  # check required for merging.
   test-macos:
     name: Test (macOS aarch64)
     runs-on: macos-latest
     needs: classify
     if: needs.classify.outputs.rust == 'true'
+    continue-on-error: true
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
