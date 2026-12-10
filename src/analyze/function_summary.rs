@@ -171,6 +171,11 @@ pub struct DefinitionFacts {
     /// includes it.
     #[serde(default)]
     pub in_header: bool,
+    /// The file the definition is in, spelled as the include edges key it;
+    /// empty for one in a header outside the scan, whose own includes
+    /// nothing here shows.
+    #[serde(default)]
+    pub file: String,
     /// This definition's share of [`FunctionSummary::frees_params`], as its
     /// own body establishes it.
     pub frees: HashSet<usize>,

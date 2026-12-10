@@ -489,6 +489,7 @@ fn process_file(
             summary.effects.files.insert(real.clone());
             for definition in &mut summary.definitions {
                 definition.in_header = in_header;
+                definition.file = real.clone();
             }
         }
 

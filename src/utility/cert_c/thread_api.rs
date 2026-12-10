@@ -739,6 +739,9 @@ pub struct ProjectFunctions {
     file: Option<PathBuf>,
     /// [`ProjectFunctions::reaches_unseen_header`], asked once per file.
     unseen_header: OnceCell<bool>,
+    /// [`ProjectFunctions::definition_reaches_unseen_header`], by
+    /// defining file.
+    unseen_by_definition_file: RefCell<HashMap<String, bool>>,
 }
 
 impl ProjectFunctions {
@@ -752,6 +755,7 @@ impl ProjectFunctions {
             include_edges_beyond_search_path: Arc::clone(&context.include_edges_beyond_search_path),
             file: None,
             unseen_header: OnceCell::new(),
+            unseen_by_definition_file: RefCell::new(HashMap::new()),
         }
     }
 
@@ -779,41 +783,73 @@ impl ProjectFunctions {
     }
 
     /// Whether the file being checked may include a header nothing in the
-    /// scan shows: a computed `#include`, or one that resolved to no file and
-    /// names neither a scanned file nor a C standard or POSIX header
-    /// ([`IncludeClosure`]). Such a header (a `config.h` outside the scan)
-    /// may set any macro the file's conditionals read, so no macro there is
-    /// known to be a build flag. `false` with no file named, or when the
-    /// include graph has no edge out of the file.
+    /// scan shows ([`ProjectFunctions::unseen_from`]). `false` with no file
+    /// named.
     fn reaches_unseen_header(&self) -> bool {
         *self.unseen_header.get_or_init(|| {
-            let Some(path) = &self.file else {
-                return false;
-            };
-            let layers = [
-                self.include_edges.as_ref(),
-                self.include_edges_beyond_search_path.as_ref(),
-            ];
-            let Some(closure) = IncludeClosure::of_layers(&layers, path)
-                .or_else(|| IncludeClosure::of_forced_includes(&layers))
-            else {
-                return false;
-            };
-            closure.any
-                || closure.unresolved.iter().any(|spelling| {
-                    !is_standard_or_posix_header(spelling)
-                        && !closure.files.iter().any(|f| {
-                            f.strip_suffix(spelling.as_str())
-                                .is_some_and(|dir| dir.ends_with('/'))
-                        })
-                })
+            self.file
+                .as_deref()
+                .is_some_and(|path| self.unseen_from(path))
         })
+    }
+
+    /// Whether the file a definition is in ([`DefinitionFacts::file`]) may
+    /// include a header nothing in the scan shows, which may set the very
+    /// flag its arms read (an autoconf `config.h` defining `HAVE_OWN_X`
+    /// before `#ifdef HAVE_OWN_X`). A definition in a header outside the
+    /// scan, whose file is not recorded, may too.
+    ///
+    /// [`DefinitionFacts::file`]: crate::analyze::function_summary::DefinitionFacts::file
+    fn definition_reaches_unseen_header(&self, file: &str) -> bool {
+        if file.is_empty() {
+            return true;
+        }
+        if let Some(&known) = self.unseen_by_definition_file.borrow().get(file) {
+            return known;
+        }
+        let unseen = self.unseen_from(Path::new(file));
+        self.unseen_by_definition_file
+            .borrow_mut()
+            .insert(file.to_string(), unseen);
+        unseen
+    }
+
+    /// Whether `path` may include a header nothing in the scan shows: a
+    /// computed `#include`, or one that resolved to no file and names no
+    /// file of the include closure nor a C standard or POSIX header
+    /// ([`IncludeClosure`]). Such a header (a `config.h` outside the scan)
+    /// may set any macro the file's conditionals read, so no macro there is
+    /// known to be a build flag. A project's own header named like a
+    /// standard one (a `signal.h` of its own outside the scan) is the
+    /// limit of this: its spelling alone does not tell it from the
+    /// system's. `false` when the include graph has no edge out of the
+    /// file.
+    fn unseen_from(&self, path: &Path) -> bool {
+        let layers = [
+            self.include_edges.as_ref(),
+            self.include_edges_beyond_search_path.as_ref(),
+        ];
+        let Some(closure) = IncludeClosure::of_layers(&layers, path)
+            .or_else(|| IncludeClosure::of_forced_includes(&layers))
+        else {
+            return false;
+        };
+        closure.any
+            || closure.unresolved.iter().any(|spelling| {
+                !is_standard_or_posix_header(spelling)
+                    && !closure.files.iter().any(|f| {
+                        f.strip_suffix(spelling.as_str())
+                            .is_some_and(|dir| dir.ends_with('/'))
+                    })
+            })
     }
 }
 
 /// Whether `spelling` (an `#include` spelling, `/`-separated) names a
 /// header of the C standard library or of POSIX: one that declares the
 /// implementation's interfaces and sets none of a project's own macros.
+/// POSIX's obsolescent `trace.h` and `stropts.h` are left out: a header of
+/// either name is more often a project's own.
 fn is_standard_or_posix_header(spelling: &str) -> bool {
     const HEADERS: &[&str] = &[
         // ISO C (C89 through C23).
@@ -880,7 +916,6 @@ fn is_standard_or_posix_header(spelling: &str) -> bool {
         "semaphore.h",
         "spawn.h",
         "strings.h",
-        "stropts.h",
         "sys/ipc.h",
         "sys/mman.h",
         "sys/msg.h",
@@ -901,7 +936,6 @@ fn is_standard_or_posix_header(spelling: &str) -> bool {
         "syslog.h",
         "tar.h",
         "termios.h",
-        "trace.h",
         "ulimit.h",
         "unistd.h",
         "utime.h",
@@ -1005,12 +1039,31 @@ fn project_may_supply(
         return true;
     }
     let summary = project.and_then(|p| p.get(name));
+    // A definition's build flags, less the macros a header the prescan
+    // read after the definition's own file sets by a directive; none at
+    // all where that file may include a header the scan cannot see.
+    let flags = |d: &DefinitionFacts| -> Vec<(String, bool)> {
+        match project {
+            Some(p) if !d.exclusions.is_empty() => {
+                if p.definition_reaches_unseen_header(&d.file) {
+                    Vec::new()
+                } else {
+                    d.exclusions
+                        .iter()
+                        .filter(|(n, _)| !p.directive_sets(n))
+                        .cloned()
+                        .collect()
+                }
+            }
+            _ => d.exclusions.clone(),
+        }
+    };
     // The build flags the prescan found no directive setting, across the
     // project, among the terms of this name's definitions.
-    let free: Option<HashSet<&str>> = summary.map(|s| {
+    let free: Option<HashSet<String>> = summary.map(|s| {
         s.definitions
             .iter()
-            .flat_map(|d| d.exclusions.iter().map(|(n, _)| n.as_str()))
+            .flat_map(|d| flags(d).into_iter().map(|(n, _)| n))
             .collect()
     });
     let mut found = false;
@@ -1019,7 +1072,7 @@ fn project_may_supply(
         found = true;
         if let Some(mut terms) = file.exclusions(&root, site, source) {
             if let Some(free) = &free {
-                terms.retain(|(n, _)| free.contains(n.as_str()));
+                terms.retain(|(n, _)| free.contains(n));
             }
             definitions.push(terms);
         }
@@ -1032,7 +1085,7 @@ fn project_may_supply(
         for d in summary.definitions.iter().filter(|d| !d.internal_linkage) {
             found = true;
             if !d.never_built {
-                definitions.push(d.exclusions.clone());
+                definitions.push(flags(d));
             }
         }
     }
