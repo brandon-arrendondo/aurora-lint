@@ -1432,6 +1432,7 @@ pub fn compute_summaries(
         scope: crate::analyze::side_effects::FileScope::of(root, source),
         defined_macros: crate::utility::cert_c::ast_utils::DefinedMacroNames::of(source),
         registry: RegistryFileFacts::default(),
+        builds: crate::utility::cert_c::thread_api::FileBuilds::default(),
     };
 
     collect_function_summaries(
@@ -1458,6 +1459,7 @@ struct EffectContext<'t> {
     scope: crate::analyze::side_effects::FileScope<'t>,
     defined_macros: crate::utility::cert_c::ast_utils::DefinedMacroNames<'t>,
     registry: RegistryFileFacts,
+    builds: crate::utility::cert_c::thread_api::FileBuilds,
 }
 
 /// The callee names that overwrite their first argument's pointee in this
@@ -1552,6 +1554,7 @@ fn collect_function_summaries(
                     &effect_ctx.defined_macros,
                     clearing_names,
                     &effect_ctx.registry,
+                    &effect_ctx.builds,
                 );
                 summary.effects = crate::analyze::side_effects::collect_direct_effects(
                     &current,
@@ -1683,6 +1686,7 @@ fn analyze_function(
     defined_macros: &crate::utility::cert_c::ast_utils::DefinedMacroNames<'_>,
     clearing_names: &HashSet<String>,
     registry: &RegistryFileFacts,
+    file_builds: &crate::utility::cert_c::thread_api::FileBuilds,
 ) -> FunctionSummary {
     LOCAL_COPIES.with(|c| c.borrow_mut().clear());
     BODY_INDEXES.with(|c| c.borrow_mut().clear());
@@ -1920,7 +1924,7 @@ fn analyze_function(
             &declarations,
             &mut summary,
         );
-        let builds = crate::utility::cert_c::thread_api::definition_builds(func_node, source);
+        let builds = file_builds.definition(func_node, source);
         summary.definitions = vec![DefinitionFacts {
             unread_conditions,
             every_build: builds.every_build,

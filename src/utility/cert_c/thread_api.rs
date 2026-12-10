@@ -1162,7 +1162,7 @@ fn leave_out<'d>(
 }
 
 /// Which builds of its own file compile a file-scope definition
-/// ([`definition_builds`]).
+/// ([`FileBuilds::definition`]).
 pub struct DefinitionBuilds {
     /// [`DefinitionFacts::every_build`].
     pub every_build: bool,
@@ -1173,24 +1173,35 @@ pub struct DefinitionBuilds {
     pub exclusions: Vec<(String, bool)>,
 }
 
-/// Which builds of its own file compile `definition`, a file-scope item of
-/// `source`, as the prescan records them for a call in another file
-/// ([`DefinitionFacts`]).
-pub fn definition_builds(definition: &Node, source: &str) -> DefinitionBuilds {
-    let root = root_of(definition);
-    let file = FileDefinitions::of(&root, source);
-    let site = DefinitionSite {
-        line: definition.start_position().row + 1,
-        levels: enclosing_arms(definition, source)
-            .into_iter()
-            .map(DefinitionArm::of)
-            .collect(),
-    };
-    let exclusions = file.exclusions(&root, &site, source);
-    DefinitionBuilds {
-        every_build: file.every_build(&root, &site, source),
-        never_built: exclusions.is_none(),
-        exclusions: exclusions.unwrap_or_default(),
+/// One file's definitions, looked up on its first definition and kept for
+/// the rest ([`FileBuilds::definition`]). Finding the file's table compares
+/// the whole text with each kept text, so a lookup per definition would make
+/// the prescan quadratic in a file of many functions. Hold one per text.
+#[derive(Default)]
+pub struct FileBuilds {
+    file: OnceCell<Rc<FileDefinitions>>,
+}
+
+impl FileBuilds {
+    /// Which builds of its own file compile `definition`, a file-scope item
+    /// of `source`, as the prescan records them for a call in another file
+    /// ([`DefinitionFacts`]).
+    pub fn definition(&self, definition: &Node, source: &str) -> DefinitionBuilds {
+        let root = root_of(definition);
+        let file = self.file.get_or_init(|| FileDefinitions::of(&root, source));
+        let site = DefinitionSite {
+            line: definition.start_position().row + 1,
+            levels: enclosing_arms(definition, source)
+                .into_iter()
+                .map(DefinitionArm::of)
+                .collect(),
+        };
+        let exclusions = file.exclusions(&root, &site, source);
+        DefinitionBuilds {
+            every_build: file.every_build(&root, &site, source),
+            never_built: exclusions.is_none(),
+            exclusions: exclusions.unwrap_or_default(),
+        }
     }
 }
 
