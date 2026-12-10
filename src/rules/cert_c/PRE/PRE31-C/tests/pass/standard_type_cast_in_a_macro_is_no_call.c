@@ -1,11 +1,11 @@
 /*
  * Rule: PRE31-C
  * Status: PASS - Should NOT trigger PRE31-C violation
- * Reason: `(size_t)(x)` in a macro body is a cast. size_t is reserved to the
- * implementation (C11 7.1.3), so no function of the program has the name,
- * even where a fortified C library definition written through a macro,
- * like glibc's `__fortify_function size_t __NTH (f (...))`, reads as a
- * function named size_t.
+ * Reason: `(size_t)(x)` in a macro body is a cast. POSIX reserves the `_t`
+ * suffix, so no function of the program has the name, even where a
+ * fortified C library definition written through a macro, like glibc's
+ * `__fortify_function size_t __NTH (f (...))`, reads as a function named
+ * size_t.
  */
 
 #include <assert.h>

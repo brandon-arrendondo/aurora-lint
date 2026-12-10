@@ -1070,17 +1070,21 @@ impl<'a> Ctx<'a> {
         {
             return Effect::None;
         }
-        // `offsetof(type, member)` with no definition in the scan in force
-        // is `<stddef.h>`'s, an integer constant expression (C11 7.19p3):
-        // it evaluates nothing.
-        if name == "offsetof" && self.definitions(name).is_empty() {
+        // `offsetof(type, member)` where no file of the scan defines a macro
+        // of the name is `<stddef.h>`'s, an integer constant expression
+        // (C11 7.19p3): it evaluates nothing. A definition anywhere in the
+        // scan may reach this file through an includer the scan never read,
+        // so any one keeps the name judged as a macro.
+        if name == "offsetof" && !self.names.contains(name) {
             return Effect::None;
         }
-        // A type the standard library or the language names, "called" in a
-        // macro body, is a cast (`(size_t)(x)`): those identifiers are
-        // reserved (C11 7.1.3), so no function of the program has the name,
-        // whatever a damaged parse elsewhere may have taken for one.
-        if !self.names.contains(name) && names_a_type(name, |_| false) {
+        // A standard `_t` type "called" in a macro body is a cast
+        // (`(size_t)(x)`): POSIX reserves the `_t` suffix, so no function of
+        // the program has the name, whatever a damaged parse elsewhere may
+        // have taken for one. Other type names, such as `bool` before C23
+        // without `<stdbool.h>`, may be ordinary identifiers and fall
+        // through to the program's own functions first.
+        if !self.names.contains(name) && name.ends_with("_t") && names_a_type(name, |_| false) {
             return Effect::None;
         }
         if self.names.contains(name) {

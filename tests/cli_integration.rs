@@ -7348,6 +7348,23 @@ fn pre31_macro_through_an_unread_includer_beside_a_function_of_the_name_applies(
     }
 }
 
+/// The project's own `offsetof`, which calls a function, reaches `part.c`
+/// only through a unity file outside the scanned directory. A definition
+/// anywhere in the scan keeps the name judged as that macro, so the call
+/// `TWICE` repeats is still reported at strict.
+#[test]
+fn pre31_project_offsetof_through_an_unread_includer_applies() {
+    let project = fixtures().join("crossfile_pre31/offsetof_from_an_unread_includer");
+    let proj = project.join("proj");
+    for extra in [
+        &["--profile", "strict"][..],
+        &["-d", proj.to_str().unwrap(), "--profile", "strict"][..],
+    ] {
+        let violations = pre31_violations(proj.to_str().unwrap(), extra);
+        assert_eq!(violations.len(), 1, "{extra:?}: {:?}", violations);
+    }
+}
+
 /// The control: an `#include` this scan cannot resolve may name the
 /// scanned header of that spelling, and whatever that header includes, so
 /// its macro still applies.
