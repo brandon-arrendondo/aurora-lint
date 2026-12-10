@@ -79,6 +79,8 @@ pub mod preproc_split_chain;
 pub mod prescan;
 pub(crate) mod range_min;
 pub mod relevance;
+#[cfg(test)]
+pub(crate) mod scaling_check;
 pub mod shadowed_names;
 /// Per-function mod/ref summaries: what calling a function can write or
 /// read, closed over the call graph of the scanned set.

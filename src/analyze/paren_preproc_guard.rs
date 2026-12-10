@@ -1060,11 +1060,9 @@ void f(int a) {
     /// asks whether a call's argument list is open) eight
     /// times larger takes about eight times as long, where reading the
     /// whole file before every parenthesis it asks about would take some
-    /// sixty-four. The fastest of three runs counts, and the bound leaves
-    /// room for a busy runner, not for growth. It times the whole pass
-    /// rather than counting one loop's work because no single loop holds its
-    /// linearity, and a ratio of two runs on one box moments apart tolerates
-    /// a load that slows both alike.
+    /// sixty-four. It times the whole pass rather than counting one loop's
+    /// work because no single loop holds its linearity; how it times, so a
+    /// busy runner does not fail it, is [`crate::analyze::scaling_check`].
     #[test]
     fn the_pass_scales_linearly_with_the_file() {
         let site = "\
@@ -1080,24 +1078,17 @@ int f(int a, int b) {
     return 0;
 }
 ";
-        let fastest = |sites: usize| {
-            let src = site.repeat(sites);
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    std::hint::black_box(blank_paren_guarded_preproc(&src));
-                    started.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let small = fastest(500);
-        let large = fastest(4000);
-        assert!(
-            large < small * 24,
-            "8x the input took {:.1}x as long ({small:?} -> {large:?})",
-            large.as_secs_f64() / small.as_secs_f64()
+        let check = crate::analyze::scaling_check::costs_under(
+            &site.repeat(500),
+            &site.repeat(4000),
+            crate::analyze::scaling_check::LINEAR_BOUND,
+            |src| {
+                std::hint::black_box(blank_paren_guarded_preproc(src));
+            },
         );
+        if let Err(times) = check {
+            panic!("8x the input: {times}");
+        }
     }
 
     /// The paren scan stops at the `) {` line above and counts its `)`, so
