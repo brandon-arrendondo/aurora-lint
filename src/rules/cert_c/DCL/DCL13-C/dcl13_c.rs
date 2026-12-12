@@ -284,6 +284,12 @@ fn candidate_param(
     if qualified_const {
         return None;
     }
+    // A pointee already `const` at the level this rule would qualify
+    // (`void *const *data`, or a typedef of a const type in scope) leaves
+    // nothing to ask for.
+    if declarator_utils::declares_pointer_to_const(param, &declarator, source) {
+        return None;
+    }
     let type_name = param
         .child_by_field_name("type")
         .filter(|t| t.kind() == "type_identifier")

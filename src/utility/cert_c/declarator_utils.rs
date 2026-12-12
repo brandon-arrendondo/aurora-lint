@@ -248,6 +248,84 @@ pub fn declares_pointer_to_atomic(decl: &Node, declarator: &Node, source: &str) 
         && specifiers_qualified(decl, source, "_Atomic", 8)
 }
 
+/// Whether the parameter `declarator` declares, `decl` being its
+/// `parameter_declaration`, is a pointer whose pointee type is already
+/// `const`: the level a `const` asking for a read-only pointee would
+/// qualify. The parameter's own level is the derivation nearest its name, a
+/// pointer or an array (which a parameter is adjusted to a pointer from).
+/// The pointee's qualifiers are those of the nearest pointer outside it,
+/// arrays seen through because an array's elements carry its qualifiers
+/// (`void *const *p`, `T *const *const *p`, `void *const a[]`), or, with no
+/// pointer outside it, those of the type the specifiers name, a typedef in
+/// scope followed by declaration (`typedef void *const cvp; cvp *p`,
+/// `typedef const int cint; cint *p`). A parameter whose declarator is only
+/// its name has its pointer level in that typedef
+/// (`typedef void *const *cvpp; cvpp p`). A function, or a typedef this file
+/// does not define (a header's), is not known to have a `const` pointee.
+pub fn declares_pointer_to_const(decl: &Node, declarator: &Node, source: &str) -> bool {
+    pointee_qualified_within(decl, declarator, source, "const", 8)
+}
+
+fn pointee_qualified_within(
+    decl: &Node,
+    declarator: &Node,
+    source: &str,
+    qualifier: &str,
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    // The chain's derivations from the outside in, up to the name.
+    let mut derivations: Vec<Node> = Vec::new();
+    let mut d = *declarator;
+    loop {
+        match d.kind() {
+            "identifier" | "type_identifier" | "field_identifier" => break,
+            "pointer_declarator" | "array_declarator" | "function_declarator" => {
+                derivations.push(d)
+            }
+            "parenthesized_declarator" | "attributed_declarator" => {}
+            _ => return false,
+        }
+        match inner_declarator(&d) {
+            Some(inner) if inner.id() != d.id() => d = inner,
+            _ => return false,
+        }
+    }
+    let Some((own, outer)) = derivations.split_last() else {
+        // The name alone: its pointer level, if any, is in the typedef the
+        // specifiers name.
+        let Some(type_name) = decl
+            .child_by_field_name("type")
+            .filter(|t| t.kind() == "type_identifier")
+        else {
+            return false;
+        };
+        let name = &source[type_name.byte_range()];
+        let Some(typedef) = crate::utility::cert_c::ast_utils::typedef_definition_in_scope(
+            &type_name, name, source,
+        ) else {
+            return false;
+        };
+        return typedef_declarators(&typedef)
+            .into_iter()
+            .find(|d| TypedefShape::of(d, source).name.as_deref() == Some(name))
+            .is_some_and(|d| pointee_qualified_within(&typedef, &d, source, qualifier, depth - 1));
+    };
+    if own.kind() == "function_declarator" {
+        return false;
+    }
+    for level in outer.iter().rev() {
+        match level.kind() {
+            "pointer_declarator" => return has_type_qualifier(level, qualifier),
+            "function_declarator" => return false,
+            _ => {}
+        }
+    }
+    specifiers_qualified(decl, source, qualifier, depth)
+}
+
 /// The definitions, with a body, of the structure or union type that
 /// `decl`'s specifiers name, `decl` being a `declaration`, `field_declaration`
 /// or `type_definition`: the specifier itself when it has a body
