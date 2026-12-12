@@ -3,6 +3,7 @@
 
 use super::super::{CertRule, RuleViolation};
 use crate::analyze::context::{ConstPointeeParams, ProjectContext};
+use crate::analyze::dead_regions;
 use crate::analyze::file_types::{self, FileTypes};
 use crate::analyze::macro_expand::{self, FunctionMacro};
 use crate::manifest::Severity;
@@ -362,6 +363,96 @@ fn enclosing_parameter<'t>(
         })
 }
 
+/// The function definition `node` is in, innermost.
+fn innermost_function<'t>(node: &Node<'t>) -> Option<Node<'t>> {
+    std::iter::successors(node.parent(), Node::parent).find(|n| n.kind() == "function_definition")
+}
+
+/// The parameter `name` of the innermost function definition holding `at`,
+/// as its `(parameter_declaration, declarator)`.
+fn own_parameter<'t>(at: &Node<'t>, name: &str, source: &str) -> Option<(Node<'t>, Node<'t>)> {
+    let list =
+        own_function_declarator(&innermost_function(at)?)?.child_by_field_name("parameters")?;
+    let mut cursor = list.walk();
+    let found = list
+        .named_children(&mut cursor)
+        .filter(|p| p.kind() == "parameter_declaration")
+        .find_map(|p| {
+            let declarator = p.child_by_field_name("declarator")?;
+            let ident = declared_identifier(&declarator)?;
+            (ast_utils::get_node_text(&ident, source) == name).then_some((p, declarator))
+        });
+    found
+}
+
+/// Whether the block declaration `decl` sits in a conditional arm that no
+/// build compiles together with the signature of the function holding `at`:
+/// the two arms' readable `defined` terms fix one macro both ways. Only a
+/// declaration under a conditional inside that function is asked about,
+/// since one outside it is in every build the function is; an arm whose
+/// condition cannot be read fixes nothing, and the declaration stands.
+fn excluded_by_signature(decl: &Node, at: &Node, source: &str) -> bool {
+    let Some(func) = innermost_function(at) else {
+        return false;
+    };
+    let in_arm_of_body = std::iter::successors(decl.parent(), Node::parent)
+        .take_while(|n| n.id() != func.id())
+        .any(|n| {
+            matches!(
+                n.kind(),
+                "preproc_ifdef"
+                    | "preproc_if"
+                    | "preproc_elif"
+                    | "preproc_elifdef"
+                    | "preproc_else"
+            )
+        });
+    if !in_arm_of_body {
+        return false;
+    }
+    let Some(signature) = own_function_declarator(&func) else {
+        return false;
+    };
+    let mut terms = dead_regions::arm_assumptions(decl, source);
+    terms.extend(dead_regions::arm_assumptions(&signature, source));
+    terms.extend(recovered_arm_terms(&func, source));
+    terms
+        .iter()
+        .any(|(name, defined)| terms.contains(&(name.clone(), !defined)))
+}
+
+/// The `(macro, defined)` term of the arm a definition sits in when
+/// recovery left that arm's directives as bare tokens of an `ERROR` node
+/// rather than a conditional around it: `#ifdef X` / `void f(int *a)` /
+/// `#else` / `void f(int *b)` / `#endif` / `{ … }` can parse as an `ERROR`
+/// holding `#ifdef`, `X`, the first prototype and `#else`, followed by a
+/// definition of the second signature with the shared body. Read only for
+/// `#ifdef`/`#ifndef` with at most one `#else` between it and the
+/// definition; any other directive token on the way reads nothing.
+fn recovered_arm_terms(func: &Node, source: &str) -> Vec<(String, bool)> {
+    if func.parent().is_none_or(|p| p.kind() != "ERROR") {
+        return Vec::new();
+    }
+    let mut in_else = false;
+    let mut sibling = func.prev_sibling();
+    while let Some(node) = sibling {
+        match node.kind() {
+            "#else" if !in_else => in_else = true,
+            kind @ ("#ifdef" | "#ifndef") => {
+                let Some(name) = node.next_sibling().filter(|n| n.kind() == "identifier") else {
+                    return Vec::new();
+                };
+                let defined = (kind == "#ifdef") != in_else;
+                return vec![(ast_utils::get_node_text(&name, source).to_string(), defined)];
+            }
+            kind if kind.starts_with('#') => return Vec::new(),
+            _ => {}
+        }
+        sibling = node.prev_sibling();
+    }
+    Vec::new()
+}
+
 /// The identifier a declarator chain declares.
 fn declared_identifier<'t>(declarator: &Node<'t>) -> Option<Node<'t>> {
     let mut cur = *declarator;
@@ -569,12 +660,28 @@ impl<'t> Reader<'_, 't> {
     }
 
     /// The object `name` names where `at` is, by declaration.
+    ///
+    /// A block declaration in a conditional arm that no build compiles
+    /// together with the function's own signature is not the one a use
+    /// names: under `#ifdef A` / `void g(struct r *p0)` / `#else` /
+    /// `void g(struct t *q)` / `#endif` with one shared body, an `#ifdef A`
+    /// local `q` exists only in the builds that have no parameter `q`, and
+    /// the shared `q->f = 1` names the parameter in every other build. The
+    /// declaration resolver collects through conditional arms, so such a
+    /// local is passed over for the function's own parameter of that name.
     fn resolve_name_at(&self, at: &Node<'t>, name: &str) -> Option<Resolved> {
         let found = self
             .declarations
             .resolve_identifier_declarator(at, name, self.source);
         match found {
-            Some((decl, _)) if !at_file_scope(&decl) => found,
+            Some((decl, _)) if !at_file_scope(&decl) => {
+                if excluded_by_signature(&decl, at, self.source) {
+                    own_parameter(at, name, self.source)
+                        .or_else(|| enclosing_parameter(at, name, self.source))
+                } else {
+                    found
+                }
+            }
             _ => enclosing_parameter(at, name, self.source).or(found),
         }
         .map(|(decl, declarator)| self.describe(&decl, &declarator))
