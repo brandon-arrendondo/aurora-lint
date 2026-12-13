@@ -426,31 +426,54 @@ fn excluded_by_signature(decl: &Node, at: &Node, source: &str) -> bool {
 /// rather than a conditional around it: `#ifdef X` / `void f(int *a)` /
 /// `#else` / `void f(int *b)` / `#endif` / `{ … }` can parse as an `ERROR`
 /// holding `#ifdef`, `X`, the first prototype and `#else`, followed by a
-/// definition of the second signature with the shared body. Read only for
-/// `#ifdef`/`#ifndef` with at most one `#else` between it and the
-/// definition; any other directive token on the way reads nothing.
+/// definition of the second signature whose own `ERROR` child holds the
+/// `#endif` between its signature and body. Read only from the directives
+/// attached to this definition: the `#else` right before it with a
+/// prototype of the same function and `#ifdef X`/`#ifndef X` before that,
+/// or `#ifdef X`/`#ifndef X` right before it. Any other shape reads nothing.
 fn recovered_arm_terms(func: &Node, source: &str) -> Vec<(String, bool)> {
-    if func.parent().is_none_or(|p| p.kind() != "ERROR") {
-        return Vec::new();
+    recovered_arm_term(func, source).into_iter().collect()
+}
+
+fn recovered_arm_term(func: &Node, source: &str) -> Option<(String, bool)> {
+    if func.parent()?.kind() != "ERROR" {
+        return None;
     }
-    let mut in_else = false;
-    let mut sibling = func.prev_sibling();
-    while let Some(node) = sibling {
-        match node.kind() {
-            "#else" if !in_else => in_else = true,
-            kind @ ("#ifdef" | "#ifndef") => {
-                let Some(name) = node.next_sibling().filter(|n| n.kind() == "identifier") else {
-                    return Vec::new();
-                };
-                let defined = (kind == "#ifdef") != in_else;
-                return vec![(ast_utils::get_node_text(&name, source).to_string(), defined)];
-            }
-            kind if kind.starts_with('#') => return Vec::new(),
-            _ => {}
+    let body = func.child_by_field_name("body")?;
+    let mut cursor = func.walk();
+    let endif_before_body = func.children(&mut cursor).any(|c| {
+        c.kind() == "ERROR" && c.end_byte() <= body.start_byte() && {
+            let mut inner = c.walk();
+            let has_endif = c.children(&mut inner).any(|t| t.kind() == "#endif");
+            has_endif
         }
-        sibling = node.prev_sibling();
+    });
+    if !endif_before_body {
+        return None;
     }
-    Vec::new()
+    let name = function_name(&own_function_declarator(func)?, source)?;
+    let mut prev = func.prev_sibling()?;
+    let in_else = prev.kind() == "#else";
+    if in_else {
+        let prototype = prev.prev_sibling().filter(|d| d.kind() == "declaration")?;
+        let declarator = prototype.child_by_field_name("declarator")?;
+        if function_declarator_of(declarator).and_then(|d| function_name(&d, source)) != Some(name)
+        {
+            return None;
+        }
+        prev = prototype.prev_sibling()?;
+    }
+    let macro_name = Some(prev).filter(|n| n.kind() == "identifier")?;
+    let directive = macro_name.prev_sibling()?;
+    let defined = match directive.kind() {
+        "#ifdef" => true,
+        "#ifndef" => false,
+        _ => return None,
+    };
+    Some((
+        ast_utils::get_node_text(&macro_name, source).to_string(),
+        defined != in_else,
+    ))
 }
 
 /// The identifier a declarator chain declares.
@@ -675,16 +698,32 @@ impl<'t> Reader<'_, 't> {
             .resolve_identifier_declarator(at, name, self.source);
         match found {
             Some((decl, _)) if !at_file_scope(&decl) => {
-                if excluded_by_signature(&decl, at, self.source) {
-                    own_parameter(at, name, self.source)
-                        .or_else(|| enclosing_parameter(at, name, self.source))
-                } else {
-                    found
+                match own_parameter(at, name, self.source) {
+                    Some(parameter) if excluded_by_signature(&decl, at, self.source) => {
+                        Some(self.binder_past_excluded(at, name).unwrap_or(parameter))
+                    }
+                    _ => found,
                 }
             }
             _ => enclosing_parameter(at, name, self.source).or(found),
         }
         .map(|(decl, declarator)| self.describe(&decl, &declarator))
+    }
+
+    /// The nearest block declaration of `name` around `at`, in the function
+    /// holding it, that the signature's arm does not exclude: what binds the
+    /// name once an excluded declaration is passed over, before the
+    /// parameter. `None` when the next binder is the parameter.
+    fn binder_past_excluded(&self, at: &Node<'t>, name: &str) -> Option<(Node<'t>, Node<'t>)> {
+        let func = innermost_function(at)?;
+        let decl = ast_utils::find_enclosing_declaration_where(at, name, self.source, &|d| {
+            !excluded_by_signature(d, at, self.source)
+        })?;
+        if innermost_function(&decl).is_none_or(|f| f.id() != func.id()) {
+            return None;
+        }
+        let declarator = ast_utils::declaration_declarator_for(&decl, name, self.source)?;
+        Some((decl, declarator))
     }
 
     fn describe(&self, decl: &Node<'t>, declarator: &Node<'t>) -> Resolved {
