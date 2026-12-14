@@ -76,6 +76,75 @@ reports these unless the project declares ``posix_version = "none"``. Strict and
 pedantic report them only when POSIX is declared. A suppression of FIO46-C for a
 double ``fclose()`` is unaffected.
 
+Files refused before or while parsing
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two kinds of file that a scan used to read, or skip quietly, are now refused,
+and a refused input makes the scan exit ``3``:
+
+- A ``.c`` or ``.h`` file with a NUL byte outside a UTF-16 layout is refused
+  as not source text, even when only a few NUL bytes are in it. Before, it
+  was skipped with only a warning, or not mentioned at all, and the scan
+  could exit ``0``. A header that a scanned file includes is refused the same
+  way, and the file that includes it is analysed without its declarations.
+- A file whose parse runs past its work budget is refused as over parse
+  budget (SARIF cause ``parse-budget``). The budget is 2,000 parser steps
+  plus ``--max-parse-steps-per-kib`` steps per KiB of the file, with a
+  default of 256. Ordinary source stays far below it. It is meant for
+  malformed input on which the parser's error recovery would take minutes.
+  The check that decides whether a ``.h`` file is C or C++ is held to the
+  same budget, and a header it cannot decide within it is refused.
+
+If such a file belongs in the tree but is not meant to be scanned, exclude it.
+An included header under ``--exclude-all`` or ``--prescan-exclude`` gets a
+note instead, which does not change the exit status. ``--max-parse-steps-per-kib
+0`` removes the parse budget. 0.7.0 does not know the option. See
+:doc:`error-handling`.
+
+STR34-C runs by default again
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+0.7.0 withheld STR34-C from the default rule set because it could report
+constructs that were not in the code. It has been fixed and runs by default
+again, so a project that did not enable it may see new STR34-C findings. To
+keep it off, set ``enabled = false`` for it in a manifest.
+
+Uncalled static functions (MSC12-C)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+MSC12-C now reports a ``static`` function that nothing calls and whose
+address never escapes, under every preset. A static used only in a header the
+scan cannot resolve looks uncalled, so give the scan the include paths
+(``-I``, ``-d`` or a compile database) before suppressing these findings.
+Header statics, ``static inline`` functions, functions kept by
+``constructor``, ``destructor``, ``used`` or ``retain``, files another file
+includes and files that include a ``.c`` file are not judged.
+
+The default preset also reports a ``static`` function called only from code
+that never runs, such as the rest of a chain of uncalled statics, under its
+own message. Strict and pedantic do not. To turn this off under the default
+preset, set the new policy option ``msc12_dead_callers`` to ``false``, in
+``[policy.overrides]`` or with ``--set msc12_dead_callers=false``. A manifest
+that sets the option is refused by 0.7.0, which does not know it.
+
+String terminator stores move from ARR30-C to STR31-C
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A store of a string terminator into a declared character array, at an index
+that may fall outside the array, is now reported by STR31-C (medium) instead
+of ARR30-C (high). Move an ARR30-C suppression on such a line to STR31-C, or
+it stops matching and the finding is reported again under STR31-C. Where
+STR31-C is not enabled, ARR30-C still reports these stores.
+
+``rand_r`` needs a declared POSIX edition (MSC32-C)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+MSC32-C reports ``rand_r`` only where the project declares a POSIX edition
+before POSIX.1-2024, which removed ``rand_r``. With no declared edition, or
+with POSIX.1-2024, ``rand_r`` is not reported, so its MSC32-C suppressions
+become unused. Where it is reported, the finding now depends on the seed
+passed to ``rand_r``, not on an earlier ``srand`` call.
+
 From 0.6.0 to 0.7.0
 -------------------
 

@@ -59,6 +59,11 @@
 <li class="toctree-l3"><a class="reference internal" href="#a-shell-started-by-exec-under-pedantic">A shell started by <code class="docutils literal notranslate"><span class="pre">exec</span></code> under pedantic</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#guards-through-abs-and-sqrt">Guards through <code class="docutils literal notranslate"><span class="pre">abs</span></code> and <code class="docutils literal notranslate"><span class="pre">sqrt</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="#a-second-close-of-a-descriptor">A second <code class="docutils literal notranslate"><span class="pre">close()</span></code> of a descriptor</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#files-refused-before-or-while-parsing">Files refused before or while parsing</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#str34-c-runs-by-default-again">STR34-C runs by default again</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#uncalled-static-functions-msc12-c">Uncalled static functions (MSC12-C)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#string-terminator-stores-move-from-arr30-c-to-str31-c">String terminator stores move from ARR30-C to STR31-C</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#rand-r-needs-a-declared-posix-edition-msc32-c"><code class="docutils literal notranslate"><span class="pre">rand_r</span></code> needs a declared POSIX edition (MSC32-C)</a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#from-0-6-0-to-0-7-0">From 0.6.0 to 0.7.0</a><ul>
@@ -192,6 +197,69 @@ not assigned between, where POSIX holds. The default preset assumes POSIX, so it
 reports these unless the project declares <code class="docutils literal notranslate"><span class="pre">posix_version</span> <span class="pre">=</span> <span class="pre">&quot;none&quot;</span></code>. Strict and
 pedantic report them only when POSIX is declared. A suppression of FIO46-C for a
 double <code class="docutils literal notranslate"><span class="pre">fclose()</span></code> is unaffected.</p>
+</section>
+<section id="files-refused-before-or-while-parsing">
+<h3>Files refused before or while parsing<a class="headerlink" href="#files-refused-before-or-while-parsing" title="Link to this heading"></a></h3>
+<p>Two kinds of file that a scan used to read, or skip quietly, are now refused,
+and a refused input makes the scan exit <code class="docutils literal notranslate"><span class="pre">3</span></code>:</p>
+<ul class="simple">
+<li><p>A <code class="docutils literal notranslate"><span class="pre">.c</span></code> or <code class="docutils literal notranslate"><span class="pre">.h</span></code> file with a NUL byte outside a UTF-16 layout is refused
+as not source text, even when only a few NUL bytes are in it. Before, it
+was skipped with only a warning, or not mentioned at all, and the scan
+could exit <code class="docutils literal notranslate"><span class="pre">0</span></code>. A header that a scanned file includes is refused the same
+way, and the file that includes it is analysed without its declarations.</p></li>
+<li><p>A file whose parse runs past its work budget is refused as over parse
+budget (SARIF cause <code class="docutils literal notranslate"><span class="pre">parse-budget</span></code>). The budget is 2,000 parser steps
+plus <code class="docutils literal notranslate"><span class="pre">--max-parse-steps-per-kib</span></code> steps per KiB of the file, with a
+default of 256. Ordinary source stays far below it. It is meant for
+malformed input on which the parser’s error recovery would take minutes.
+The check that decides whether a <code class="docutils literal notranslate"><span class="pre">.h</span></code> file is C or C++ is held to the
+same budget, and a header it cannot decide within it is refused.</p></li>
+</ul>
+<p>If such a file belongs in the tree but is not meant to be scanned, exclude it.
+An included header under <code class="docutils literal notranslate"><span class="pre">--exclude-all</span></code> or <code class="docutils literal notranslate"><span class="pre">--prescan-exclude</span></code> gets a
+note instead, which does not change the exit status. <code class="docutils literal notranslate"><span class="pre">--max-parse-steps-per-kib</span>
+<span class="pre">0</span></code> removes the parse budget. 0.7.0 does not know the option. See
+<a class="reference internal" href="error-handling.html"><span class="doc">Error Handling and Exit Codes</span></a>.</p>
+</section>
+<section id="str34-c-runs-by-default-again">
+<h3>STR34-C runs by default again<a class="headerlink" href="#str34-c-runs-by-default-again" title="Link to this heading"></a></h3>
+<p>0.7.0 withheld STR34-C from the default rule set because it could report
+constructs that were not in the code. It has been fixed and runs by default
+again, so a project that did not enable it may see new STR34-C findings. To
+keep it off, set <code class="docutils literal notranslate"><span class="pre">enabled</span> <span class="pre">=</span> <span class="pre">false</span></code> for it in a manifest.</p>
+</section>
+<section id="uncalled-static-functions-msc12-c">
+<h3>Uncalled static functions (MSC12-C)<a class="headerlink" href="#uncalled-static-functions-msc12-c" title="Link to this heading"></a></h3>
+<p>MSC12-C now reports a <code class="docutils literal notranslate"><span class="pre">static</span></code> function that nothing calls and whose
+address never escapes, under every preset. A static used only in a header the
+scan cannot resolve looks uncalled, so give the scan the include paths
+(<code class="docutils literal notranslate"><span class="pre">-I</span></code>, <code class="docutils literal notranslate"><span class="pre">-d</span></code> or a compile database) before suppressing these findings.
+Header statics, <code class="docutils literal notranslate"><span class="pre">static</span> <span class="pre">inline</span></code> functions, functions kept by
+<code class="docutils literal notranslate"><span class="pre">constructor</span></code>, <code class="docutils literal notranslate"><span class="pre">destructor</span></code>, <code class="docutils literal notranslate"><span class="pre">used</span></code> or <code class="docutils literal notranslate"><span class="pre">retain</span></code>, files another file
+includes and files that include a <code class="docutils literal notranslate"><span class="pre">.c</span></code> file are not judged.</p>
+<p>The default preset also reports a <code class="docutils literal notranslate"><span class="pre">static</span></code> function called only from code
+that never runs, such as the rest of a chain of uncalled statics, under its
+own message. Strict and pedantic do not. To turn this off under the default
+preset, set the new policy option <code class="docutils literal notranslate"><span class="pre">msc12_dead_callers</span></code> to <code class="docutils literal notranslate"><span class="pre">false</span></code>, in
+<code class="docutils literal notranslate"><span class="pre">[policy.overrides]</span></code> or with <code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">msc12_dead_callers=false</span></code>. A manifest
+that sets the option is refused by 0.7.0, which does not know it.</p>
+</section>
+<section id="string-terminator-stores-move-from-arr30-c-to-str31-c">
+<h3>String terminator stores move from ARR30-C to STR31-C<a class="headerlink" href="#string-terminator-stores-move-from-arr30-c-to-str31-c" title="Link to this heading"></a></h3>
+<p>A store of a string terminator into a declared character array, at an index
+that may fall outside the array, is now reported by STR31-C (medium) instead
+of ARR30-C (high). Move an ARR30-C suppression on such a line to STR31-C, or
+it stops matching and the finding is reported again under STR31-C. Where
+STR31-C is not enabled, ARR30-C still reports these stores.</p>
+</section>
+<section id="rand-r-needs-a-declared-posix-edition-msc32-c">
+<h3><code class="docutils literal notranslate"><span class="pre">rand_r</span></code> needs a declared POSIX edition (MSC32-C)<a class="headerlink" href="#rand-r-needs-a-declared-posix-edition-msc32-c" title="Link to this heading"></a></h3>
+<p>MSC32-C reports <code class="docutils literal notranslate"><span class="pre">rand_r</span></code> only where the project declares a POSIX edition
+before POSIX.1-2024, which removed <code class="docutils literal notranslate"><span class="pre">rand_r</span></code>. With no declared edition, or
+with POSIX.1-2024, <code class="docutils literal notranslate"><span class="pre">rand_r</span></code> is not reported, so its MSC32-C suppressions
+become unused. Where it is reported, the finding now depends on the seed
+passed to <code class="docutils literal notranslate"><span class="pre">rand_r</span></code>, not on an earlier <code class="docutils literal notranslate"><span class="pre">srand</span></code> call.</p>
 </section>
 </section>
 <section id="from-0-6-0-to-0-7-0">
