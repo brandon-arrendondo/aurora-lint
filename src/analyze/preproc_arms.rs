@@ -529,7 +529,14 @@ fn known_at<'s>(at: &Node, source: &'s str) -> Known<'s> {
 /// the file.
 #[derive(Debug, Default)]
 pub struct MacroDefinitions {
-    sites: HashMap<String, Option<Vec<Vec<Vec<String>>>>>,
+    /// Each definition's place in `arms`, by the macro it defines.
+    sites: HashMap<String, Option<Vec<usize>>>,
+    /// For each arm holding a definition, the names known defined wherever
+    /// it runs. Every definition in one arm knows the same names, so the arm
+    /// keeps one list for all of them: a list per definition would hold
+    /// every name the arm defines once for each, quadratic in a header that
+    /// defines thousands of registers under its include guard.
+    arms: Vec<Vec<Vec<String>>>,
     /// Every `#define` and `#undef` some configuration runs, in file order.
     changes: Vec<MacroChange>,
 }
@@ -572,7 +579,10 @@ fn under_never_arm(node: &Node, source: &str) -> bool {
 impl MacroDefinitions {
     /// Read every `#define` and `#undef` under `root`.
     pub fn collect(root: &Node, source: &str) -> Self {
-        let mut sites: HashMap<String, Option<Vec<Vec<Vec<String>>>>> = HashMap::new();
+        let mut sites: HashMap<String, Option<Vec<usize>>> = HashMap::new();
+        let mut arms: Vec<Vec<Vec<String>>> = Vec::new();
+        // Each arm's place in `arms`, by its node.
+        let mut arm_at: HashMap<usize, usize> = HashMap::new();
         let mut changes: Vec<MacroChange> = Vec::new();
         let name_of = |d: &Node| {
             d.child_by_field_name("name")
@@ -598,24 +608,30 @@ impl MacroDefinitions {
                 )
             });
             let site = arm.map(|arm| {
-                let beside: Vec<String> = (0..arm.named_child_count())
-                    .filter_map(|i| arm.named_child(i))
-                    .filter(|sibling| sibling.kind() == "preproc_def")
-                    .filter_map(|sibling| name_of(&sibling))
-                    .map(str::to_owned)
-                    .collect();
-                let test = arm_test(&arm, source).unwrap_or_else(|| vec![Conjunction::default()]);
-                test.into_iter()
-                    .filter(|alternative| !alternative.never)
-                    .map(|alternative| {
-                        alternative
-                            .defined
-                            .iter()
-                            .map(|n| (*n).to_owned())
-                            .chain(beside.iter().cloned())
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<String>>>()
+                *arm_at.entry(arm.id()).or_insert_with(|| {
+                    let beside: Vec<String> = (0..arm.named_child_count())
+                        .filter_map(|i| arm.named_child(i))
+                        .filter(|sibling| sibling.kind() == "preproc_def")
+                        .filter_map(|sibling| name_of(&sibling))
+                        .map(str::to_owned)
+                        .collect();
+                    let test =
+                        arm_test(&arm, source).unwrap_or_else(|| vec![Conjunction::default()]);
+                    let test = test
+                        .into_iter()
+                        .filter(|alternative| !alternative.never)
+                        .map(|alternative| {
+                            alternative
+                                .defined
+                                .iter()
+                                .map(|n| (*n).to_owned())
+                                .chain(beside.iter().cloned())
+                                .collect()
+                        })
+                        .collect::<Vec<Vec<String>>>();
+                    arms.push(test);
+                    arms.len() - 1
+                })
             });
             let entry = sites
                 .entry(name.to_owned())
@@ -653,7 +669,11 @@ impl MacroDefinitions {
             }
         }
         changes.sort_by_key(|change| change.at);
-        Self { sites, changes }
+        Self {
+            sites,
+            arms,
+            changes,
+        }
     }
 
     /// Whether some configuration `#define`s or `#undef`s one of `names` in
@@ -680,8 +700,8 @@ impl MacroDefinitions {
             return false;
         };
         !sites.is_empty()
-            && sites.iter().all(|site| {
-                site.iter().all(|known| {
+            && sites.iter().all(|&arm| {
+                self.arms[arm].iter().all(|known| {
                     test.iter().any(|alternative| {
                         !alternative.unknown
                             && !alternative.never
@@ -1293,5 +1313,55 @@ mod tests {
         assert!(arms.exclusive(at(source, "int x"), at(source, "int y")));
         assert!(arms.exclusive(at(source, "int x"), at(source, "int z")));
         assert!(arms.exclusive(at(source, "int y"), at(source, "int z")));
+    }
+
+    /// A header defining `n` registers under its include guard.
+    fn register_header(n: usize) -> String {
+        let mut source = String::from("#ifndef REGS_H\n#define REGS_H\n");
+        for i in 0..n {
+            source.push_str(&format!("#define REG_{i} (0x{i:x}u)\n"));
+        }
+        source.push_str("#endif\n");
+        source
+    }
+
+    /// The definitions in one arm share the arm's list of names known
+    /// defined, so what is read grows with the arm, not with its square.
+    #[test]
+    fn the_definitions_in_one_arm_share_its_known_names() {
+        let source = register_header(50);
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&c_language()).unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let definitions = MacroDefinitions::collect(&tree.root_node(), &source);
+        assert_eq!(definitions.arms.len(), 1);
+        for i in 0..50 {
+            assert_eq!(definitions.sites[&format!("REG_{i}")], Some(vec![0]));
+        }
+        assert!(!definitions.arms[0].is_empty());
+        assert!(definitions.arms[0]
+            .iter()
+            .all(|known| (0..50).all(|i| known.contains(&format!("REG_{i}")))));
+    }
+
+    /// Reading the definitions of a header eight times longer takes about
+    /// eight times as long. How it times is
+    /// [`crate::analyze::scaling_check`].
+    #[test]
+    fn reading_definitions_scales_linearly_with_the_arm() {
+        let check = crate::analyze::scaling_check::costs_under(
+            &register_header(500),
+            &register_header(4000),
+            crate::analyze::scaling_check::LINEAR_BOUND,
+            |source| {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&c_language()).unwrap();
+                let tree = parser.parse(source, None).unwrap();
+                std::hint::black_box(MacroDefinitions::collect(&tree.root_node(), source));
+            },
+        );
+        if let Err(times) = check {
+            panic!("8x the input: {times}");
+        }
     }
 }
