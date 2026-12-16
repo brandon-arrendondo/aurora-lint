@@ -2906,6 +2906,18 @@ fn declared_array_len(
     if declarator.kind() == "init_declarator" {
         declarator = declarator.child_by_field_name("declarator")?;
     }
+    // A name's scope begins only once its declarator is complete, so an
+    // occurrence inside the declarator being sized (`char b[sizeof(b)]`)
+    // names an earlier declaration of it, never this one. Reading this
+    // one's size would evaluate the same `sizeof` again, without end. At
+    // file scope an earlier declaration in the same file is found and read
+    // instead; at block scope the declarator's own size is left unknown,
+    // even where an outer declaration of the name would give it.
+    if declarator.start_byte() <= operand.start_byte()
+        && operand.end_byte() <= declarator.end_byte()
+    {
+        return None;
+    }
     if declarator.kind() != "array_declarator"
         || declarator
             .child_by_field_name("declarator")
@@ -2914,7 +2926,47 @@ fn declared_array_len(
         return None;
     }
     let size = declarator.child_by_field_name("size")?;
+    let _sizing = SizingArray::enter(declarator.id())?;
     try_evaluate_expr(&size, source, macros).filter(|&n| n > 0)
+}
+
+/// How many array sizes `declared_array_len` may be evaluating at once on
+/// one thread. A size that reaches another array's `sizeof` nests one
+/// level; real code nests a few at most.
+const MAX_SIZEOF_DEPTH: usize = 8;
+
+thread_local! {
+    /// The declarators whose sizes are being evaluated on this thread,
+    /// outermost first.
+    static SIZING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One array size being evaluated, released when dropped. `None` when that
+/// declarator's size is already being evaluated further out (a cycle the
+/// scope check misses, such as two arrays each sized by the other) or past
+/// [`MAX_SIZEOF_DEPTH`]: either way the size is unknown, and the cycle ends
+/// at its first repeat instead of branching until the stack runs out.
+struct SizingArray;
+
+impl SizingArray {
+    fn enter(declarator: usize) -> Option<Self> {
+        SIZING.with(|sizing| {
+            let mut sizing = sizing.borrow_mut();
+            if sizing.len() >= MAX_SIZEOF_DEPTH || sizing.contains(&declarator) {
+                return None;
+            }
+            sizing.push(declarator);
+            Some(SizingArray)
+        })
+    }
+}
+
+impl Drop for SizingArray {
+    fn drop(&mut self) {
+        SIZING.with(|sizing| {
+            sizing.borrow_mut().pop();
+        });
+    }
 }
 
 /// The element-count idiom `sizeof(X) / sizeof(X[0])` (or `sizeof *X`

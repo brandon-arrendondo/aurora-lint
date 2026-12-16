@@ -245,6 +245,23 @@ fn a_member_of_a_header_s_structure_is_read_uninitialized_only_where_no_write_co
     assert_eq!(lines, vec![3, 4, 5], "{found:?}");
 }
 
+/// An array defined with `sizeof` of its own name, the name declared in a
+/// header (`extern char buf[16];` then `char buf[sizeof(buf)];`), is
+/// scanned to the end: the `sizeof` names the header's declaration, never
+/// the one it sizes, so its size is not read from itself without end.
+#[test]
+fn an_array_sized_by_sizeof_of_its_own_name_declared_in_a_header_is_scanned() {
+    let header = "extern char buf[16];\n";
+    let user = "#include <string.h>\n\
+                #include \"decl.h\"\n\
+                char buf[sizeof(buf)];\n\
+                size_t len(void) { buf[0] = '\\0'; return strlen(buf); }\n";
+    for rules in ["STR31-C", "ARR30-C"] {
+        let found = findings_in_main(&[("decl.h", header), ("main.c", user)], rules);
+        assert!(found.is_empty(), "{rules}: {found:?}");
+    }
+}
+
 #[test]
 fn a_copy_loop_terminator_named_by_a_header_macro_is_read_by_its_value() {
     let header = "#define EOS '\\0'\n\
