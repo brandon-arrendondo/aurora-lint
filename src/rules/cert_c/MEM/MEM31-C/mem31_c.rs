@@ -116,13 +116,114 @@ fn declares_extern(decl: &Node, source: &str) -> bool {
     })
 }
 
-/// Whether overwriting `object` whole overwrites the holder a block tracked
-/// as `var_name` sits in: `object` is a strict access-path prefix of it, so
-/// `table[i]` and `table` hold `table[i].data`, and `table[i].id` does not.
-fn overwrites_holder_of(object: &str, var_name: &str) -> bool {
-    var_name.strip_prefix(object).is_some_and(|rest| {
-        rest.starts_with('.') || rest.starts_with("->") || rest.starts_with('[')
+/// A statement that overwrites an object whole: a plain assignment over it
+/// or a `memset` sized to it. `object` is its spelling, `at` where the
+/// overwrite starts (row, column; 0-based), and `reaches` the access-path
+/// steps below `object` whose storage it overwrites.
+///
+/// What the overwrite reaches depends on its kind. An assignment over `x`,
+/// or a `memset(&x, 0, sizeof x)`, writes `x`'s own storage: the members
+/// `x.f`, and the elements `x[i]` only when `x` is an array object (so only
+/// for `memset`, since an array is never assigned). Assigning a pointer
+/// does not touch what it pointed to: `tail = tail->next` leaves the old
+/// node's `next` holding its block. A `memset(p, 0, sizeof *p)` writes the
+/// pointee instead: `p->f` and `p[i]`.
+#[derive(Clone)]
+struct Overwrite {
+    object: String,
+    at: (usize, usize),
+    reaches: &'static [&'static str],
+}
+
+impl Overwrite {
+    /// Whether this overwrite replaces the holder a block tracked as
+    /// `var_name` sits in: `object` followed by a step it reaches, so
+    /// `memset(&table[i], ...)` clears `table[i].data` and an assignment to
+    /// `table[i].id` does not.
+    fn clears_holder_of(&self, var_name: &str) -> bool {
+        let var_name: String = var_name.chars().filter(|c| !c.is_whitespace()).collect();
+        var_name
+            .strip_prefix(self.object.as_str())
+            .is_some_and(|rest| self.reaches.iter().any(|step| rest.starts_with(step)))
+    }
+}
+
+/// Whether `node`, a call or assignment, is a whole statement that runs on
+/// every path through the function that reaches it: its statement sits in
+/// the function body through blocks and labels only, under no `if`, loop,
+/// `switch` or preprocessor arm. A clear under a condition is not a clear on
+/// the path that skips it.
+fn runs_unconditionally(node: &Node) -> bool {
+    let Some(mut current) = node
+        .parent()
+        .filter(|parent| parent.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "function_definition" => return true,
+            "compound_statement" | "labeled_statement" => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The identifiers an access path indexes with: `i` and `j` of
+/// `t[i].a[j + 1]`.
+fn index_identifiers(path: &str) -> Vec<&str> {
+    path.split('[')
+        .skip(1)
+        .filter_map(|after| after.split(']').next())
+        .flat_map(|index| {
+            index
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|token| {
+                    token
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
+                })
+        })
+        .collect()
+}
+
+/// Whether `function` writes one of `names` (by assignment or `++`/`--`)
+/// strictly between the positions `from` and `to`: an index that changed
+/// there names another element at the clear than at the store.
+fn written_between(
+    function: &Node,
+    names: &[&str],
+    from: (usize, usize),
+    to: (usize, usize),
+    source: &str,
+) -> bool {
+    let named = |n: Option<Node>| {
+        n.map(peel_casts_and_parens).is_some_and(|n| {
+            n.kind() == "identifier" && names.contains(&ast_utils::get_node_text(&n, source))
+        })
+    };
+    !query::find_descendants(*function, |n| {
+        let at = (n.start_position().row, n.start_position().column);
+        at > from
+            && at < to
+            && match n.kind() {
+                "assignment_expression" => named(n.child_by_field_name("left")),
+                "update_expression" => named(n.child_by_field_name("argument")),
+                _ => false,
+            }
     })
+    .is_empty()
+}
+
+/// The spelling of `node` with its whitespace removed, so `sizeof *p` and
+/// `sizeof(* p)` compare equal.
+fn compact_spelling(node: &Node, source: &str) -> String {
+    ast_utils::get_node_text(&peel_casts_and_parens(*node), source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
 }
 
 /// The variable a tracked spelling is reached through: `s` of `s->a[0].b`.
@@ -518,10 +619,10 @@ struct MemoryLeakAnalyzer<'a> {
     // one a given `goto` can actually reach.
     label_frees: HashMap<String, Vec<(usize, HashSet<String>)>>,
     // What each label's cleanup block overwrites whole, keyed like
-    // `label_frees`: the spellings of `memset` destinations and assignment
-    // targets (`overwritten_objects`). A block held in a member of a
-    // file-scope object is lost when the block clears that holder.
-    label_overwrites: HashMap<String, Vec<(usize, HashSet<String>)>>,
+    // `label_frees`: the block's own top-level statements that clear an
+    // object (`overwrite_at`). A block held in a member of a file-scope
+    // object is lost when the cleanup clears that holder.
+    label_overwrites: HashMap<String, Vec<(usize, Vec<Overwrite>)>>,
     // Which byte offsets of this function sit in different arms of one
     // `#if`/`#elif`/`#else` chain, and so never compile together.
     arms: PreprocArms,
@@ -1765,67 +1866,141 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         })
     }
 
-    /// The objects `node` overwrites whole, by spelling: the destination of
-    /// a `memset(&x, ...)` or `memset(x, ...)` and the left side of a plain
-    /// `=` assignment, wherever they sit inside `node`.
-    fn overwritten_objects(&self, node: &Node, source: &str) -> Vec<String> {
-        let spelling = |n: Node| ast_utils::get_node_text_owned(&peel_casts_and_parens(n), source);
-        let mut objects = Vec::new();
-        let mut candidates = query::find_descendants(*node, |n| {
-            matches!(n.kind(), "call_expression" | "assignment_expression")
-        });
-        if matches!(node.kind(), "call_expression" | "assignment_expression") {
-            candidates.push(*node);
-        }
-        for n in candidates {
-            if n.kind() == "assignment_expression" {
-                let plain = n
-                    .child_by_field_name("operator")
-                    .is_some_and(|o| o.kind() == "=");
-                if let Some(left) = n.child_by_field_name("left").filter(|_| plain) {
-                    objects.push(spelling(left));
-                }
-                continue;
+    /// The overwrite `node` performs, when it is a plain assignment or a
+    /// `memset` whose size is the object it clears (`sizeof x` for `&x`,
+    /// `sizeof *p` for `p`, `sizeof a` for an array `a`). A `memset` sized
+    /// any other way may clear only part of it, and is not one.
+    fn overwrite_at(&self, node: &Node, source: &str) -> Option<Overwrite> {
+        let at = (node.start_position().row, node.start_position().column);
+        if node.kind() == "assignment_expression" {
+            if !is_plain_assignment(node, source) {
+                return None;
             }
-            let Some(function) = n.child_by_field_name("function") else {
-                continue;
-            };
-            if self.callee_name(&function, source) != "memset" {
-                continue;
-            }
-            let Some(destination) = n
-                .child_by_field_name("arguments")
-                .and_then(|arguments| arguments.named_child(0))
-                .map(peel_casts_and_parens)
-            else {
-                continue;
-            };
-            objects.push(match address_of_operand(destination) {
-                Some(object) => spelling(object),
-                None => spelling(destination),
+            let left = node.child_by_field_name("left")?;
+            return Some(Overwrite {
+                object: compact_spelling(&left, source),
+                at,
+                reaches: &["."],
             });
         }
-        objects
+        if node.kind() != "call_expression"
+            || self.callee_name(&node.child_by_field_name("function")?, source) != "memset"
+        {
+            return None;
+        }
+        let arguments = node.child_by_field_name("arguments")?;
+        let destination = peel_casts_and_parens(arguments.named_child(0)?);
+        let size = arguments
+            .named_child(2)
+            .filter(|size| size.kind() == "sizeof_expression")?
+            .child_by_field_name("value")?;
+        let size = compact_spelling(&size, source);
+        if let Some(object) = address_of_operand(destination) {
+            let spelled = compact_spelling(&object, source);
+            if size != spelled {
+                return None;
+            }
+            let reaches: &'static [&'static str] = if Self::is_array_object(&object, source) {
+                &[".", "["]
+            } else {
+                &["."]
+            };
+            return Some(Overwrite {
+                object: spelled,
+                at,
+                reaches,
+            });
+        }
+        let spelled = compact_spelling(&destination, source);
+        let whole = size == format!("*{spelled}")
+            || (size == spelled && Self::is_array_object(&destination, source));
+        whole.then_some(Overwrite {
+            object: spelled,
+            at,
+            reaches: &["->", "["],
+        })
+    }
+
+    /// Whether `node` is a variable declared as an array.
+    fn is_array_object(node: &Node, source: &str) -> bool {
+        if node.kind() != "identifier" {
+            return false;
+        }
+        let name = ast_utils::get_node_text(node, source);
+        ast_utils::resolve_identifier_declarator(node, name, source).is_some_and(
+            |(_, declarator)| {
+                let declarator = if declarator.kind() == "init_declarator" {
+                    declarator.child_by_field_name("declarator")
+                } else {
+                    Some(declarator)
+                };
+                declarator.is_some_and(|d| d.kind() == "array_declarator")
+            },
+        )
+    }
+
+    /// Whether `overwrite` clears the holder of the block `info` records
+    /// under `var_name`: a block stored into a member of a file-scope object
+    /// (`static_holder` resolved to `Some(true)`), whose access path the
+    /// overwrite reaches, through indices nothing rewrote between the store
+    /// and the clear.
+    fn clears_static_holder(
+        overwrite: &Overwrite,
+        var_name: &str,
+        info: &AllocInfo,
+        function: Option<&Node>,
+        source: &str,
+    ) -> bool {
+        if info.static_holder != Some(true) || !overwrite.clears_holder_of(var_name) {
+            return false;
+        }
+        let indices = index_identifiers(&overwrite.object);
+        indices.is_empty()
+            || function.is_some_and(|function| {
+                !written_between(
+                    function,
+                    &indices,
+                    (info.line.saturating_sub(1), info.column.saturating_sub(1)),
+                    overwrite.at,
+                    source,
+                )
+            })
     }
 
     /// A store into a member of a file-scope object outlives the return only
     /// while that holder keeps the block. Once `node` overwrites the holder
-    /// (`memset(&table[i], 0, ...)`, `table[i] = empty`), the block is held by
-    /// nothing, and the returns after it are judged like any other.
+    /// on every path through it (`memset(&table[i], 0, sizeof(table[i]))`,
+    /// `table[i] = empty`), the block is held by nothing, and the returns
+    /// after it are judged like any other.
     fn withdraw_cleared_holders(&mut self, node: &Node, source: &str) {
-        let objects = self.overwritten_objects(node, source);
-        if objects.is_empty() {
+        if !runs_unconditionally(node) {
             return;
         }
+        let Some(overwrite) = self.overwrite_at(node, source) else {
+            return;
+        };
+        let function = query::find_ancestor(*node, |a| a.kind() == "function_definition");
         for (var_name, info) in self.allocated_memory.iter_mut() {
-            if info.static_holder == Some(true)
-                && objects
-                    .iter()
-                    .any(|object| overwrites_holder_of(object, var_name))
-            {
+            if Self::clears_static_holder(&overwrite, var_name, info, function.as_ref(), source) {
                 info.static_holder = Some(false);
             }
         }
+    }
+
+    /// The overwrite a statement of a cleanup block performs as a whole
+    /// statement, through any labels on it. Nested statements are not read:
+    /// a clear under an `if` in the block does not run on every jump to it.
+    fn block_statement_overwrite(&self, statement: &Node, source: &str) -> Option<Overwrite> {
+        let mut current = *statement;
+        while current.kind() == "labeled_statement" {
+            current = current
+                .named_child(current.named_child_count().checked_sub(1)?)
+                .filter(|inner| inner.kind() != "statement_identifier")?;
+        }
+        if current.kind() != "expression_statement" {
+            return None;
+        }
+        self.overwrite_at(&current.named_child(0)?, source)
     }
 
     /// [`AllocInfo::static_holder`] for the allocation `alloc_call` stored
@@ -2226,9 +2401,9 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                     {
                         jumps.push((label_name.clone(), label.start_byte(), target));
                     }
-                    let overwritten: HashSet<String> = block
+                    let overwritten: Vec<Overwrite> = block
                         .iter()
-                        .flat_map(|stmt| self.overwritten_objects(stmt, source))
+                        .filter_map(|stmt| self.block_statement_overwrite(stmt, source))
                         .collect();
                     self.label_overwrites
                         .entry(label_name.clone())
@@ -3858,7 +4033,8 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                     .iter()
                     .find(|(at, _)| !self.arms.exclusive(node.start_byte(), *at))
             })
-            .map(|(_, objects)| objects);
+            .map(|(_, overwrites)| overwrites);
+        let function = query::find_ancestor(*node, |a| a.kind() == "function_definition");
 
         let goto_pos = node.start_position();
         let mut leaking = Vec::new();
@@ -3867,12 +4043,17 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             // return only while that holder keeps it: a cleanup block that
             // clears the holder (`memset(&table[i], 0, ...)`) drops the
             // only pointer to it.
-            let holder_cleared = alloc_info.static_holder == Some(true)
-                && label_overwrites.is_some_and(|objects| {
-                    objects
-                        .iter()
-                        .any(|object| overwrites_holder_of(object, var_name))
-                });
+            let holder_cleared = label_overwrites.is_some_and(|overwrites| {
+                overwrites.iter().any(|overwrite| {
+                    Self::clears_static_holder(
+                        overwrite,
+                        var_name,
+                        alloc_info,
+                        function.as_ref(),
+                        source,
+                    )
+                })
+            });
             if self.escaped_memory.contains(var_name)
                 || self.freed_memory.contains_key(var_name)
                 || self.null_variables.contains(var_name)
