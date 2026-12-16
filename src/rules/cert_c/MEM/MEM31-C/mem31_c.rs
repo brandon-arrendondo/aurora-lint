@@ -217,6 +217,49 @@ fn written_between(
     .is_empty()
 }
 
+/// Whether `function` reads the holder of a block tracked as `var_name` as
+/// a value strictly between the positions `from` and `to`: the spelling
+/// itself or an enclosing object of it (`table[i].data`, `table[i]`) as the
+/// right side of an `=` or an initializer, a call argument, or a `return`
+/// operand. A block copied out (`p = table[i].data`, `saved = table[i]`) or
+/// handed on (`registry_add(table[i].data)`) before its holder is cleared
+/// has left through that copy, and the clear loses nothing. Its address
+/// (`load(&table[i])`) and a test of it in a condition are not reads of the
+/// value.
+fn holder_read_between(
+    function: &Node,
+    var_name: &str,
+    from: (usize, usize),
+    to: (usize, usize),
+    source: &str,
+) -> bool {
+    let var_name: String = var_name.chars().filter(|c| !c.is_whitespace()).collect();
+    let reads = |n: Option<Node>| {
+        n.is_some_and(|n| {
+            let spelled = compact_spelling(&n, source);
+            var_name.strip_prefix(spelled.as_str()).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('.')
+                    || rest.starts_with("->")
+                    || rest.starts_with('[')
+            })
+        })
+    };
+    !query::find_descendants(*function, |n| {
+        let at = (n.start_position().row, n.start_position().column);
+        at > from
+            && at < to
+            && match n.kind() {
+                "assignment_expression" => reads(n.child_by_field_name("right")),
+                "init_declarator" => reads(n.child_by_field_name("value")),
+                "argument_list" => n.named_child_nodes().any(|arg| reads(Some(arg))),
+                "return_statement" => reads(n.named_child(0)),
+                _ => false,
+            }
+    })
+    .is_empty()
+}
+
 /// The spelling of `node` with its whitespace removed, so `sizeof *p` and
 /// `sizeof(* p)` compare equal.
 fn compact_spelling(node: &Node, source: &str) -> String {
@@ -1943,7 +1986,8 @@ impl<'a> MemoryLeakAnalyzer<'a> {
     /// under `var_name`: a block stored into a member of a file-scope object
     /// (`static_holder` resolved to `Some(true)`), whose access path the
     /// overwrite reaches, through indices nothing rewrote between the store
-    /// and the clear.
+    /// and the clear, and whose holder nothing read as a value in between
+    /// (`holder_read_between`).
     fn clears_static_holder(
         overwrite: &Overwrite,
         var_name: &str,
@@ -1954,17 +1998,13 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         if info.static_holder != Some(true) || !overwrite.clears_holder_of(var_name) {
             return false;
         }
+        let Some(function) = function else {
+            return false;
+        };
+        let stored = (info.line.saturating_sub(1), info.column.saturating_sub(1));
         let indices = index_identifiers(&overwrite.object);
-        indices.is_empty()
-            || function.is_some_and(|function| {
-                !written_between(
-                    function,
-                    &indices,
-                    (info.line.saturating_sub(1), info.column.saturating_sub(1)),
-                    overwrite.at,
-                    source,
-                )
-            })
+        (indices.is_empty() || !written_between(function, &indices, stored, overwrite.at, source))
+            && !holder_read_between(function, var_name, stored, overwrite.at, source)
     }
 
     /// A store into a member of a file-scope object outlives the return only
