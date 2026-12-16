@@ -116,6 +116,15 @@ fn declares_extern(decl: &Node, source: &str) -> bool {
     })
 }
 
+/// Whether overwriting `object` whole overwrites the holder a block tracked
+/// as `var_name` sits in: `object` is a strict access-path prefix of it, so
+/// `table[i]` and `table` hold `table[i].data`, and `table[i].id` does not.
+fn overwrites_holder_of(object: &str, var_name: &str) -> bool {
+    var_name.strip_prefix(object).is_some_and(|rest| {
+        rest.starts_with('.') || rest.starts_with("->") || rest.starts_with('[')
+    })
+}
+
 /// The variable a tracked spelling is reached through: `s` of `s->a[0].b`.
 fn spelled_root(name: &str) -> Option<&str> {
     let start = name.find(|c: char| c.is_alphabetic() || c == '_')?;
@@ -508,6 +517,11 @@ struct MemoryLeakAnalyzer<'a> {
     // `fail:` once per OpenSSL major version); `label_frees_for` picks the
     // one a given `goto` can actually reach.
     label_frees: HashMap<String, Vec<(usize, HashSet<String>)>>,
+    // What each label's cleanup block overwrites whole, keyed like
+    // `label_frees`: the spellings of `memset` destinations and assignment
+    // targets (`overwritten_objects`). A block held in a member of a
+    // file-scope object is lost when the block clears that holder.
+    label_overwrites: HashMap<String, Vec<(usize, HashSet<String>)>>,
     // Which byte offsets of this function sit in different arms of one
     // `#if`/`#elif`/`#else` chain, and so never compile together.
     arms: PreprocArms,
@@ -1145,6 +1159,7 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             loop_depth: 0,
             breakables: Vec::new(),
             label_frees: HashMap::new(),
+            label_overwrites: HashMap::new(),
             arms: PreprocArms::default(),
             goto_freed_states: HashMap::new(),
             goto_maybe_freed: HashMap::new(),
@@ -1306,6 +1321,7 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             self.goto_unaccusable.clear();
             self.maybe_freed.clear();
             self.discarded_label_frees.clear();
+            self.label_overwrites.clear();
             self.success_test_marks.clear();
             self.collect_label_frees(&body, source);
 
@@ -1749,6 +1765,69 @@ impl<'a> MemoryLeakAnalyzer<'a> {
         })
     }
 
+    /// The objects `node` overwrites whole, by spelling: the destination of
+    /// a `memset(&x, ...)` or `memset(x, ...)` and the left side of a plain
+    /// `=` assignment, wherever they sit inside `node`.
+    fn overwritten_objects(&self, node: &Node, source: &str) -> Vec<String> {
+        let spelling = |n: Node| ast_utils::get_node_text_owned(&peel_casts_and_parens(n), source);
+        let mut objects = Vec::new();
+        let mut candidates = query::find_descendants(*node, |n| {
+            matches!(n.kind(), "call_expression" | "assignment_expression")
+        });
+        if matches!(node.kind(), "call_expression" | "assignment_expression") {
+            candidates.push(*node);
+        }
+        for n in candidates {
+            if n.kind() == "assignment_expression" {
+                let plain = n
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "=");
+                if let Some(left) = n.child_by_field_name("left").filter(|_| plain) {
+                    objects.push(spelling(left));
+                }
+                continue;
+            }
+            let Some(function) = n.child_by_field_name("function") else {
+                continue;
+            };
+            if self.callee_name(&function, source) != "memset" {
+                continue;
+            }
+            let Some(destination) = n
+                .child_by_field_name("arguments")
+                .and_then(|arguments| arguments.named_child(0))
+                .map(peel_casts_and_parens)
+            else {
+                continue;
+            };
+            objects.push(match address_of_operand(destination) {
+                Some(object) => spelling(object),
+                None => spelling(destination),
+            });
+        }
+        objects
+    }
+
+    /// A store into a member of a file-scope object outlives the return only
+    /// while that holder keeps the block. Once `node` overwrites the holder
+    /// (`memset(&table[i], 0, ...)`, `table[i] = empty`), the block is held by
+    /// nothing, and the returns after it are judged like any other.
+    fn withdraw_cleared_holders(&mut self, node: &Node, source: &str) {
+        let objects = self.overwritten_objects(node, source);
+        if objects.is_empty() {
+            return;
+        }
+        for (var_name, info) in self.allocated_memory.iter_mut() {
+            if info.static_holder == Some(true)
+                && objects
+                    .iter()
+                    .any(|object| overwrites_holder_of(object, var_name))
+            {
+                info.static_holder = Some(false);
+            }
+        }
+    }
+
     /// [`AllocInfo::static_holder`] for the allocation `alloc_call` stored
     /// into `var_name`: whether the object `var_name` is reached through
     /// lives past the return. A local declared `static` does. So does a
@@ -2147,6 +2226,14 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                     {
                         jumps.push((label_name.clone(), label.start_byte(), target));
                     }
+                    let overwritten: HashSet<String> = block
+                        .iter()
+                        .flat_map(|stmt| self.overwritten_objects(stmt, source))
+                        .collect();
+                    self.label_overwrites
+                        .entry(label_name.clone())
+                        .or_default()
+                        .push((label.start_byte(), overwritten));
 
                     self.label_frees
                         .entry(label_name)
@@ -2498,9 +2585,13 @@ impl<'a> MemoryLeakAnalyzer<'a> {
                 if let Some(right) = n.child_by_field_name("right") {
                     self.process_nested_calls(&right, source);
                 }
+                self.withdraw_cleared_holders(&n, source);
                 self.process_assignment(&n, source);
             }
-            "call_expression" => self.process_call(&n, source),
+            "call_expression" => {
+                self.withdraw_cleared_holders(&n, source);
+                self.process_call(&n, source)
+            }
             "return_statement" => self.process_return(&n, source),
             "goto_statement" => self.analyze_goto(&n, source),
             "break_statement" => self.record_loop_exit(false),
@@ -3759,13 +3850,33 @@ impl<'a> MemoryLeakAnalyzer<'a> {
             .label_frees_for(&target_label, node.start_byte())
             .cloned();
 
+        let label_overwrites = self
+            .label_overwrites
+            .get(&target_label)
+            .and_then(|blocks| {
+                blocks
+                    .iter()
+                    .find(|(at, _)| !self.arms.exclusive(node.start_byte(), *at))
+            })
+            .map(|(_, objects)| objects);
+
         let goto_pos = node.start_position();
         let mut leaking = Vec::new();
         for (var_name, alloc_info) in &self.allocated_memory {
+            // A block held in a member of a file-scope object outlives the
+            // return only while that holder keeps it: a cleanup block that
+            // clears the holder (`memset(&table[i], 0, ...)`) drops the
+            // only pointer to it.
+            let holder_cleared = alloc_info.static_holder == Some(true)
+                && label_overwrites.is_some_and(|objects| {
+                    objects
+                        .iter()
+                        .any(|object| overwrites_holder_of(object, var_name))
+                });
             if self.escaped_memory.contains(var_name)
                 || self.freed_memory.contains_key(var_name)
                 || self.null_variables.contains(var_name)
-                || self.held_by_static(var_name, alloc_info)
+                || (self.held_by_static(var_name, alloc_info) && !holder_cleared)
                 || self.empty_on_entry.contains(var_name)
                 || var_name.contains('@')
             {
