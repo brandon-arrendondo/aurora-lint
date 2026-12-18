@@ -53,7 +53,7 @@
 <li class="toctree-l1"><a class="reference internal" href="cicd-integration.html">CI/CD Integration</a></li>
 <li class="toctree-l1"><a class="reference internal" href="interactive-ui.html">Interactive Console UI</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Upgrading</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="#from-0-7-0-to-the-next-release">From 0.7.0 to the next release</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#from-0-7-0-to-0-8-0">From 0.7.0 to 0.8.0</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#a-scan-that-selects-no-files">A scan that selects no files</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#text-and-sarif-output">Text and SARIF output</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#a-shell-started-by-exec-under-pedantic">A shell started by <code class="docutils literal notranslate"><span class="pre">exec</span></code> under pedantic</a></li>
@@ -64,6 +64,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#uncalled-static-functions-msc12-c">Uncalled static functions (MSC12-C)</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#string-terminator-stores-move-from-arr30-c-to-str31-c">String terminator stores move from ARR30-C to STR31-C</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#rand-r-needs-a-declared-posix-edition-msc32-c"><code class="docutils literal notranslate"><span class="pre">rand_r</span></code> needs a declared POSIX edition (MSC32-C)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#scans-take-longer">Scans take longer</a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#from-0-6-0-to-0-7-0">From 0.6.0 to 0.7.0</a><ul>
@@ -137,8 +138,8 @@ change to move to the next. The <a class="reference external" href="https://gith
 lists every change; this page covers only the ones that can change a CI
 result, a configuration file, a suppression or a tool that reads the SARIF
 export.</p>
-<section id="from-0-7-0-to-the-next-release">
-<h2>From 0.7.0 to the next release<a class="headerlink" href="#from-0-7-0-to-the-next-release" title="Link to this heading"></a></h2>
+<section id="from-0-7-0-to-0-8-0">
+<h2>From 0.7.0 to 0.8.0<a class="headerlink" href="#from-0-7-0-to-0-8-0" title="Link to this heading"></a></h2>
 <section id="a-scan-that-selects-no-files">
 <h3>A scan that selects no files<a class="headerlink" href="#a-scan-that-selects-no-files" title="Link to this heading"></a></h3>
 <p>A path with no <code class="docutils literal notranslate"><span class="pre">.c</span></code> or <code class="docutils literal notranslate"><span class="pre">.h</span></code> file under it, or with all of them excluded, now
@@ -260,6 +261,13 @@ before POSIX.1-2024, which removed <code class="docutils literal notranslate"><s
 with POSIX.1-2024, <code class="docutils literal notranslate"><span class="pre">rand_r</span></code> is not reported, so its MSC32-C suppressions
 become unused. Where it is reported, the finding now depends on the seed
 passed to <code class="docutils literal notranslate"><span class="pre">rand_r</span></code>, not on an earlier <code class="docutils literal notranslate"><span class="pre">srand</span></code> call.</p>
+</section>
+<section id="scans-take-longer">
+<h3>Scans take longer<a class="headerlink" href="#scans-take-longer" title="Link to this heading"></a></h3>
+<p>Preprocessing and the repair of code the parser cannot read whole do more work
+in this release, so a scan of the same tree takes noticeably longer than under
+0.7.0. The difference is in reading the files, not in the rules. A CI job with
+a tight time limit may need a larger one.</p>
 </section>
 </section>
 <section id="from-0-6-0-to-0-7-0">
