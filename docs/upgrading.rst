@@ -8,8 +8,8 @@ lists every change; this page covers only the ones that can change a CI
 result, a configuration file, a suppression or a tool that reads the SARIF
 export.
 
-From 0.7.0 to the next release
-------------------------------
+From 0.7.0 to 0.8.0
+-------------------
 
 A scan that selects no files
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -144,6 +144,14 @@ before POSIX.1-2024, which removed ``rand_r``. With no declared edition, or
 with POSIX.1-2024, ``rand_r`` is not reported, so its MSC32-C suppressions
 become unused. Where it is reported, the finding now depends on the seed
 passed to ``rand_r``, not on an earlier ``srand`` call.
+
+Scans take longer
+~~~~~~~~~~~~~~~~~
+
+Preprocessing and the repair of code the parser cannot read whole do more work
+in this release, so a scan of the same tree takes noticeably longer than under
+0.7.0. The difference is in reading the files, not in the rules. A CI job with
+a tight time limit may need a larger one.
 
 From 0.6.0 to 0.7.0
 -------------------
