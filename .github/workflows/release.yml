@@ -1,14 +1,29 @@
 name: Release
 
+# A tag push releases that tag. The manual trigger releases a tag that already
+# exists, using this branch's copy of the workflow: a run started by a tag uses
+# the workflow in the tagged commit, so a fault in the workflow itself could
+# otherwise be fixed only by moving a published tag.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, e.g. v1.2.0"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+# The helper tools are pinned and installed with --locked. Without that, cargo
+# takes the newest version of every dependency, and one that needs a newer
+# compiler than rust-toolchain.toml names stops the release.
 
 # Linux jobs pin ubuntu-24.04 rather than ubuntu-latest: the build image sets
 # the glibc floor of every prebuilt Linux artifact (tarball, deb, rpm,
@@ -22,6 +37,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -35,11 +52,11 @@ jobs:
 
       - name: Generate third-party license file
         run: |
-          cargo install cargo-about --features cli
+          cargo install --locked cargo-about@0.9.3 --features cli
           cargo about generate about.hbs -o THIRD_PARTY_LICENSES.txt
 
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@0.5.10
 
       - name: Generate SBOM (CycloneDX)
         run: cargo cyclonedx --format json --spec-version 1.5
@@ -71,6 +88,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -81,11 +100,11 @@ jobs:
 
       - name: Generate third-party license file
         run: |
-          cargo install cargo-about --features cli
+          cargo install --locked cargo-about@0.9.3 --features cli
           cargo about generate about.hbs -o THIRD_PARTY_LICENSES.txt
 
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@0.5.10
 
       - name: Generate SBOM (CycloneDX)
         run: cargo cyclonedx --format json --spec-version 1.5
@@ -113,6 +132,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -128,11 +149,11 @@ jobs:
 
       - name: Generate third-party license file
         run: |
-          cargo install cargo-about --features cli
+          cargo install --locked cargo-about@0.9.3 --features cli
           cargo about generate about.hbs -o THIRD_PARTY_LICENSES.txt
 
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@0.5.10
 
       - name: Generate SBOM (CycloneDX)
         run: cargo cyclonedx --format json --spec-version 1.5
@@ -158,6 +179,8 @@ jobs:
     needs: linux
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: actions/download-artifact@v7
         with:
@@ -221,6 +244,8 @@ jobs:
     needs: linux
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Install rpm tools
         run: sudo apt-get update && sudo apt-get install -y rpm
@@ -317,6 +342,8 @@ jobs:
     needs: linux
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Install FUSE
         run: sudo apt-get update && sudo apt-get install -y libfuse2
@@ -399,6 +426,7 @@ jobs:
       # one, so the generator needs the full tag list, not a shallow clone.
       - uses: actions/checkout@v5
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - uses: actions/download-artifact@v7
@@ -412,7 +440,7 @@ jobs:
       # file so the notes cannot lag a CHANGELOG.md regeneration.
       - name: Build release notes
         run: |
-          python3 scripts/generate_changelog.py --release "${GITHUB_REF_NAME}" \
+          python3 scripts/generate_changelog.py --release "${RELEASE_TAG}" \
             > RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
@@ -426,6 +454,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           body_path: RELEASE_NOTES.md
           append_body: true
           generate_release_notes: true
@@ -453,6 +482,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Install Sphinx and theme
         run: pip install sphinx sphinx-rtd-theme
@@ -463,9 +494,9 @@ jobs:
       - name: Fetch the published site
         run: scripts/fetch_published_pages.sh _site_published
 
-      - name: Assemble the site (this release under /${{ github.ref_name }}/)
+      - name: Assemble the site (this release under /${{ inputs.tag || github.ref_name }}/)
         run: |
-          python3 scripts/assemble_pages_site.py tag "${GITHUB_REF_NAME}" \
+          python3 scripts/assemble_pages_site.py tag "${RELEASE_TAG}" \
             docs/_build/html _site_published _site
 
       - name: Deploy to GitHub Pages
