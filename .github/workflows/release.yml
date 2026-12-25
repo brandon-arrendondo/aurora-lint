@@ -417,10 +417,13 @@ jobs:
           path: aurora-lint-*.AppImage
 
   # ── GitHub Release ──────────────────────────────────────────────────
+  # macos is left out of `needs` on purpose: GitHub's Mac runners are scarce,
+  # and a job that never gets one would hold back every other package. The
+  # macos-asset job below adds the Mac tarball to the release when it is built.
   release:
     name: GitHub Release
     runs-on: ubuntu-24.04
-    needs: [linux, macos, windows, deb, rpm, appimage]
+    needs: [linux, windows, deb, rpm, appimage]
     steps:
       # fetch-depth 0: the notes are cut between this tag and the previous
       # one, so the generator needs the full tag list, not a shallow clone.
@@ -442,6 +445,8 @@ jobs:
         run: |
           python3 scripts/generate_changelog.py --release "${RELEASE_TAG}" \
             > RELEASE_NOTES.md
+          printf '\n%s\n' "The macOS package is built separately and may be added after the release." \
+            >> RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
       # ADR-0007: neither the notes posted to the GitHub release nor the
@@ -460,11 +465,30 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/aurora-lint-linux-x86_64/*.tar.gz
-            artifacts/aurora-lint-macos-aarch64/*.tar.gz
             artifacts/aurora-lint-windows-x86_64/*.zip
             artifacts/aurora-lint-deb/*.deb
             artifacts/aurora-lint-rpm/*.rpm
             artifacts/aurora-lint-appimage/*.AppImage
+
+  # ── macOS tarball, added to the release once it is built ────────────
+  # If the macos job failed, "Re-run failed jobs" runs it and this job again
+  # and leaves the finished release and its docs alone.
+  macos-asset:
+    name: Add the macOS package to the release
+    runs-on: ubuntu-24.04
+    needs: [macos, release]
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: aurora-lint-macos-aarch64
+          path: .
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${RELEASE_TAG}" aurora-lint-macos-aarch64.tar.gz \
+            --clobber --repo "${GITHUB_REPOSITORY}"
 
   # ── Docs for this release, at /<tag>/ on GitHub Pages ───────────────
   # Papers cite a release's rendered docs, so each tag's build is published
