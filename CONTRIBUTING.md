@@ -28,8 +28,8 @@ page](docs/contributing.rst).
 ## Developer Certificate of Origin (DCO)
 
 Every commit must carry a `Signed-off-by` trailer certifying you wrote it or
-otherwise have the right to submit it under the project's license (the
-standard [Developer Certificate of
+otherwise have the right to submit it under the license that applies to it,
+as described under [Licensing](#licensing) (the standard [Developer Certificate of
 Origin](https://developercertificate.org/) text). Add it with:
 
 ```bash
@@ -47,9 +47,11 @@ need `pre-commit install --hook-type commit-msg`.
 
 ## Licensing
 
-By submitting a contribution, you agree it's licensed under this project's
-license, [Apache-2.0](LICENSE), the same as the rest of the codebase — no
-separate CLA is required beyond the DCO sign-off above.
+By submitting a contribution, you agree it's licensed under the terms this
+project uses for that material: [Apache-2.0](LICENSE) for code and packaging,
+and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) for documentation
+(`docs/` and the man page). No separate CLA is required beyond the DCO sign-off
+above.
 
 ## Commit messages
 

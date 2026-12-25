@@ -13,6 +13,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
+The documentation (docs/ and the man page) is licensed under the Creative
+Commons Attribution 4.0 International License (CC BY 4.0) instead:
+
+    https://creativecommons.org/licenses/by/4.0/
+
 LICENSE holds the unmodified Apache-2.0 text, exactly as published by the
 Apache Software Foundation. Attribution belongs here, in NOTICE (Apache-2.0
 section 4(d)), and never inside LICENSE: an edited LICENSE stops matching
@@ -65,10 +70,10 @@ reproduces the specification's notices in full, as those notices require.
 It is test data: the test suite validates aurora-lint's SARIF output
 against it. It is not compiled into the aurora-lint binary.
 
-aurora-lint itself is licensed Apache-2.0; the CERT material above is third-party
-content carried under its own upstream terms. A packager describing the
-contents of a binary package would write the union of the two,
-Apache-2.0 AND MIT AND CC-BY-4.0.
+aurora-lint's own code is licensed Apache-2.0 and its documentation CC BY 4.0;
+the CERT material above is third-party content carried under its own upstream
+terms. A packager describing the contents of a binary package would write the
+union of them all, Apache-2.0 AND MIT AND CC-BY-4.0.
 
 See docs/licensing.rst for the full provenance breakdown and for what a
 distribution packager needs in debian/copyright or an RPM spec.

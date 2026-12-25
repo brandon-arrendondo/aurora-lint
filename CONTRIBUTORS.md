@@ -22,7 +22,7 @@ infrastructure, packaging and documentation.
 
 ## Contributors
 
-**Tristan VanFossen** — second heaviest contributor (Nov–Dec 2025, 337
+**Tristan Van Fossen** — second heaviest contributor (Nov–Dec 2025, 337
 commits). Also the author of [clew](https://github.com/tvanfossen/clew), the
 symbol-graph indexer aurora-lint uses for code navigation — an ongoing
 dependency, not only a past contribution.

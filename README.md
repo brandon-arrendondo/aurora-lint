@@ -475,7 +475,7 @@ Their contribution is acknowledged once, here, and deliberately not with a co-au
 
 ## License
 
-Apache-2.0. Copyright 2025-2026 BISSELL Homecare, Inc.
+Apache-2.0 for the code, and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) for the documentation (`docs/` and the man page). Copyright 2025-2026 BISSELL Homecare, Inc.
 
 Brandon Arrendondo is the accountable BISSELL Associate for aurora-lint, its maintainer, and the author of its documentation.
 
