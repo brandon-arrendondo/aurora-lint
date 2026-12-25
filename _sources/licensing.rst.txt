@@ -36,17 +36,19 @@ Summary
      - ``tests/schemas/sarif-schema-2.1.0.json``; source, hash and notices in
        ``tests/schemas/README.md``
 
-Copyright in all of it is held by **BISSELL Homecare, Inc.** aurora-lint is company
-work: it is written by BISSELL employees under BISSELL direction, so the
-holder is the entity, not the individuals. ``Cargo.toml``'s ``authors`` field
-still names individuals, and correctly — authorship is a statement of who
-wrote the code and is not the same as who owns it. ``CONTRIBUTORS.md`` is the
-fuller record.
+Copyright in aurora-lint's own source code and documentation (the first two
+rows) is held by **BISSELL Homecare, Inc.** The other material keeps its own
+holders. aurora-lint is company work: it is written by BISSELL employees under
+BISSELL direction, so the holder is the entity, not the individuals.
+``Cargo.toml``'s ``authors`` field still names individuals, and correctly —
+authorship is a statement of who wrote the code and is not the same as who
+owns it. ``CONTRIBUTORS.md`` is the fuller record.
 
-**aurora-lint is licensed Apache-2.0.** The CERT rows above are third-party material
-carried in the tree, not a change to that: they keep their own upstream terms,
-the way any vendored component does, and those terms are recorded in
-``NOTICE`` and ``thirdparty/cert/LICENSE`` rather than in ``LICENSE``.
+**aurora-lint's code is licensed Apache-2.0, and its documentation CC BY
+4.0.** The CERT rows above are third-party material carried in the tree, not a
+change to that: they keep their own upstream terms, the way any vendored
+component does, and those terms are recorded in ``NOTICE`` and
+``thirdparty/cert/LICENSE`` rather than in ``LICENSE``.
 
 The attribution obligation reaches the binary, not only the source tarball:
 each rule compiles its CERT title in as a ``&'static str``, so a stripped
